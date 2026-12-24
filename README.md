@@ -66,6 +66,10 @@ Most useful flags:
 | `--altc-recent N` | Under `--altc recent`, cover the last N symbols. |
 | `--loss-rate F` | Drop a fraction of source and coded packets at the sender. |
 
+**Simulation.** Runs the codec over a simulated network with bursty loss (Gilbert-Elliott), delay and jitter, and reports residual loss, overhead and delivery latency. It uses virtual time and a seed, so results are reproducible.
+
+    delp sim --loss 0.1 --burst 5 --fec 1:2 --window 64
+
 **Demos.** Two subcommands prove the two delp-specific extensions on stdout, no network needed.
 
     delp demo altc
@@ -84,6 +88,7 @@ Library:
 - SIMD multiply-accumulate kernels for the hot path: AVX2 (64 B/iter, 2× unrolled), SSSE3 (16 B/iter), aarch64 NEON (16 B/iter via `vqtbl1q_u8`), scalar fallback. Runtime dispatch.
 - Two coefficient strategies switchable per encoder: Vandermonde and Cauchy.
 - Pluggable strategy traits for window eviction, congestion control, FEC rate, and feedback scheduling.
+- Late recovery: a symbol that has left the sender's window is given up only when the equations already received can no longer yield it. `DecoderConfig::late_recovery` turns this off for applications that prefer a gap over a delay.
 - Multi-receiver ACK tracking with cumulative + selective acknowledgment encoding.
 - Optional async UDP transport built on `tokio::net::UdpSocket`, with `Stream` and `Sink` impls.
 - Backpressure flow control — the encoder can return `WindowFull` to the caller instead of evicting unacknowledged symbols.

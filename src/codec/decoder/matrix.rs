@@ -295,6 +295,31 @@ impl DecodingMatrix {
         }
     }
 
+    /// The first symbol in `from..window_start` that can still be recovered,
+    /// given that no future equation covers anything below `window_start`.
+    ///
+    /// Such a symbol needs a row of its own whose other unknowns are all in
+    /// the window: they may yet be solved, and it with them.  If its row
+    /// involves another evicted unknown, that one is a free variable for good.
+    pub fn first_recoverable(
+        &self,
+        from: SourceSymbolId,
+        window_start: SourceSymbolId,
+    ) -> Option<SourceSymbolId> {
+        if from >= window_start {
+            return None;
+        }
+        self.rows
+            .range(from..window_start)
+            .find(|(&pivot, row)| {
+                let evicted = (window_start - row.coefs.base_id) as usize;
+                let evicted = evicted.min(row.coefs.coefs.len());
+                let own = (pivot - row.coefs.base_id) as usize;
+                row.coefs.coefs[own + 1..evicted].iter().all(|&c| c == 0)
+            })
+            .map(|(&pivot, _)| pivot)
+    }
+
     pub fn row_count(&self) -> usize {
         self.rows.len()
     }

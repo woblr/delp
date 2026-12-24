@@ -232,7 +232,11 @@ impl<P: FeedbackPolicy> Decoder<P> {
         }
     }
 
-    /// Step over missing symbols the encoder can no longer code for.
+    /// Step over missing symbols that can no longer be recovered.
+    ///
+    /// Leaving the encoder's window is not enough for that: equations already
+    /// received may still yield the symbol once the symbols that are in the
+    /// window have been solved (see `DecoderConfigBuilder::late_recovery`).
     ///
     /// Symbols that did arrive between or after the missing ones are still
     /// delivered, with one `UnrecoverableGap` per run of missing IDs.
@@ -242,11 +246,20 @@ impl<P: FeedbackPolicy> Decoder<P> {
             if first_missing >= self.encoder_win_min {
                 return;
             }
-            let resume = self
-                .buffer
-                .ids_from(first_missing)
-                .next()
-                .map_or(self.encoder_win_min, |id| id.min(self.encoder_win_min));
+            let buffered = self.buffer.ids_from(first_missing).next();
+            let recoverable = if self.config.late_recovery {
+                self.matrix
+                    .first_recoverable(first_missing, self.encoder_win_min)
+            } else {
+                None
+            };
+            let resume = [buffered, recoverable]
+                .into_iter()
+                .flatten()
+                .fold(self.encoder_win_min, SourceSymbolId::min);
+            if resume == first_missing {
+                return;
+            }
             events.push(DecoderEvent::UnrecoverableGap {
                 first_missing,
                 count: resume - first_missing,

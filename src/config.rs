@@ -238,6 +238,8 @@ pub struct DecoderConfig {
     ///
     /// [`DefaultDecoder`]: crate::codec::DefaultDecoder
     pub(crate) feedback_every: u32,
+    /// See [`DecoderConfigBuilder::late_recovery`].
+    pub(crate) late_recovery: bool,
 }
 
 impl DecoderConfig {
@@ -257,6 +259,9 @@ impl DecoderConfig {
     pub fn feedback_every(&self) -> u32 {
         self.feedback_every
     }
+    pub fn late_recovery(&self) -> bool {
+        self.late_recovery
+    }
 }
 
 /// Builder for [`DecoderConfig`].
@@ -266,6 +271,7 @@ pub struct DecoderConfigBuilder {
     field: Field,
     max_matrix_rows: usize,
     feedback_every: u32,
+    late_recovery: bool,
 }
 
 impl DecoderConfigBuilder {
@@ -275,6 +281,7 @@ impl DecoderConfigBuilder {
             field: Field::Gf2_8,
             max_matrix_rows: 512,
             feedback_every: 16,
+            late_recovery: true,
         }
     }
 
@@ -291,6 +298,17 @@ impl DecoderConfigBuilder {
         self
     }
 
+    /// Whether to wait for symbols that have left the encoder's window but can
+    /// still be solved from equations already received (default: `true`).
+    ///
+    /// This recovers more under bursty loss at no cost in bandwidth.  As
+    /// delivery is in order, later symbols wait too, so the worst-case latency
+    /// goes up.  Turn it off when late data is as good as lost.
+    pub fn late_recovery(mut self, on: bool) -> Self {
+        self.late_recovery = on;
+        self
+    }
+
     pub fn build(self) -> Result<DecoderConfig> {
         if self.symbol_size == 0 || self.symbol_size > 65_535 {
             return Err(DelpError::InvalidSymbolSize(self.symbol_size));
@@ -300,6 +318,7 @@ impl DecoderConfigBuilder {
             field: self.field,
             max_matrix_rows: self.max_matrix_rows,
             feedback_every: self.feedback_every,
+            late_recovery: self.late_recovery,
         })
     }
 }

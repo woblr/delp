@@ -12,6 +12,7 @@ mod bench;
 mod demo;
 mod recv;
 mod send;
+mod sim;
 
 #[derive(Parser)]
 #[command(name = "delp", version, about = "delp FEC — CLI test harness")]
@@ -19,6 +20,7 @@ mod send;
 delp is a pure-Rust forward-error-correction library.  This CLI exposes:
 
   send / recv      file transfer over UDP with simulated packet loss
+  sim              recovery and latency over a simulated lossy network
   bench            encoder + decoder throughput (MB/s)
   demo altc        live wire-size proof of Adaptive Loss-Targeted Coding
   demo generation  multi-cycle Cauchy session past the RFC 9407 cap
@@ -105,6 +107,39 @@ enum Command {
         #[arg(long, default_value = "0.0")]
         loss_rate: f64,
     },
+    /// Measure recovery and latency over a simulated lossy network.
+    Sim {
+        #[arg(long, default_value = "10000")]
+        symbols: u32,
+        /// Independent runs to combine.
+        #[arg(long, default_value = "10")]
+        runs: u64,
+        #[arg(long, default_value = "32")]
+        window: usize,
+        /// FEC redundancy ratio numer:denom.
+        #[arg(long, default_value = "1:4")]
+        fec: String,
+        /// Average packet loss rate.
+        #[arg(long, default_value = "0.05")]
+        loss: f64,
+        /// Mean length of a loss burst in packets (default: independent losses).
+        #[arg(long)]
+        burst: Option<f64>,
+        /// Milliseconds between source symbols.
+        #[arg(long, default_value = "1.0")]
+        interval_ms: f64,
+        /// One-way delay in milliseconds.
+        #[arg(long, default_value = "25.0")]
+        delay_ms: f64,
+        /// Extra random delay per packet in milliseconds; causes reordering.
+        #[arg(long, default_value = "0.0")]
+        jitter_ms: f64,
+        #[arg(long, default_value = "1")]
+        seed: u64,
+        /// Only simulate this strategy (default: all).
+        #[arg(long, value_enum)]
+        strategy: Option<Strategy>,
+    },
     /// Live demos of delp-specific features.
     Demo {
         #[command(subcommand)]
@@ -183,6 +218,34 @@ async fn main() -> anyhow::Result<()> {
             strategy,
             loss_rate,
         } => bench::run(symbol_size, window, symbols, strategy, loss_rate),
+        Command::Sim {
+            symbols,
+            runs,
+            window,
+            fec,
+            loss,
+            burst,
+            interval_ms,
+            delay_ms,
+            jitter_ms,
+            seed,
+            strategy,
+        } => {
+            let us = |ms: f64| (ms * 1000.0) as u64;
+            let sc = sim::Scenario {
+                symbols,
+                window,
+                fec: parse_fec_ratio(&fec)?,
+                loss,
+                burst: burst.unwrap_or_else(|| sim::independent_burst(loss)),
+                interval_us: us(interval_ms),
+                delay_us: us(delay_ms),
+                jitter_us: us(jitter_ms),
+                seed,
+            };
+            let strategies = strategy.map_or(Strategy::value_variants().to_vec(), |s| vec![s]);
+            sim::run(&sc, &strategies, runs)
+        }
         Command::Demo { what } => match what {
             DemoCmd::Altc {
                 window,
