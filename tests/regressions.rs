@@ -272,3 +272,69 @@ fn last_source_id_does_not_wrap_delivery() {
     );
     assert!(before > 0 && d.next_delivery_id() >= before);
 }
+
+/// Feed a window-2 stream in which 0, 1 and 2 are lost, and log deliveries
+/// `(id, 0)` and gaps `(first, count)`.
+fn overlapping_equations(late_recovery: bool) -> Vec<(u32, u32)> {
+    let cfg = DecoderConfig::builder(16).late_recovery(late_recovery);
+    let (mut e, mut d) = (enc(2), DefaultDecoder::with_defaults(cfg.build().unwrap()));
+    let mut log = vec![];
+    for i in 0..4 {
+        let s = src(&mut e, i);
+        let mut pkts = vec![];
+        if i == 3 {
+            pkts.push(s);
+        }
+        if i > 0 {
+            pkts.push(raw(e.generate_coded().unwrap().unwrap())); // covers i-1 and i
+        }
+        for p in pkts {
+            let events = match delp::wire::DelpPacket::parse(&p).unwrap() {
+                delp::wire::DelpPacket::Source(p) => d.handle_source(&p),
+                delp::wire::DelpPacket::Coded(p) => d.handle_coded(&p),
+                _ => unreachable!(),
+            };
+            for ev in events.unwrap() {
+                match ev {
+                    DecoderEvent::SourceReady { id, data } => {
+                        assert_eq!(&data[..], &sym(id)[..]);
+                        log.push((id, 0));
+                    }
+                    DecoderEvent::UnrecoverableGap {
+                        first_missing,
+                        count,
+                    } => log.push((first_missing, count)),
+                    DecoderEvent::SendFeedback(_) => {}
+                }
+            }
+        }
+    }
+    log
+}
+
+/// Symbol 0 leaves the window while {0,1} and {1,2} are unsolved.  Once 3
+/// arrives, {2,3} yields 2, then 1, then 0.
+#[test]
+fn evicted_symbols_are_recovered_from_earlier_equations() {
+    assert_eq!(
+        overlapping_equations(true),
+        [(0, 0), (1, 0), (2, 0), (3, 0)]
+    );
+    assert_eq!(overlapping_equations(false)[0], (0, 1));
+}
+
+/// One equation for two evicted symbols can never be solved: do not wait.
+#[test]
+fn hopeless_symbols_are_given_up_at_once() {
+    let (mut e, mut d) = (enc(2), dec());
+    src(&mut e, 0);
+    src(&mut e, 1);
+    let c01 = raw(e.generate_coded().unwrap().unwrap());
+    let (s2, s3) = (src(&mut e, 2), src(&mut e, 3));
+    let c23 = raw(e.generate_coded().unwrap().unwrap());
+    let mut got = vec![];
+    for p in [&c01, &s2, &s3, &c23] {
+        got.extend(feed(&mut d, p));
+    }
+    assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [2, 3]);
+}
