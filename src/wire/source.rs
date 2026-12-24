@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use super::common::{CommonHeader, PacketType};
 use crate::error::{DelpError, Result};
 
@@ -50,6 +52,12 @@ impl<'a> SourcePacket<'a> {
         };
 
         let source_symbol_id = u32::from_be_bytes(buf[id_off..id_off + 4].try_into().unwrap());
+        if header.hdr_len_bytes() != id_off + 4 {
+            return Err(DelpError::InvalidHeaderLength {
+                hdr_len_words: header.hdr_len_words,
+                packet_len: buf.len(),
+            });
+        }
         let payload = &buf[id_off + 4..];
 
         Ok(Self {

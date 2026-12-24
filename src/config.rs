@@ -1,4 +1,5 @@
 use crate::error::{DelpError, Result};
+use crate::wire::ev::MAX_SOURCE_IDS;
 
 /// Which Galois field to use for coefficient arithmetic.
 ///
@@ -19,11 +20,11 @@ pub enum Field {
 ///
 /// | Strategy    | MDS guarantee | Max window | Notes                        |
 /// |-------------|---------------|------------|------------------------------|
-/// | Vandermonde | none¹         | 254 (GF2⁸) | lower per-coef cost          |
-/// | Cauchy      | **proven**    | 128 (GF2⁸) | every k×k submatrix full rank|
+/// | Vandermonde | none¹         | 255        | lower per-coef cost          |
+/// | Cauchy      | **proven**    | 128 (GF2⁸), 7 (GF2⁴) | every k×k submatrix full rank|
 ///
 /// ¹ Vandermonde can produce linearly-dependent rows when
-///   `src_id * coded_id mod 254` collides across different (src, coded) pairs.
+///   `src_id * coded_id mod 255` collides across different (src, coded) pairs.
 ///
 /// **Default:** `Vandermonde` — compatible with the original Delp protocol.
 /// Use `Cauchy` when you need guaranteed recovery from any k-erasure pattern.
@@ -38,8 +39,8 @@ pub enum MatrixStrategy {
 
     /// `coef(src, coded) = 1 / (src XOR (128 + coded))` in GF(2⁸)
     ///
-    /// Every square submatrix is provably full rank.  Requires
-    /// `src_id < 128` and `coded_id < 128`; enforced at runtime.
+    /// Every square submatrix is provably full rank.  IDs are taken modulo
+    /// 128, which is why the window is limited to 128 symbols.
     Cauchy,
 }
 
@@ -90,7 +91,7 @@ impl EncoderConfig {
     /// use delp::config::{EncoderConfig, Field};
     ///
     /// let cfg = EncoderConfig::builder(1024)
-    ///     .window_capacity(512)
+    ///     .window_capacity(128)
     ///     .field(Field::Gf2_8)
     ///     .fec_rate(1, 4)   // 1 coded packet every 4 source packets
     ///     .build()
@@ -139,7 +140,7 @@ impl EncoderConfigBuilder {
     fn new(symbol_size: usize) -> Self {
         Self {
             symbol_size,
-            window_capacity: 256,
+            window_capacity: 128,
             field: Field::Gf2_8,
             fec_numer: 1,
             fec_denom: 4,
@@ -148,7 +149,9 @@ impl EncoderConfigBuilder {
         }
     }
 
-    /// Maximum source symbols in the encoding window (default: 256).
+    /// Maximum source symbols in the encoding window (default: 128).
+    ///
+    /// At most 255, the number of IDs an encoding vector can carry.
     pub fn window_capacity(mut self, n: usize) -> Self {
         self.window_capacity = n;
         self
@@ -192,7 +195,7 @@ impl EncoderConfigBuilder {
         if self.symbol_size == 0 || self.symbol_size > 65_535 {
             return Err(DelpError::InvalidSymbolSize(self.symbol_size));
         }
-        if self.window_capacity == 0 {
+        if self.window_capacity == 0 || self.window_capacity > MAX_SOURCE_IDS {
             return Err(DelpError::InvalidWindowCapacity);
         }
         if self.fec_denom == 0 {
@@ -230,8 +233,10 @@ pub struct DecoderConfig {
     /// Maximum number of coded equations held simultaneously in the
     /// decoding matrix.  Rows beyond this limit are discarded.
     pub(crate) max_matrix_rows: usize,
-    /// Decoder emits a `WindowUpdate` feedback packet after every
+    /// [`DefaultDecoder`] emits a feedback packet after every
     /// `feedback_every` received packets (source or coded).
+    ///
+    /// [`DefaultDecoder`]: crate::codec::DefaultDecoder
     pub(crate) feedback_every: u32,
 }
 

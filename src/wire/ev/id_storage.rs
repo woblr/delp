@@ -6,6 +6,8 @@
 /// | 0b01       | UncompressedEdges  | Raw `b_id`-bit block-edge values                 |
 /// | 0b10       | CompressedList     | Delta-encoded list of every source ID            |
 /// | 0b11       | CompressedEdges    | Delta-encoded block-edge boundaries              |
+use alloc::vec::Vec;
+
 use crate::error::{DelpError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +38,8 @@ impl IdStorageFormat {
         }
     }
 
-    /// Choose the most bandwidth-efficient format for a given ID set.
+    /// Choose the most bandwidth-efficient format for a strictly ascending
+    /// ID set.
     pub fn best_for(ids: &[u32]) -> Self {
         if ids.is_empty() {
             return Self::None;
@@ -44,9 +47,17 @@ impl IdStorageFormat {
         if is_contiguous(ids) {
             return Self::None;
         }
-        // For now always use CompressedList for non-contiguous sets.
-        // A production implementation would compare wire sizes and pick the minimum.
-        Self::CompressedList
+        // Both compressed formats store 16-bit gaps.
+        if ids.windows(2).any(|w| w[1] - w[0] > u16::MAX as u32) {
+            return Self::UncompressedEdges;
+        }
+        let list_bytes = (ids.len() - 1) * 2;
+        let edge_bytes = to_blocks(ids).len() * 4;
+        if edge_bytes < list_bytes {
+            Self::CompressedEdges
+        } else {
+            Self::CompressedList
+        }
     }
 }
 
@@ -55,6 +66,9 @@ impl IdStorageFormat {
 /// Encode source IDs into a raw byte vector according to `format`.
 /// The returned bytes are NOT padded; the caller pads to 32-bit boundary.
 pub fn encode(ids: &[u32], format: IdStorageFormat) -> Vec<u8> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
     match format {
         IdStorageFormat::None => {
             // No bit field needed — IDs are implicit from first_src_id + nb_ids.
@@ -123,7 +137,8 @@ pub fn decode(
 ) -> Result<(Vec<u32>, usize)> {
     match format {
         IdStorageFormat::None => {
-            let ids = (0..nb_ids as u32).map(|i| first_src_id + i).collect();
+            let mut ids = Vec::with_capacity(nb_ids);
+            push_run(&mut ids, first_src_id as u64, nb_ids as u64, nb_ids)?;
             Ok((ids, 0))
         }
         IdStorageFormat::CompressedList => decode_compressed_list(buf, nb_ids, first_src_id),
@@ -137,11 +152,11 @@ fn decode_compressed_list(
     nb_ids: usize,
     first_src_id: u32,
 ) -> Result<(Vec<u32>, usize)> {
+    if nb_ids == 0 {
+        return Ok((Vec::new(), 0));
+    }
     let mut ids = Vec::with_capacity(nb_ids);
     ids.push(first_src_id);
-    if nb_ids == 1 {
-        return Ok((ids, 0));
-    }
 
     let needed = (nb_ids - 1) * 2; // 16 bits per delta
     if buf.len() < needed {
@@ -154,7 +169,7 @@ fn decode_compressed_list(
     let mut prev = first_src_id;
     for _ in 1..nb_ids {
         let delta = reader.read_bits(16);
-        prev += delta;
+        prev = prev.checked_add(delta).ok_or(ID_OVERFLOW)?;
         ids.push(prev);
     }
     let bytes_read = reader.bytes_consumed();
@@ -178,13 +193,10 @@ fn decode_uncompressed_edges(
         let start_delta = u32::from_be_bytes(buf[off..off + 4].try_into().unwrap());
         let end_delta = u32::from_be_bytes(buf[off + 4..off + 8].try_into().unwrap());
         off += 8;
-        let start = first_src_id + start_delta;
-        let end = first_src_id + end_delta;
-        for id in start..end {
-            ids.push(id);
-        }
+        let len = end_delta.saturating_sub(start_delta);
+        let start = first_src_id as u64 + start_delta as u64;
+        push_run(&mut ids, start, len as u64, nb_ids)?;
     }
-    ids.truncate(nb_ids);
     Ok((ids, off))
 }
 
@@ -195,29 +207,50 @@ fn decode_compressed_edges(
 ) -> Result<(Vec<u32>, usize)> {
     let mut ids = Vec::with_capacity(nb_ids);
     let mut reader = BitReader::new(buf);
-    let mut abs = 0u32;
+    let mut abs = first_src_id as u64;
     while ids.len() < nb_ids {
         if reader.remaining_bits() < 32 {
             return Err(DelpError::MalformedEncodingVector {
                 reason: "CompressedEdges truncated",
             });
         }
-        let d_start = reader.read_bits(16);
-        let d_len = reader.read_bits(16);
-        let start = first_src_id + abs + d_start;
-        abs = start - first_src_id + d_len;
-        for id in start..start + d_len {
-            ids.push(id);
-        }
+        let start = abs + reader.read_bits(16) as u64;
+        let len = reader.read_bits(16) as u64;
+        push_run(&mut ids, start, len, nb_ids)?;
+        abs = start + len;
     }
-    ids.truncate(nb_ids);
     Ok((ids, reader.bytes_consumed()))
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
 
+const ID_OVERFLOW: DelpError = DelpError::MalformedEncodingVector {
+    reason: "source ID overflows u32",
+};
+
+/// Append the `len` IDs starting at `start`, rejecting runs that are empty,
+/// exceed the declared `nb_ids`, or leave the u32 ID space.  The checks come
+/// first, so a hostile length never turns into work or memory.
+fn push_run(ids: &mut Vec<u32>, start: u64, len: u64, nb_ids: usize) -> Result<()> {
+    if len == 0 && nb_ids != 0 {
+        return Err(DelpError::MalformedEncodingVector {
+            reason: "empty source ID block",
+        });
+    }
+    if len > (nb_ids - ids.len()) as u64 {
+        return Err(DelpError::MalformedEncodingVector {
+            reason: "source ID blocks exceed NB_IDS",
+        });
+    }
+    if start + len > u32::MAX as u64 + 1 {
+        return Err(ID_OVERFLOW);
+    }
+    ids.extend((start..start + len).map(|id| id as u32));
+    Ok(())
+}
+
 fn is_contiguous(ids: &[u32]) -> bool {
-    ids.windows(2).all(|w| w[1] == w[0] + 1)
+    ids.windows(2).all(|w| w[0].checked_add(1) == Some(w[1]))
 }
 
 /// Split a sorted ID slice into contiguous blocks of (start, end_exclusive).
@@ -361,6 +394,31 @@ mod tests {
     fn best_for_contiguous() {
         let ids: Vec<u32> = (10..20).collect();
         assert_eq!(IdStorageFormat::best_for(&ids), IdStorageFormat::None);
+    }
+
+    #[test]
+    fn best_for_picks_smallest() {
+        // Two long runs: edges cost 8 bytes, a list would cost 38.
+        let runs: Vec<u32> = (0..10).chain(20..30).collect();
+        assert_eq!(
+            IdStorageFormat::best_for(&runs),
+            IdStorageFormat::CompressedEdges
+        );
+        // Isolated IDs: a list costs 2 bytes per ID, edges 4.
+        let sparse = [1u32, 3, 5, 7];
+        assert_eq!(
+            IdStorageFormat::best_for(&sparse),
+            IdStorageFormat::CompressedList
+        );
+        // A gap that does not fit in 16 bits.
+        let far = [1u32, 100_000];
+        assert_eq!(
+            IdStorageFormat::best_for(&far),
+            IdStorageFormat::UncompressedEdges
+        );
+        for ids in [&runs[..], &sparse[..], &far[..]] {
+            round_trip(ids, IdStorageFormat::best_for(ids));
+        }
     }
 
     #[test]

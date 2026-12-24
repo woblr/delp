@@ -10,9 +10,9 @@ Links where retransmission is too expensive to wait out: real-time video and aud
 
 ## Status
 
-The library compiles, runs, and passes its full test suite (codec round trips, wire format, SIMD kernels, property tests, stress tests, async transport, long-session Cauchy). It cross-compiles for aarch64. CI runs format, clippy with warnings denied, every feature combination, an MSRV build, and a documentation build.
+The library compiles, runs, and passes its full test suite (codec round trips, wire format, SIMD kernels, property tests, hostile-input tests, stress tests, async transport, long-session Cauchy, and CLI transfers). CI runs format, clippy with warnings denied, the tests on x86-64 and aarch64 Linux, `no_std` builds, builds on Rust 1.82 (the MSRV), 1.85 and 1.90, `cargo audit`, a short run of each fuzz target, and a documentation build.
 
-What is not in the box yet: a fuzz harness against the wire-format parsers, a `cargo-audit` integration in CI, multi-version MSRV testing, and a deployment-grade audit by anyone other than the author. The public API is not yet stable; expect breaking changes before a 1.0 tag.
+Packets are neither encrypted nor authenticated. A malformed datagram is dropped, but someone who can forge valid ones can inject data or make the receiver skip ahead; run delp inside an authenticated channel if that matters. The code has not been audited by anyone other than the author. The public API is not yet stable; expect breaking changes.
 
 ## Install
 
@@ -24,6 +24,10 @@ Library:
 With the optional async UDP transport (`FecSender`, `FecReceiver`, `DelpSession`):
 
     delp = { version = "1", features = ["async"] }
+
+Without the standard library (needs `alloc`; SIMD is then chosen by the compile-time target features):
+
+    delp = { version = "1", default-features = false }
 
 CLI:
 
@@ -48,19 +52,19 @@ Sender:
 
     delp send --file input.bin --dest 127.0.0.1:9000 --loss-rate 0.10
 
-The sender drops a configurable fraction of source packets before they hit the wire and announces the file's SHA-256 in a session-start frame. The receiver verifies the digest before writing the output, so a successful run is a byte-exact recovery, not a "looks fine" recovery.
+The sender drops a configurable fraction of source and coded packets before they hit the wire and announces the file's SHA-256 in a session-start frame. The receiver verifies the digest before writing the output, so a successful run is a byte-exact recovery, not a "looks fine" recovery.
 
 Most useful flags:
 
 | Flag | Effect |
 |---|---|
 | `--symbol-size N` | Bytes per FEC symbol (default 1024). |
-| `--window N` | Sliding-window capacity (default 32). |
-| `--fec N:D` | Redundancy ratio, `1:1` = one coded packet per source packet. |
+| `--window N` | Sliding-window capacity, at most 255, or 128 with Cauchy (default 32). |
+| `--fec N:D` | Redundancy ratio, `1:1` = one coded packet per source packet (default `1:2`). |
 | `--strategy {vandermonde,cauchy}` | Coefficient strategy. |
 | `--altc {none,recent,per-receiver}` | Adaptive subset coding (see below). |
 | `--altc-recent N` | Under `--altc recent`, cover the last N symbols. |
-| `--loss-rate F` | Drop a fraction of source packets at the sender. |
+| `--loss-rate F` | Drop a fraction of source and coded packets at the sender. |
 
 **Demos.** Two subcommands prove the two delp-specific extensions on stdout, no network needed.
 
@@ -86,30 +90,37 @@ Library:
 
 Two extensions on top of the standard sliding-window construction:
 
-- **Generation rotation.** Cauchy GF(2⁸) admits 128 distinct coded IDs per cycle because the y-point set has 128 disjoint values. delp adds a one-byte generation field to the encoding vector. The y-point assignment rotates by `(coded_id + gen·K) mod cycle` with `K` coprime to the cycle, so each generation produces a fresh batch of 128 linearly-independent coded packets. With a u8 counter that is at least 32 768 coded packets per session before the encoder needs a session reset. The wire change is backward compatible: when generation is zero the encoding vector is byte-identical to the base format.
-- **Adaptive Loss-Targeted Coding.** A coded packet does not have to cover the entire window. The encoder exposes three subset selectors: an explicit list of source IDs, the most-recent N symbols, or the IDs that a specific receiver has not yet acknowledged. Smaller covers translate directly into fewer GF multiplications at the encoder, sparser rows at the decoder, and (under Cauchy, where the coefficient list is sent explicitly) shorter packets on the wire.
+- **Generation rotation.** Cauchy GF(2⁸) admits 128 distinct coded IDs per cycle because the y-point set has 128 disjoint values. delp adds a one-byte generation field to the encoding vector. The y-point assignment rotates by `(coded_id + gen·K) mod cycle` with `K` coprime to the cycle, so a coded ID that comes round again uses a different row than in the previous cycle and the session never has to be reset. The field has 128 distinct rows for any one position of the window, which is as many as a window of at most 128 symbols can use; a long session keeps getting useful rows because its window moves on. The wire change is backward compatible: when generation is zero the encoding vector is byte-identical to the base format.
+- **Adaptive Loss-Targeted Coding.** A coded packet does not have to cover the entire window. The encoder exposes three subset selectors: an explicit list of source IDs, the most-recent N symbols, or the IDs that a specific receiver has not yet acknowledged. Smaller covers translate directly into fewer GF multiplications at the encoder, sparser rows at the decoder, and (under Cauchy, where the coefficient list is sent explicitly) shorter packets on the wire. A reserved header bit marks packets that do not reach back to the start of the window, so the receiver does not mistake a small cover for a window that has moved on.
 
 ## Performance
 
-Numbers below are from `delp bench` on a single x86-64 machine with AVX2 detected at runtime, 1024-byte symbols, in-process loopback (no UDP, no loss). Treat as orientation, not as benchmark results.
+Median of five runs of `delp bench --window 64` on an Apple M1 (NEON), 1024-byte symbols, one coded packet per source packet, no network. Treat as orientation, not as benchmark results.
 
-| Strategy    | Encode    | Decode   |
-|-------------|-----------|----------|
-| Vandermonde | ~290 MB/s | ~35 MB/s |
-| Cauchy      | ~480 MB/s | ~20 MB/s |
+| Strategy    | Encode    | Decode, no loss | Decode, 10 % source loss |
+|-------------|-----------|-----------------|--------------------------|
+| Vandermonde | ~315 MB/s | ~595 MB/s       | ~495 MB/s                |
+| Cauchy      | ~325 MB/s | ~605 MB/s       | ~490 MB/s                |
 
-The encode path is dominated by the SIMD multiply-accumulate; the numbers track vector width on different hardware. Decode is bound by the Gaussian-elimination row substitution and is the main optimisation target left in the codec.
+Encoding is dominated by the SIMD multiply-accumulate and scales with the window size. Decoding does work only for packets that cover a missing symbol. Use `--loss-rate` to see the effect of loss on your hardware.
 
 ## Tests
 
-`cargo test --workspace --all-features` runs 136 tests grouped as:
+`cargo test --workspace --all-features` covers:
 
-- Codec, wire format, and GF axioms (~100 tests inside the library).
-- Async UDP transport, end-to-end on loopback.
-- Property tests over random loss patterns and SIMD kernels (12 tests, proptest).
+- Codec, wire format, and GF axioms (unit tests inside the library).
+- Async UDP transport on loopback, including full-duplex sessions and backpressure.
+- Property tests over random loss patterns and SIMD kernels (proptest).
+- Hostile input: random and mutated datagrams, and loss combined with reordering and duplication.
+- Regression tests for bugs fixed so far.
 - Stress tests with random, bursty, and head-of-stream loss patterns.
 - A 1 200-packet Cauchy session that crosses the per-cycle boundary.
 - ALTC subset-coding integration tests.
+- File transfers with the real `delp` binary.
+
+Fuzz targets for the parsers, the decoder and the encoder live in `fuzz/` and need a nightly toolchain and [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz):
+
+    cargo +nightly fuzz run decoder
 
 ## License
 

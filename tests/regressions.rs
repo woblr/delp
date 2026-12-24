@@ -1,0 +1,274 @@
+//! Regression tests: each of these failed (wrong data, lost data, or a panic)
+//! before the behaviour it describes was fixed.
+
+use bytes::Bytes;
+use delp::codec::{DecoderEvent, DefaultDecoder, DefaultEncoder, EncoderOutput};
+use delp::config::{BackpressureMode, DecoderConfig, EncoderConfig};
+use delp::wire::{
+    coded::CodedPacket, ev::EncodingVector, feedback::FeedbackPacket, source::SourcePacket,
+};
+fn enc(w: usize) -> DefaultEncoder {
+    DefaultEncoder::with_defaults(
+        EncoderConfig::builder(16)
+            .window_capacity(w)
+            .fec_rate(0, 1)
+            .backpressure(BackpressureMode::EvictOldest)
+            .build()
+            .unwrap(),
+    )
+}
+fn dec() -> DefaultDecoder {
+    DefaultDecoder::with_defaults(DecoderConfig::builder(16).build().unwrap())
+}
+fn sym(i: u32) -> Vec<u8> {
+    (0..16).map(|b| (i * 31 + b * 7 + 1) as u8).collect()
+}
+fn raw(o: EncoderOutput) -> Vec<u8> {
+    match o {
+        EncoderOutput::Source(b) | EncoderOutput::Coded(b) => b,
+    }
+}
+fn feed(d: &mut DefaultDecoder, p: &[u8]) -> Vec<(u32, Bytes)> {
+    let ev = if p[3] == 0 {
+        d.handle_source(&SourcePacket::parse(p).unwrap())
+    } else {
+        d.handle_coded(&CodedPacket::parse(p).unwrap())
+    }
+    .unwrap();
+    ev.into_iter()
+        .filter_map(|e| match e {
+            DecoderEvent::SourceReady { id, data } => Some((id, data)),
+            _ => None,
+        })
+        .collect()
+}
+fn src(e: &mut DefaultEncoder, i: u32) -> Vec<u8> {
+    raw(e.submit_source(Bytes::from(sym(i))).unwrap().remove(0))
+}
+fn check(got: &[(u32, Bytes)], n: u32) {
+    for (id, d) in got {
+        assert_eq!(&d[..], &sym(*id)[..], "CORRUPT symbol {id}");
+    }
+    assert_eq!(
+        got.iter().map(|g| g.0).collect::<Vec<_>>(),
+        (0..n).collect::<Vec<_>>()
+    );
+}
+#[test]
+fn late_source_is_row_pivot() {
+    let (mut e, mut d) = (enc(8), dec());
+    let s: Vec<_> = (0..2).map(|i| src(&mut e, i)).collect();
+    let c = raw(e.generate_coded().unwrap().unwrap());
+    let mut got = feed(&mut d, &c);
+    got.extend(feed(&mut d, &s[0]));
+    check(&got, 2);
+}
+#[test]
+fn late_source_then_more_coded() {
+    let (mut e, mut d) = (enc(8), dec());
+    let s: Vec<_> = (0..2).map(|i| src(&mut e, i)).collect();
+    let c = raw(e.generate_coded().unwrap().unwrap());
+    let mut got = feed(&mut d, &c);
+    got.extend(feed(&mut d, &s[0]));
+    src(&mut e, 2);
+    src(&mut e, 3);
+    for _ in 0..3 {
+        let c = raw(e.generate_coded().unwrap().unwrap());
+        got.extend(feed(&mut d, &c));
+    }
+    check(&got, 4);
+}
+/// `NB_IDS` is one byte: a 256-symbol cover used to be sent as "0 IDs".
+#[test]
+fn largest_window_is_decodable_and_larger_is_rejected() {
+    let (mut e, mut d) = (enc(255), dec());
+    let s: Vec<_> = (0..255).map(|i| src(&mut e, i)).collect();
+    let c = raw(e.generate_coded().unwrap().unwrap());
+    let mut got = vec![];
+    for (i, p) in s.iter().enumerate() {
+        if i != 9 {
+            got.extend(feed(&mut d, p));
+        }
+    }
+    got.extend(feed(&mut d, &c));
+    check(&got, 255);
+
+    assert!(EncoderConfig::builder(16)
+        .window_capacity(256)
+        .build()
+        .is_err());
+    assert!(EncoderConfig::builder(16).build().is_ok());
+}
+
+#[test]
+fn altc_recent_does_not_skip() {
+    let (mut e, mut d) = (enc(8), dec());
+    let s: Vec<_> = (0..6).map(|i| src(&mut e, i)).collect();
+    let r = raw(e.generate_coded_recent(2).unwrap().unwrap());
+    let c = raw(e.generate_coded().unwrap().unwrap());
+    let mut got = vec![];
+    for i in [0usize, 2, 3, 4, 5] {
+        got.extend(feed(&mut d, &s[i]));
+    }
+    got.extend(feed(&mut d, &r));
+    got.extend(feed(&mut d, &c));
+    check(&got, 6);
+}
+#[test]
+fn duplicate_cover_ids() {
+    let (mut e, mut d) = (enc(8), dec());
+    let s: Vec<_> = (0..3).map(|i| src(&mut e, i)).collect();
+    let c = raw(e.generate_coded_targeted(&[2, 0, 1, 1]).unwrap().unwrap());
+    let mut got = feed(&mut d, &s[0]);
+    got.extend(feed(&mut d, &s[2]));
+    got.extend(feed(&mut d, &c));
+    check(&got, 3);
+}
+#[test]
+fn received_symbols_survive_gap() {
+    let (mut e, mut d) = (enc(2), dec());
+    let s: Vec<_> = (0..6).map(|i| src(&mut e, i)).collect();
+    let c = raw(e.generate_coded().unwrap().unwrap());
+    let mut got = vec![];
+    for i in [0usize, 2, 3, 4, 5] {
+        got.extend(feed(&mut d, &s[i]));
+    }
+    got.extend(feed(&mut d, &c));
+    assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [0, 2, 3, 4, 5]);
+}
+#[test]
+fn reorder_is_not_loss() {
+    let (mut e, mut d) = (enc(8), dec());
+    let s: Vec<_> = (0..6).map(|i| src(&mut e, i)).collect();
+    for i in [1usize, 0, 3, 2, 5, 4] {
+        feed(&mut d, &s[i]);
+    }
+    assert!(d.loss_rate() < 0.01, "loss {}", d.loss_rate());
+}
+#[test]
+fn sack_longer_than_255_bytes() {
+    let f = FeedbackPacket::build(0, 1, 0, 0.0, &[1, 5000]);
+    let p = FeedbackPacket::parse(&f.serialise()).unwrap();
+    assert!(p.is_acked(1));
+}
+#[test]
+fn ev_zero_len() {
+    let _ = EncodingVector::parse(&[0; 8], 0);
+}
+#[test]
+fn ev_zero_ids_list() {
+    let _ = EncodingVector::parse(&[2, 0x18, 0, 0, 0, 0, 0, 0], 0);
+}
+#[test]
+fn ev_id_overflow() {
+    let _ = EncodingVector::parse(&[2, 0x10, 9, 0, 255, 255, 255, 255], 0);
+}
+#[test]
+fn coded_truncated_cci() {
+    let _ = CodedPacket::parse(&[0x1c, 0, 1, 1]);
+}
+
+/// `DecoderConfig::feedback_every` used to be ignored.
+#[test]
+fn feedback_interval_is_honoured() {
+    let mut d = DefaultDecoder::with_defaults(
+        DecoderConfig::builder(16)
+            .feedback_every(3)
+            .build()
+            .unwrap(),
+    );
+    let mut e = enc(8);
+    let sent: Vec<bool> = (0..6)
+        .map(|i| {
+            let p = src(&mut e, i);
+            let ev = d.handle_source(&SourcePacket::parse(&p).unwrap()).unwrap();
+            ev.iter()
+                .any(|e| matches!(e, DecoderEvent::SendFeedback(_)))
+        })
+        .collect();
+    assert_eq!(sent, [false, false, true, false, false, true]);
+}
+
+/// One gap event per run of missing symbols, in order with the deliveries.
+#[test]
+fn gaps_are_reported_exactly() {
+    let (mut e, mut d) = (enc(2), dec());
+    let s: Vec<_> = (0..8).map(|i| src(&mut e, i)).collect();
+    let c = raw(e.generate_coded().unwrap().unwrap()); // covers 6 and 7
+    for i in [0usize, 3, 6, 7] {
+        feed(&mut d, &s[i]);
+    }
+    let log: Vec<(u32, u32)> = d
+        .handle_coded(&CodedPacket::parse(&c).unwrap())
+        .unwrap()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            DecoderEvent::SourceReady { id, .. } => Some((id, 0)),
+            DecoderEvent::UnrecoverableGap {
+                first_missing,
+                count,
+            } => Some((first_missing, count)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(log, [(1, 2), (3, 0), (4, 2), (6, 0), (7, 0)]);
+}
+
+/// Policies used to be handed an empty window and a zero loss rate.
+#[test]
+fn policies_see_the_real_encoder_state() {
+    use delp::policy::{EncoderState, FecRateController};
+    use delp::{AnyAckPolicy, Encoder, NoCongestionControl};
+    use std::sync::{Arc, Mutex};
+
+    type Seen = Arc<Mutex<Vec<(Vec<u32>, f64)>>>;
+    struct Spy(Seen);
+    impl FecRateController for Spy {
+        fn coded_packets_to_generate(&mut self, s: EncoderState<'_>) -> usize {
+            self.0
+                .lock()
+                .unwrap()
+                .push((s.window_ids.to_vec(), s.loss_rate));
+            0
+        }
+        fn on_feedback(&mut self, _: EncoderState<'_>, _: f64, _: u32, _: u32) {}
+    }
+
+    let seen = Seen::default();
+    let mut e = Encoder::new(
+        EncoderConfig::builder(16).build().unwrap(),
+        AnyAckPolicy,
+        NoCongestionControl,
+        Spy(seen.clone()),
+    );
+    e.submit_source(Bytes::from(sym(0))).unwrap();
+    e.handle_feedback(0, &FeedbackPacket::build(1, 0, 0, 0.5, &[]));
+    e.submit_source(Bytes::from(sym(1))).unwrap();
+    assert_eq!(*seen.lock().unwrap(), [(vec![0], 0.0), (vec![1], 0.5)]);
+}
+
+/// Found by the `decoder` fuzz target.
+#[test]
+fn coded_id_zero_is_rejected() {
+    let ev = EncodingVector::vandermonde(delp::Field::Gf2_8, 0, [0u32, 1].into_iter().collect());
+    let p = CodedPacket::serialise(0, &ev, &[0; 16], &[], None);
+    assert!(dec()
+        .handle_coded(&CodedPacket::parse(&p).unwrap())
+        .is_err());
+}
+
+/// Delivering ID `u32::MAX` would restart the delivery sequence at 0.
+#[test]
+fn last_source_id_does_not_wrap_delivery() {
+    let mut d = dec();
+    feed(
+        &mut d,
+        &SourcePacket::serialise(u32::MAX, &[1; 16], &[], None),
+    );
+    let before = d.next_delivery_id();
+    feed(
+        &mut d,
+        &SourcePacket::serialise(u32::MAX, &[1; 16], &[], None),
+    );
+    assert!(before > 0 && d.next_delivery_id() >= before);
+}

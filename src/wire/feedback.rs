@@ -1,3 +1,5 @@
+use alloc::{vec, vec::Vec};
+
 use super::common::{CciLength, CommonHeader, PacketType};
 use crate::error::{DelpError, Result};
 
@@ -14,6 +16,11 @@ use crate::error::{DelpError, Result};
 /// source symbol `first_src_id + i`.  A set bit means "acknowledged".
 #[derive(Debug, Clone)]
 pub struct FeedbackPacket {
+    /// Congestion-control information (0, 4, 8 or 12 bytes), handed to
+    /// [`CongestionControl::process_cci`] by the encoder.
+    ///
+    /// [`CongestionControl::process_cci`]: crate::policy::CongestionControl::process_cci
+    pub cci: Vec<u8>,
     pub tsi: Option<u32>,
     pub nb_missing_src: u32,
     pub nb_not_used_coded: u32,
@@ -22,10 +29,14 @@ pub struct FeedbackPacket {
     /// Packet loss rate, encoded as `plr * 256 / 100` (saturating at 255).
     pub plr_raw: u8,
     /// SACK bit vector — each bit acknowledges one source symbol ID.
+    /// At most [`FeedbackPacket::MAX_SACK_BYTES`] long.
     pub sack: Vec<u8>,
 }
 
 impl FeedbackPacket {
+    /// Longest SACK vector the one-byte size field can describe.
+    pub const MAX_SACK_BYTES: usize = u8::MAX as usize;
+
     // ── PLR helpers ──────────────────────────────────────────────────────
 
     /// Encode a loss rate in \[0.0, 1.0\] to the wire `plr` byte.
@@ -43,7 +54,9 @@ impl FeedbackPacket {
     /// Build a feedback packet.
     ///
     /// `acked_ids` — sorted slice of source IDs that have been received
-    /// and should be acknowledged.  The smallest ID becomes `first_src_id`.
+    /// and should be acknowledged.  IDs below `first_src_id`, or too far above
+    /// it to fit in [`Self::MAX_SACK_BYTES`], are left out; the receiver
+    /// acknowledges them in a later packet.
     pub fn build(
         first_src_id: u32,
         nb_missing_src: u32,
@@ -53,6 +66,7 @@ impl FeedbackPacket {
     ) -> Self {
         let sack = build_sack(first_src_id, acked_ids);
         Self {
+            cci: Vec::new(),
             tsi: None,
             nb_missing_src,
             nb_not_used_coded,
@@ -64,23 +78,31 @@ impl FeedbackPacket {
 
     // ── Serialisation ────────────────────────────────────────────────────
 
+    /// # Panics
+    ///
+    /// Panics if `cci` is not 0, 4, 8 or 12 bytes long.
     pub fn serialise(&self) -> Vec<u8> {
-        let sack_bytes = self.sack.len();
+        assert!(self.cci.len() % 4 == 0 && self.cci.len() <= 12);
+        let cci_words = (self.cci.len() / 4) as u8;
+        let sack = &self.sack[..self.sack.len().min(Self::MAX_SACK_BYTES)];
+        let sack_bytes = sack.len();
         let sack_padded = (sack_bytes + 3) & !3; // round up to 32-bit
         let tsi_words = self.tsi.is_some() as u8;
-        // hdr: 1(common) + tsi_words + 2(nb_missing+nb_not_used) + 1(first+plr+sack_size+pad)
-        let hdr_words: u8 = 1 + tsi_words + 2 + 1;
-        let total = hdr_words as usize * 4 + sack_padded;
+        // hdr: 1(common) + cci + tsi + 4(fixed body) + SACK.  Feedback has no
+        // payload, so the header length is the packet length.
+        let hdr_words = 1 + cci_words + tsi_words + 4 + (sack_padded / 4) as u8;
+        let total = hdr_words as usize * 4;
 
         let hdr = CommonHeader::new(
             PacketType::Feedback,
-            CciLength::Zero,
+            CciLength::from_words(cci_words),
             self.tsi.is_some(),
             hdr_words,
         );
 
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(&hdr.to_bytes());
+        out.extend_from_slice(&self.cci);
         if let Some(t) = self.tsi {
             out.extend_from_slice(&t.to_be_bytes());
         }
@@ -90,7 +112,7 @@ impl FeedbackPacket {
         out.push(self.plr_raw);
         out.push(sack_bytes as u8);
         out.extend_from_slice(&[0u8; 2]); // padding
-        out.extend_from_slice(&self.sack);
+        out.extend_from_slice(sack);
         // Pad SACK to 32-bit boundary
         out.resize(out.len() + (sack_padded - sack_bytes), 0);
         out
@@ -100,7 +122,11 @@ impl FeedbackPacket {
 
     pub fn parse(buf: &[u8]) -> Result<Self> {
         let header = CommonHeader::parse(buf)?;
+        if header.packet_type()? != PacketType::Feedback {
+            return Err(DelpError::UnknownPacketType(buf[3]));
+        }
         let off = header.body_offset();
+        let cci_end = CommonHeader::SIZE + header.cci_length().bytes();
 
         // Fixed body: nb_missing(4) + nb_not_used(4) + first_src_id(4)
         //           + plr(1) + sack_size(1) + pad(2) = 16 bytes
@@ -112,11 +138,7 @@ impl FeedbackPacket {
         }
 
         let tsi = if header.has_tsi() {
-            let t = u32::from_be_bytes(
-                buf[CommonHeader::SIZE..CommonHeader::SIZE + 4]
-                    .try_into()
-                    .unwrap(),
-            );
+            let t = u32::from_be_bytes(buf[cci_end..cci_end + 4].try_into().unwrap());
             Some(t)
         } else {
             None
@@ -139,6 +161,7 @@ impl FeedbackPacket {
         let sack = buf[sack_start..sack_start + sack_size].to_vec();
 
         Ok(Self {
+            cci: buf[CommonHeader::SIZE..cci_end].to_vec(),
             tsi,
             nb_missing_src,
             nb_not_used_coded,
@@ -173,7 +196,8 @@ impl FeedbackPacket {
             .flat_map(move |(byte_idx, &byte)| {
                 (0..8u32).filter_map(move |bit| {
                     if (byte >> (7 - bit)) & 1 == 1 {
-                        Some(base + byte_idx as u32 * 8 + bit)
+                        // IDs past u32::MAX do not exist; ignore such bits.
+                        base.checked_add(byte_idx as u32 * 8 + bit)
                     } else {
                         None
                     }
@@ -195,7 +219,7 @@ fn build_sack(first_src_id: u32, acked_ids: &[u32]) -> Vec<u8> {
     }
 
     let span = (last_id - first_src_id) as usize + 1;
-    let byte_len = span.div_ceil(8);
+    let byte_len = span.div_ceil(8).min(FeedbackPacket::MAX_SACK_BYTES);
     let mut sack = vec![0u8; byte_len];
 
     for &id in acked_ids {
@@ -205,7 +229,9 @@ fn build_sack(first_src_id: u32, acked_ids: &[u32]) -> Vec<u8> {
         let offset = (id - first_src_id) as usize;
         let byte = offset / 8;
         let bit = 7 - (offset % 8);
-        sack[byte] |= 1 << bit;
+        if let Some(b) = sack.get_mut(byte) {
+            *b |= 1 << bit;
+        }
     }
     sack
 }
@@ -241,6 +267,26 @@ mod tests {
         assert_eq!(parsed.nb_not_used_coded, original.nb_not_used_coded);
         assert_eq!(parsed.plr_raw, original.plr_raw);
         assert_eq!(parsed.sack, original.sack);
+    }
+
+    #[test]
+    fn cci_and_tsi_round_trip() {
+        let mut pkt = FeedbackPacket::build(7, 0, 0, 0.0, &[8]);
+        pkt.cci = vec![1, 2, 3, 4];
+        pkt.tsi = Some(0xDEAD_BEEF);
+        let parsed = FeedbackPacket::parse(&pkt.serialise()).unwrap();
+        assert_eq!(parsed.cci, [1, 2, 3, 4]);
+        assert_eq!(parsed.tsi, Some(0xDEAD_BEEF));
+        assert!(parsed.is_acked(8));
+    }
+
+    #[test]
+    fn sack_is_capped_at_what_the_size_field_can_hold() {
+        // Bit 2047 needs 256 bytes, which would wrap the size field to 0.
+        let pkt = FeedbackPacket::build(0, 0, 0, 0.0, &[1, 2039, 2047, u32::MAX]);
+        assert_eq!(pkt.sack.len(), FeedbackPacket::MAX_SACK_BYTES);
+        let parsed = FeedbackPacket::parse(&pkt.serialise()).unwrap();
+        assert_eq!(parsed.acked_ids().collect::<Vec<_>>(), [1, 2039]);
     }
 
     #[test]

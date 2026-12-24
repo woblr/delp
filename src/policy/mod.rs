@@ -1,5 +1,10 @@
 pub mod defaults;
 
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
+
 pub use defaults::{
     AllAckPolicy, AnyAckPolicy, ConstantFecRate, ConstantFeedbackPolicy, NoCongestionControl,
 };
@@ -24,7 +29,7 @@ pub struct EncoderState<'a> {
     pub window_capacity: usize,
     pub next_source_id: SourceSymbolId,
     pub next_coded_id: CodedSymbolId,
-    /// Last measured packet loss rate per receiver (0.0..=1.0).
+    /// Loss rate from the latest feedback packet (0.0..=1.0).
     pub loss_rate: f64,
     /// Source IDs currently in the encoding window.
     pub window_ids: &'a [SourceSymbolId],
@@ -46,7 +51,7 @@ pub struct DecoderState {
 #[derive(Debug, Default)]
 pub struct ReceiverAckState {
     /// Map from receiver ID to highest contiguous ACK + SACK set.
-    receivers: std::collections::HashMap<ReceiverId, ReceiverEntry>,
+    receivers: BTreeMap<ReceiverId, ReceiverEntry>,
 }
 
 #[derive(Debug, Default)]
@@ -54,7 +59,7 @@ struct ReceiverEntry {
     /// Cumulative ACK: all IDs < this value are acknowledged.
     cumulative_ack: SourceSymbolId,
     /// Selective ACK: IDs ≥ cumulative_ack that are individually ACKed.
-    sack: std::collections::BTreeSet<SourceSymbolId>,
+    sack: BTreeSet<SourceSymbolId>,
 }
 
 impl ReceiverAckState {
@@ -70,17 +75,14 @@ impl ReceiverAckState {
 
         // Add SACK bits
         for id in pkt.acked_ids() {
-            entry.sack.insert(id);
+            if id >= entry.cumulative_ack {
+                entry.sack.insert(id);
+            }
         }
 
         // Advance cumulative ACK through contiguous SACK entries
-        loop {
-            if entry.sack.contains(&entry.cumulative_ack) {
-                entry.sack.remove(&entry.cumulative_ack);
-                entry.cumulative_ack += 1;
-            } else {
-                break;
-            }
+        while entry.sack.remove(&entry.cumulative_ack) {
+            entry.cumulative_ack = entry.cumulative_ack.saturating_add(1);
         }
     }
 

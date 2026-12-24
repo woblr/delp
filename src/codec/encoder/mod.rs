@@ -1,5 +1,7 @@
 pub mod window;
 
+use alloc::{vec, vec::Vec};
+
 use bytes::Bytes;
 use smallvec::SmallVec;
 use tracing::{debug, trace};
@@ -16,7 +18,7 @@ use crate::wire::{
     coded::CodedPacket,
     ev::{
         coef_gen::{cauchy_batch_gf2_4, cauchy_batch_gf2_8, vandermonde_batch},
-        EncodingVector,
+        EncodingVector, MAX_ID_SPAN,
     },
     feedback::FeedbackPacket,
     source::SourcePacket,
@@ -68,6 +70,8 @@ where
     /// rotating the y-point assignment so successive cycles produce
     /// linearly-independent rows.  Vandermonde always uses generation 0.
     generation: u8,
+    /// Loss rate from the latest feedback packet.
+    loss_rate: f64,
     ack_state: ReceiverAckState,
     window_policy: W,
     cc: C,
@@ -97,6 +101,7 @@ where
             next_coded_id: first_id,
             coded_ids_used: 0,
             generation: 0,
+            loss_rate: 0.0,
             ack_state: ReceiverAckState::default(),
             window_policy,
             cc,
@@ -120,6 +125,12 @@ where
             });
         }
 
+        // The last ID is never handed out, so `next_id` cannot wrap to 0 and
+        // make the receiver mistake new symbols for old ones.
+        if self.window.next_id == SourceSymbolId::MAX {
+            return Err(DelpError::SourceIdExhausted);
+        }
+
         // Backpressure
         if self.window.is_full() {
             match self.config.backpressure {
@@ -141,7 +152,14 @@ where
         let src_pkt = SourcePacket::serialise(source_id, &data, &cci, None);
         self.cc.on_send(src_pkt.len());
 
-        let state = make_encoder_state(&self.window, self.config.window_capacity);
+        let ids = self.window.id_slice();
+        let state = make_state(
+            &self.config,
+            &self.window,
+            &ids,
+            self.next_coded_id,
+            self.loss_rate,
+        );
         let n_coded = self.fec.coded_packets_to_generate(state);
         let mut out = Vec::with_capacity(1 + n_coded);
         out.push(EncoderOutput::Source(src_pkt));
@@ -181,7 +199,7 @@ where
         }
     }
 
-    /// Backwards-compatible alias for [`coded_id_cycle`].
+    /// Backwards-compatible alias for [`coded_id_cycle`](Self::coded_id_cycle).
     #[deprecated(note = "use coded_id_cycle(); the per-session limit was removed")]
     pub fn coded_id_limit(&self) -> u32 {
         self.coded_id_cycle()
@@ -230,7 +248,8 @@ where
     /// **ALTC** — Generate a coded packet covering only the symbols in
     /// `cover_ids` (must be a subset of the current window).
     ///
-    /// IDs not in the window are silently filtered out.  When the resulting
+    /// IDs may be given in any order; duplicates and IDs not in the window
+    /// are filtered out.  When the resulting
     /// cover set is empty, returns `Ok(None)`.
     ///
     /// **Why this matters:** the standard coding rule covers every symbol
@@ -249,13 +268,13 @@ where
         if self.window.is_empty() {
             return Ok(None);
         }
-        let in_window: std::collections::HashSet<SourceSymbolId> =
-            self.window.symbols().iter().map(|s| s.id).collect();
-        let cover: SmallVec<[u32; 64]> = cover_ids
+        let mut cover: SmallVec<[u32; 64]> = cover_ids
             .iter()
             .copied()
-            .filter(|id| in_window.contains(id))
+            .filter(|&id| self.window.get(id).is_some())
             .collect();
+        cover.sort_unstable();
+        cover.dedup();
         if cover.is_empty() {
             return Ok(None);
         }
@@ -304,12 +323,18 @@ where
     }
 
     /// Core coded-packet generator.  `cover` lists the source IDs to
-    /// include — must be non-empty and a subset of the current window.
+    /// include — must be non-empty, ascending, and a subset of the window.
     fn generate_coded_inner(
         &mut self,
-        cover: SmallVec<[u32; 64]>,
+        mut cover: SmallVec<[u32; 64]>,
     ) -> Result<Option<EncoderOutput>> {
         debug_assert!(!cover.is_empty());
+
+        // Selective ACKs can leave stragglers far behind the rest of the
+        // window.  Leave out those too old to share a packet with the newest.
+        let newest = cover[cover.len() - 1];
+        cover.retain(|id| newest - *id < MAX_ID_SPAN);
+        let targeted = self.window.first_id() != cover.first().copied();
 
         let coded_id = self.next_coded_id;
         let generation = self.generation;
@@ -366,7 +391,10 @@ where
         let payload = self.compute_coded_payload_targeted(&cover, &coefs);
 
         let cci = self.cc.generate_cci().to_vec();
-        let pkt = CodedPacket::serialise(coded_id, &ev, &payload, &cci, None);
+        let mut pkt = CodedPacket::serialise(coded_id, &ev, &payload, &cci, None);
+        if targeted {
+            CodedPacket::mark_targeted(&mut pkt);
+        }
         self.cc.on_send(pkt.len());
 
         debug!(coded_id, cover_size = cover.len(),
@@ -389,11 +417,22 @@ where
         let nb_miss = pkt.nb_missing_src;
         let nb_unused = pkt.nb_not_used_coded;
 
-        let state = make_encoder_state(&self.window, self.config.window_capacity);
+        self.loss_rate = loss;
+        let ids = self.window.id_slice();
+        let state = make_state(&self.config, &self.window, &ids, self.next_coded_id, loss);
         self.fec.on_feedback(state, loss, nb_miss, nb_unused);
-
-        let state = make_encoder_state(&self.window, self.config.window_capacity);
+        if !pkt.cci.is_empty() {
+            self.cc.process_cci(&pkt.cci);
+        }
         self.cc.on_feedback(state, loss, nb_miss, nb_unused);
+    }
+
+    /// Whether the congestion controller currently permits sending.
+    ///
+    /// The encoder itself does not enforce this; the transport is expected to
+    /// check before submitting (`FecSender` does).
+    pub fn can_send(&self) -> bool {
+        self.cc.can_send()
     }
 
     // ── Accessors ─────────────────────────────────────────────────────────
@@ -459,33 +498,26 @@ where
 
         self.scratch.clone()
     }
-
-    /// Backwards-compatible alias: full-window coded payload.
-    #[allow(dead_code)]
-    fn compute_coded_payload(&mut self, source_ids: &[u32], coefs: &[u8]) -> Vec<u8> {
-        self.compute_coded_payload_targeted(source_ids, coefs)
-    }
-
-    /// Construct a read-only state snapshot for policy callbacks.
-    ///
-    /// Uses a standalone function to avoid conflicting borrows of `self`.
-    #[allow(dead_code)]
-    fn make_state(&self) -> EncoderState<'_> {
-        make_encoder_state(&self.window, self.config.window_capacity)
-    }
 }
 
-/// Free function to build an `EncoderState` snapshot without borrowing
-/// the policy fields of `Encoder` — avoids simultaneous mutable + immutable
-/// borrow of `self`.
-fn make_encoder_state<'a>(window: &'a EncodingWindow, capacity: usize) -> EncoderState<'a> {
+/// Build the state snapshot handed to policy callbacks.
+///
+/// A free function, so that the policy fields of `Encoder` stay available for
+/// the mutable borrow the callback needs.
+fn make_state<'a>(
+    config: &EncoderConfig,
+    window: &EncodingWindow,
+    window_ids: &'a [SourceSymbolId],
+    next_coded_id: u32,
+    loss_rate: f64,
+) -> EncoderState<'a> {
     EncoderState {
         window_size: window.len(),
-        window_capacity: capacity,
+        window_capacity: config.window_capacity,
         next_source_id: window.next_id,
-        next_coded_id: 0, // updated by caller if needed
-        loss_rate: 0.0,
-        window_ids: &[], // owned ids not available here; use window.id_slice() when needed
+        next_coded_id,
+        loss_rate,
+        window_ids,
     }
 }
 

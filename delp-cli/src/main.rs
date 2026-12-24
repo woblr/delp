@@ -77,7 +77,7 @@ enum Command {
         /// `--altc-recent N` is only used when `--altc recent`.
         #[arg(long, default_value = "8")]
         altc_recent: usize,
-        /// Drop a fraction of source packets before they hit the wire (0.0..=1.0).
+        /// Drop a fraction of source and coded packets before they hit the wire (0.0..=1.0).
         #[arg(long, default_value = "0.0")]
         loss_rate: f64,
     },
@@ -101,6 +101,9 @@ enum Command {
         symbols: usize,
         #[arg(long, value_enum, default_value_t = Strategy::Vandermonde)]
         strategy: Strategy,
+        /// Drop this fraction of source packets before decoding (0.0..=1.0).
+        #[arg(long, default_value = "0.0")]
+        loss_rate: f64,
     },
     /// Live demos of delp-specific features.
     Demo {
@@ -121,8 +124,7 @@ enum DemoCmd {
         cover: usize,
     },
     /// Drive a Cauchy session past the RFC 9407 128-packet cap and prove
-    /// that delp's generation-rotation extension keeps it producing
-    /// linearly-independent coded packets.
+    /// that delp's generation-rotation extension keeps it going.
     Generation {
         #[arg(long, default_value = "12")]
         symbols: usize,
@@ -179,7 +181,8 @@ async fn main() -> anyhow::Result<()> {
             window,
             symbols,
             strategy,
-        } => bench::run(symbol_size, window, symbols, strategy),
+            loss_rate,
+        } => bench::run(symbol_size, window, symbols, strategy, loss_rate),
         Command::Demo { what } => match what {
             DemoCmd::Altc {
                 window,

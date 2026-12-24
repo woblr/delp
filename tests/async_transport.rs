@@ -39,8 +39,7 @@ mod tests {
         (Arc::new(tx_sock), Arc::new(rx_sock), tx_addr, rx_addr)
     }
 
-    /// Build an encoder with an *explicit* FEC rate (DefaultEncoder::with_defaults
-    /// ignores config.fec_rate and always uses 1:4).
+    /// Build an encoder with the given FEC rate.
     fn make_encoder(
         sym_size: usize,
         window: usize,
@@ -257,5 +256,127 @@ mod tests {
             .unwrap();
 
         let (_tx, _rx) = session.split();
+    }
+
+    /// Both peers send and receive over one socket each.  Every half sees
+    /// datagrams meant for the other; none may be lost, or the `Reject`
+    /// windows fill up and the session stalls.
+    #[tokio::test]
+    async fn session_is_full_duplex() {
+        use delp::transport::session::SessionBuilder;
+        use delp::transport::TransportError;
+        use delp::DelpError;
+
+        const SYM: usize = 64;
+        const N: u32 = 300;
+
+        let any = "127.0.0.1:0";
+        let addr_a = UdpSocket::bind(any).await.unwrap().local_addr().unwrap();
+        let addr_b = UdpSocket::bind(any).await.unwrap().local_addr().unwrap();
+
+        let mut tasks = Vec::new();
+        for (local, remote) in [(addr_a, addr_b), (addr_b, addr_a)] {
+            let session = SessionBuilder::new()
+                .symbol_size(SYM)
+                .window_capacity(16)
+                .feedback_every(4)
+                .build(local, remote)
+                .await
+                .unwrap();
+            let (mut tx, mut rx) = session.split();
+            tasks.push(tokio::spawn(async move {
+                for i in 0..N {
+                    loop {
+                        tx.recv_feedback().await.unwrap();
+                        match tx.send_source(payload(SYM, i as u8)).await {
+                            Ok(()) => break,
+                            Err(TransportError::Codec(DelpError::WindowFull { .. })) => {
+                                // Covers a peer whose socket was not up yet.
+                                if timeout(Duration::from_millis(20), tx.wait_feedback())
+                                    .await
+                                    .is_err()
+                                {
+                                    tx.send_coded().await.unwrap();
+                                }
+                            }
+                            Err(e) => panic!("{e}"),
+                        }
+                    }
+                }
+                // Stay around until the peer has everything.
+                while tx.encoder().window_size() > 0 {
+                    tx.send_coded().await.unwrap();
+                    let _ = timeout(Duration::from_millis(20), tx.wait_feedback()).await;
+                }
+            }));
+            tasks.push(tokio::spawn(async move {
+                for i in 0..N {
+                    let (id, data) = rx.recv_source().await.unwrap();
+                    assert_eq!((id, data), (i, payload(SYM, i as u8)));
+                }
+                // Keep acknowledging for the peer's tail.
+                let _ = timeout(Duration::from_millis(500), rx.recv_source()).await;
+            }));
+        }
+        for t in tasks {
+            timeout(Duration::from_secs(20), t)
+                .await
+                .expect("session stalled")
+                .unwrap();
+        }
+    }
+
+    /// The sink waits for feedback instead of failing with `WindowFull`.
+    #[tokio::test]
+    async fn sink_applies_backpressure() {
+        use delp::transport::SinkSender;
+        use futures_util::SinkExt;
+
+        const SYM: usize = 64;
+        const N: u32 = 200;
+
+        let (tx_sock, rx_sock, tx_addr, rx_addr) = loopback_pair().await;
+        let mut sink = SinkSender::new(make_encoder(SYM, 8, 1, 4), tx_sock, rx_addr);
+        let mut receiver = FecReceiver::new(make_decoder(SYM), rx_sock, tx_addr);
+
+        let tx = tokio::spawn(async move {
+            for i in 0..N {
+                sink.send(payload(SYM, i as u8)).await.unwrap();
+            }
+        });
+        for i in 0..N {
+            let (id, data) = timeout(Duration::from_secs(10), receiver.recv_source())
+                .await
+                .expect("sink stalled")
+                .unwrap();
+            assert_eq!((id, data), (i, payload(SYM, i as u8)));
+        }
+        tx.await.unwrap();
+    }
+
+    /// Junk and wrongly sized packets are counted, not returned as errors.
+    #[tokio::test]
+    async fn bad_datagrams_do_not_end_the_session() {
+        use delp::wire::SourcePacket;
+
+        const SYM: usize = 64;
+        let (tx_sock, rx_sock, tx_addr, rx_addr) = loopback_pair().await;
+        for junk in [
+            vec![0xFF; 40],
+            vec![0x1c, 0, 1, 1],
+            SourcePacket::serialise(0, &[0u8; SYM + 1], &[], None),
+        ] {
+            tx_sock.send_to(&junk, rx_addr).await.unwrap();
+        }
+        let mut sender = FecSender::new(make_encoder(SYM, 4, 0, 1), tx_sock, rx_addr);
+        let mut receiver = FecReceiver::new(make_decoder(SYM), rx_sock, tx_addr);
+        sender.send_source(payload(SYM, 7)).await.unwrap();
+
+        let (id, data) = timeout(Duration::from_secs(2), receiver.recv_source())
+            .await
+            .expect("timed out")
+            .unwrap();
+        assert_eq!((id, data), (0, payload(SYM, 7)));
+        assert_eq!(receiver.datagrams_rejected(), 3);
     }
 }

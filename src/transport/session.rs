@@ -27,6 +27,7 @@ use crate::codec::encoder::Encoder;
 use crate::config::{DecoderConfig, EncoderConfig};
 use crate::policy::{CongestionControl, FecRateController, FeedbackPolicy, WindowPolicy};
 
+use super::demux;
 use super::{FecReceiver, FecSender, TransportResult};
 
 // ── DelpSession ───────────────────────────────────────────────────────────
@@ -56,7 +57,8 @@ where
     ///
     /// The `socket` is wrapped in an `Arc` and shared between sender and
     /// receiver so both halves can use the same OS socket handle without
-    /// unsafe aliasing.
+    /// unsafe aliasing.  Whichever half reads a datagram meant for the other
+    /// passes it on, so they may be driven in any order or concurrently.
     pub fn new(
         encoder: Encoder<W, C, F>,
         decoder: Decoder<P>,
@@ -64,9 +66,10 @@ where
         remote: SocketAddr,
     ) -> Self {
         let socket = Arc::new(socket);
+        let (tx_link, rx_link) = demux::pair();
         Self {
-            sender: FecSender::new(encoder, Arc::clone(&socket), remote),
-            receiver: FecReceiver::new(decoder, socket, remote),
+            sender: FecSender::new(encoder, Arc::clone(&socket), remote).with_link(tx_link),
+            receiver: FecReceiver::new(decoder, socket, remote).with_link(rx_link),
         }
     }
 
@@ -120,9 +123,7 @@ use crate::{DefaultDecoder, DefaultEncoder};
 ///     .symbol_size(1024)
 ///     .window_capacity(32)
 ///     .fec_rate(1, 2)        // 50 % redundancy
-///     .bind("0.0.0.0:5000")
-///     .remote("192.168.1.2:5001")
-///     .build()
+///     .build("0.0.0.0:5000".parse()?, "192.168.1.2:5001".parse()?)
 ///     .await?;
 /// ```
 pub struct SessionBuilder {
@@ -177,6 +178,12 @@ impl SessionBuilder {
         self.strategy = s;
         self
     }
+    /// What to do when the window is full (default: `Reject`).
+    pub fn backpressure(mut self, mode: BackpressureMode) -> Self {
+        self.backpressure = mode;
+        self
+    }
+    /// Send feedback after this many received packets (default: 8).
     pub fn feedback_every(mut self, n: u32) -> Self {
         self.feedback_every = n;
         self
@@ -200,6 +207,7 @@ impl SessionBuilder {
 
         let dec_cfg = DecoderConfig::builder(self.symbol_size)
             .field(self.field)
+            .feedback_every(self.feedback_every)
             .build()?;
 
         let encoder = DefaultEncoder::with_defaults(enc_cfg);

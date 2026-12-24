@@ -1,6 +1,10 @@
+use alloc::{
+    collections::{BTreeSet, VecDeque},
+    vec::Vec,
+};
+
 use crate::policy::SourceSymbolId;
 use bytes::Bytes;
-use std::collections::VecDeque;
 
 /// One entry in the encoding window.
 #[derive(Debug, Clone)]
@@ -99,7 +103,7 @@ impl EncodingWindow {
             return;
         }
 
-        let id_set: std::collections::HashSet<SourceSymbolId> = ids.iter().copied().collect();
+        let id_set: BTreeSet<SourceSymbolId> = ids.iter().copied().collect();
 
         let before_len = self.symbols.len();
         self.symbols.retain(|s| !id_set.contains(&s.id));
@@ -114,7 +118,7 @@ impl EncodingWindow {
     /// Return the payload for a specific source ID, if it is still in the window.
     ///
     /// O(1) if the window is contiguous (index by offset from front ID);
-    /// O(n) scan for non-contiguous windows (rare).
+    /// binary search otherwise (IDs are always ascending).
     pub fn get(&self, id: SourceSymbolId) -> Option<&Bytes> {
         if self.is_empty() {
             return None;
@@ -128,7 +132,8 @@ impl EncodingWindow {
             let idx = (id - front) as usize;
             self.symbols.get(idx).map(|s| &s.data)
         } else {
-            self.symbols.iter().find(|s| s.id == id).map(|s| &s.data)
+            let idx = self.symbols.binary_search_by_key(&id, |s| s.id).ok()?;
+            Some(&self.symbols[idx].data)
         }
     }
 }

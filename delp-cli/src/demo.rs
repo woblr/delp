@@ -80,7 +80,7 @@ pub fn altc(window: usize, symbol_size: usize, cover: usize) -> anyhow::Result<(
 }
 
 /// `delp demo generation` — drive a Cauchy session past the RFC 9407
-/// 128-packet cap and prove every coded packet decodes cleanly.
+/// 128-packet cap and check that the decoder accepts every coded packet.
 pub fn generation(n_symbols: usize, n_coded: u32) -> anyhow::Result<()> {
     println!("delp demo generation");
     println!("  symbols={n_symbols} coded={n_coded}  (RFC 9407 cap = 128)\n",);
@@ -155,8 +155,7 @@ pub fn generation(n_symbols: usize, n_coded: u32) -> anyhow::Result<()> {
         decoder.next_delivery_id()
     );
     println!();
-    println!("  RFC 9407 would have errored at packet 129 with");
-    println!("  `CodedIdExhausted` — delp keeps producing linearly");
-    println!("  independent coded packets via generation rotation.");
+    println!("  Coded IDs run out after 128 packets.  The generation counter lets");
+    println!("  them be reused with a different row each time, so the session goes on.");
     Ok(())
 }

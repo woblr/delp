@@ -1,14 +1,20 @@
 pub mod buffer;
 pub mod matrix;
 
+use alloc::{collections::BTreeMap, vec::Vec};
+
 use bytes::Bytes;
-use std::collections::BTreeMap;
 use tracing::{debug, trace};
 
 use crate::config::DecoderConfig;
 use crate::error::{DelpError, Result};
 use crate::policy::{DecoderState, FeedbackPolicy, SourceSymbolId};
-use crate::wire::{coded::CodedPacket, feedback::FeedbackPacket, source::SourcePacket};
+use crate::wire::{
+    coded::CodedPacket,
+    ev::{MAX_ID_SPAN, MAX_SOURCE_IDS},
+    feedback::FeedbackPacket,
+    source::SourcePacket,
+};
 use buffer::SymbolBuffer;
 use matrix::DecodingMatrix;
 
@@ -38,34 +44,51 @@ pub enum DecoderEvent {
 
 // ── Loss tracker ──────────────────────────────────────────────────────────
 
+/// Estimates the channel loss rate from gaps in the source ID sequence.
+///
+/// Coded packets are left out: their IDs wrap, so a lost one leaves no trace.
 #[derive(Debug, Default)]
 struct LossTracker {
     received: u64,
     expected: u64,
-    last_seen: u32,
+    /// One past the highest source ID seen.
+    next_expected: u32,
 }
 
 impl LossTracker {
+    /// Once this many symbols are accounted for, both counters are halved so
+    /// that the estimate follows the current state of the channel.
+    const WINDOW: u64 = 1024;
+    /// Longest jump in the ID sequence counted as loss.
+    const MAX_GAP: u32 = 1000;
+
     fn on_source(&mut self, id: u32) {
         self.received += 1;
-        let gap = id.wrapping_sub(self.last_seen).min(1000) as u64;
-        self.expected += gap;
-        self.last_seen = id;
-    }
-
-    fn on_coded(&mut self) {
-        self.received += 1;
-        self.expected += 1;
+        let next = id.saturating_add(1);
+        // An ID below `next_expected` is a late arrival; it was counted as
+        // expected when the sequence moved past it.
+        if next > self.next_expected {
+            self.expected += (next - self.next_expected).min(Self::MAX_GAP) as u64;
+            self.next_expected = next;
+        }
+        if self.expected >= Self::WINDOW {
+            self.expected /= 2;
+            self.received /= 2;
+        }
     }
 
     fn loss_rate(&self) -> f64 {
         if self.expected == 0 {
             return 0.0;
         }
-        let lost = self.expected.saturating_sub(self.received);
-        (lost as f64 / self.expected as f64).clamp(0.0, 1.0)
+        self.expected.saturating_sub(self.received) as f64 / self.expected as f64
     }
 }
+
+/// Delivered symbols kept for decoding when the encoder's window minimum is
+/// unknown.  Comfortably more than a full SACK vector plus a full window, the
+/// furthest back a window can reach with one receiver.
+const KNOWN_HISTORY: u32 = 4096;
 
 // ── Decoder ───────────────────────────────────────────────────────────────
 
@@ -81,7 +104,8 @@ pub struct Decoder<P: FeedbackPolicy> {
     config: DecoderConfig,
     buffer: SymbolBuffer,
     matrix: DecodingMatrix,
-    /// Known source symbols (received directly + recovered).
+    /// Known source symbols (received directly + recovered) that a coded
+    /// packet may still refer to.
     known: BTreeMap<SourceSymbolId, Bytes>,
     /// Lowest source ID the encoder may still have in its window.
     encoder_win_min: SourceSymbolId,
@@ -125,25 +149,19 @@ impl<P: FeedbackPolicy> Decoder<P> {
         self.loss.on_source(id);
         self.packets_received += 1;
 
-        let data = Bytes::copy_from_slice(pkt.payload);
+        // No coded packet can span further back than this, so anything older
+        // has left the encoder's reach even if no coded packet says so.
+        self.advance_encoder_window(id.saturating_sub(MAX_ID_SPAN - 1));
 
-        // Store in known set and buffer
-        self.known.entry(id).or_insert_with(|| data.clone());
-        self.buffer.insert(id, data.clone());
-
-        // Cascade into matrix
-        let mut events = Vec::new();
-        let recovered = self.matrix.add_known_source(id, data, &self.known)?;
-        for (rid, rdata) in recovered {
-            self.absorb_recovered(rid, rdata, &mut events);
+        if !self.known.contains_key(&id) {
+            let data = Bytes::copy_from_slice(pkt.payload);
+            let recovered = self.matrix.add_known_source(id, &data)?;
+            self.known.insert(id, data.clone());
+            self.buffer.insert(id, data);
+            self.absorb_recovered(recovered);
         }
 
-        // Drain deliverable
-        self.drain_to_events(&mut events);
-        self.maybe_send_feedback(&mut events);
-        self.check_gap(&mut events);
-
-        Ok(events)
+        Ok(self.finish_packet())
     }
 
     /// Process a received coded packet.
@@ -156,27 +174,18 @@ impl<P: FeedbackPolicy> Decoder<P> {
         }
 
         trace!(coded_id = pkt.coded_symbol_id, "received coded packet");
-        self.loss.on_coded();
         self.packets_received += 1;
 
-        // Update encoder window min from the coding vector
-        if let Some(&first_src) = pkt.ev.source_ids.first() {
-            if first_src > self.encoder_win_min {
-                self.encoder_win_min = first_src;
-            }
-        }
-
-        let mut events = Vec::new();
         let recovered = self.matrix.add_coded(&pkt.ev, pkt.payload, &self.known)?;
-        for (rid, rdata) in recovered {
-            self.absorb_recovered(rid, rdata, &mut events);
+
+        // A full-window packet starts at the encoder's oldest symbol.  A
+        // targeted one says nothing about what else is still in the window.
+        if let (false, Some(&first)) = (pkt.header.is_targeted(), pkt.ev.source_ids.first()) {
+            self.advance_encoder_window(first);
         }
+        self.absorb_recovered(recovered);
 
-        self.drain_to_events(&mut events);
-        self.maybe_send_feedback(&mut events);
-        self.check_gap(&mut events);
-
-        Ok(events)
+        Ok(self.finish_packet())
     }
 
     // ── Accessors ─────────────────────────────────────────────────────────
@@ -194,20 +203,77 @@ impl<P: FeedbackPolicy> Decoder<P> {
 
     // ── Internals ────────────────────────────────────────────────────────
 
-    fn absorb_recovered(
-        &mut self,
-        id: SourceSymbolId,
-        data: Bytes,
-        _events: &mut Vec<DecoderEvent>,
-    ) {
-        debug!(id, "recovered source symbol");
-        self.known.entry(id).or_insert_with(|| data.clone());
-        self.buffer.insert(id, data);
+    fn advance_encoder_window(&mut self, first: SourceSymbolId) {
+        self.encoder_win_min = self.encoder_win_min.max(first);
+    }
+
+    fn absorb_recovered(&mut self, recovered: Vec<(SourceSymbolId, Bytes)>) {
+        for (id, data) in recovered {
+            debug!(id, "recovered source symbol");
+            self.known.insert(id, data.clone());
+            self.buffer.insert(id, data);
+        }
+    }
+
+    /// Common tail of packet processing: deliver what is ready, give up on
+    /// what the encoder has evicted, report back, and free old state.
+    fn finish_packet(&mut self) -> Vec<DecoderEvent> {
+        let mut events = Vec::new();
+        self.drain_to_events(&mut events);
+        self.skip_gaps(&mut events);
+        self.maybe_send_feedback(&mut events);
+        self.prune();
+        events
     }
 
     fn drain_to_events(&mut self, events: &mut Vec<DecoderEvent>) {
         for (id, data) in self.buffer.drain_deliverable() {
             events.push(DecoderEvent::SourceReady { id, data });
+        }
+    }
+
+    /// Step over missing symbols the encoder can no longer code for.
+    ///
+    /// Symbols that did arrive between or after the missing ones are still
+    /// delivered, with one `UnrecoverableGap` per run of missing IDs.
+    fn skip_gaps(&mut self, events: &mut Vec<DecoderEvent>) {
+        loop {
+            let first_missing = self.buffer.next_delivery_id;
+            if first_missing >= self.encoder_win_min {
+                return;
+            }
+            let resume = self
+                .buffer
+                .ids_from(first_missing)
+                .next()
+                .map_or(self.encoder_win_min, |id| id.min(self.encoder_win_min));
+            events.push(DecoderEvent::UnrecoverableGap {
+                first_missing,
+                count: resume - first_missing,
+            });
+            self.buffer.prune_below(resume);
+            self.drain_to_events(events);
+        }
+    }
+
+    /// Free state that no future packet can need.
+    fn prune(&mut self) {
+        let next = self.buffer.next_delivery_id;
+        self.matrix.drop_below(next);
+
+        // Coded packets reach back to the encoder's window minimum, plus some
+        // slack for reordered ones.  The second bound applies when no
+        // full-window packet ever reports that minimum.
+        let floor = self
+            .encoder_win_min
+            .saturating_sub(MAX_SOURCE_IDS as u32)
+            .max(next.saturating_sub(KNOWN_HISTORY));
+        while self
+            .known
+            .first_key_value()
+            .is_some_and(|(&id, _)| id < floor)
+        {
+            self.known.pop_first();
         }
     }
 
@@ -218,7 +284,11 @@ impl<P: FeedbackPolicy> Decoder<P> {
         }
 
         let next = self.buffer.next_delivery_id;
-        let acked: Vec<u32> = self.buffer.ids_from(next).take(256).collect();
+        let acked: Vec<u32> = self
+            .buffer
+            .ids_from(next)
+            .take(FeedbackPacket::MAX_SACK_BYTES * 8)
+            .collect();
         let nb_missing = self.count_missing();
 
         let pkt = FeedbackPacket::build(
@@ -229,20 +299,6 @@ impl<P: FeedbackPolicy> Decoder<P> {
             &acked,
         );
         events.push(DecoderEvent::SendFeedback(pkt.serialise()));
-    }
-
-    fn check_gap(&mut self, events: &mut Vec<DecoderEvent>) {
-        let next = self.buffer.next_delivery_id;
-        if self.encoder_win_min > next {
-            // Symbols [next .. encoder_win_min) are unrecoverable
-            let count = self.encoder_win_min - next;
-            events.push(DecoderEvent::UnrecoverableGap {
-                first_missing: next,
-                count,
-            });
-            // Advance delivery pointer past the gap
-            self.buffer.prune_below(self.encoder_win_min);
-        }
     }
 
     fn count_missing(&self) -> u32 {
@@ -275,8 +331,10 @@ use crate::policy::defaults::ConstantFeedbackPolicy;
 pub type DefaultDecoder = Decoder<ConstantFeedbackPolicy>;
 
 impl DefaultDecoder {
+    /// Feedback is sent every [`DecoderConfig::feedback_every`] packets.
     pub fn with_defaults(config: DecoderConfig) -> Self {
-        Decoder::new(config, ConstantFeedbackPolicy::new(16))
+        let period = config.feedback_every.max(1);
+        Decoder::new(config, ConstantFeedbackPolicy::new(period))
     }
 }
 

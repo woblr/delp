@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use super::common::{CciLength, CommonHeader, PacketType};
 use super::ev::EncodingVector;
 use crate::error::{DelpError, Result};
@@ -33,6 +35,15 @@ impl<'a> CodedPacket<'a> {
             return Err(DelpError::UnknownPacketType(buf[3]));
         }
 
+        // Covers CCI, TSI and the coded ID, so the slicing below is in bounds.
+        let id_end = header.body_offset() + Self::CODED_ID_SIZE;
+        if buf.len() < id_end {
+            return Err(DelpError::BufferTooShort {
+                needed: id_end,
+                available: buf.len(),
+            });
+        }
+
         let cci_start = CommonHeader::SIZE;
         let cci_end = cci_start + header.cci_words() as usize * 4;
         let cci = &buf[cci_start..cci_end];
@@ -44,26 +55,18 @@ impl<'a> CodedPacket<'a> {
             (None, cci_end)
         };
 
-        if buf.len() < after_tsi + Self::CODED_ID_SIZE {
-            return Err(DelpError::BufferTooShort {
-                needed: after_tsi + Self::CODED_ID_SIZE,
-                available: buf.len(),
-            });
-        }
-
         let coded_symbol_id = u32::from_be_bytes(buf[after_tsi..after_tsi + 4].try_into().unwrap());
         let ev_start = after_tsi + 4;
-
-        if buf.len() <= ev_start {
-            return Err(DelpError::BufferTooShort {
-                needed: ev_start + 1,
-                available: buf.len(),
-            });
-        }
 
         let (ev, ev_consumed) = EncodingVector::parse(&buf[ev_start..], coded_symbol_id)?;
 
         let payload_start = ev_start + ev_consumed;
+        if header.hdr_len_bytes() != payload_start {
+            return Err(DelpError::InvalidHeaderLength {
+                hdr_len_words: header.hdr_len_words,
+                packet_len: buf.len(),
+            });
+        }
         let payload = &buf[payload_start..];
 
         Ok(Self {
@@ -115,9 +118,15 @@ impl<'a> CodedPacket<'a> {
         out.extend_from_slice(&ev_bytes);
         // Pad EV to 32-bit boundary
         let ev_pad = (4 - ev_bytes.len() % 4) % 4;
-        out.extend(std::iter::repeat_n(0, ev_pad));
+        out.extend(core::iter::repeat_n(0, ev_pad));
         out.extend_from_slice(payload);
         out
+    }
+
+    /// Flag an already serialised coded packet as covering a window subset
+    /// that does not start at the oldest symbol.
+    pub(crate) fn mark_targeted(raw: &mut [u8]) {
+        raw[0] |= CommonHeader::FLAG_TARGETED;
     }
 }
 

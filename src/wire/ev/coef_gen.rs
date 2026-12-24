@@ -91,9 +91,8 @@ impl VandermondeRow {
 /// Cauchy matrix coefficient for GF(2⁸) with generation rotation.
 ///
 /// `src_id` must be < 128, `coded_id` must be < 128.
-/// `generation` rotates the y-point set so successive cycles produce
-/// linearly-independent coded packets — the foundation of delp's
-/// **unlimited-length Cauchy session** extension.
+/// `generation` rotates the y-point assignment, so a `coded_id` that comes
+/// round again uses a different row than it did in the previous cycle.
 ///
 /// Formula:
 /// ```text
@@ -101,10 +100,11 @@ impl VandermondeRow {
 ///   coef  = 1 / (src_id XOR y_eff)         in GF(2⁸)
 /// ```
 ///
-/// `7` is coprime to 128, so as `(coded_id, generation)` varies over
-/// `[0,128) × [0,256)` the y-coordinate visits 32 768 distinct positions
-/// (with each value reused 128 times, but always against a *different*
-/// coded_id within its generation).
+/// GF(2⁸) has 128 y-points left once the source points are taken, so for a
+/// *fixed* window there are 128 distinct rows in total: rotation changes the
+/// order in which they come up, not how many there are.  That is all a window
+/// of at most 128 symbols can use.  A long session keeps getting useful rows
+/// because its window moves on between cycles.
 #[inline]
 pub fn cauchy_coef_gf2_8(src_id: u32, coded_id: u32, generation: u8) -> u8 {
     debug_assert!(
@@ -112,8 +112,10 @@ pub fn cauchy_coef_gf2_8(src_id: u32, coded_id: u32, generation: u8) -> u8 {
         "Cauchy: coded_id must be < 128, got {coded_id}"
     );
     // `src_id` may be any u32 — the encoder builder caps
-    // `window_capacity ≤ 128`, so taking `src_id mod 128` for the
-    // x-coordinate cannot collide within the active window.
+    // `window_capacity ≤ 128`, so `src_id mod 128` cannot collide within a
+    // contiguous window.  Selective ACKs can leave a window spanning more
+    // than 128 IDs; two symbols sharing an x-coordinate then need one of
+    // them to arrive by other means, but are never decoded wrongly.
     use crate::gf::{Field as GfField, Gf2_8};
     let x = (src_id & 0x7F) as u8;
     let y_offset = (coded_id + (generation as u32) * 7) & 0x7F;
