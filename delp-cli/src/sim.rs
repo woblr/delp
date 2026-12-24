@@ -1,0 +1,343 @@
+//! `delp sim` — run the codec over a simulated network in virtual time.
+//!
+//! The channel is a Gilbert-Elliott model: it alternates between a good state
+//! that delivers everything and a bad state that loses everything, which gives
+//! losses the burstiness real links have.  Nothing here depends on the wall
+//! clock, so a given seed always produces the same result.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+use anyhow::ensure;
+use bytes::Bytes;
+
+use delp::codec::{DecoderEvent, DefaultDecoder, DefaultEncoder, EncoderOutput};
+use delp::config::{BackpressureMode, DecoderConfig, EncoderConfig, MatrixStrategy};
+use delp::wire::DelpPacket;
+
+const SYMBOL_SIZE: usize = 32;
+
+#[derive(Clone, Debug)]
+pub struct Scenario {
+    pub symbols: u32,
+    pub window: usize,
+    pub fec: (usize, usize),
+    /// Average fraction of packets lost, in both directions.
+    pub loss: f64,
+    /// Mean number of consecutive packets lost.
+    pub burst: f64,
+    /// Time between source symbols, in microseconds.
+    pub interval_us: u64,
+    pub delay_us: u64,
+    /// Extra delay per packet, uniform in `0..=jitter_us`; causes reordering.
+    pub jitter_us: u64,
+    pub seed: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    pub channel_lost: u64,
+    pub sent: u64,
+    pub source_sent: u64,
+    pub symbols: u64,
+    pub undelivered: u64,
+    /// Submission-to-delivery time of each delivered symbol, ascending.
+    pub latency_us: Vec<u64>,
+}
+
+impl Report {
+    pub fn residual_loss(&self) -> f64 {
+        self.undelivered as f64 / self.symbols.max(1) as f64
+    }
+    pub fn channel_loss(&self) -> f64 {
+        self.channel_lost as f64 / self.sent.max(1) as f64
+    }
+    pub fn overhead(&self) -> f64 {
+        (self.sent - self.source_sent) as f64 / self.source_sent.max(1) as f64
+    }
+    pub fn latency_ms(&self, quantile: f64) -> f64 {
+        let last = self.latency_us.len().saturating_sub(1);
+        let i = (last as f64 * quantile).round() as usize;
+        self.latency_us.get(i).copied().unwrap_or(0) as f64 / 1000.0
+    }
+    fn merge(&mut self, other: Report) {
+        self.channel_lost += other.channel_lost;
+        self.sent += other.sent;
+        self.source_sent += other.source_sent;
+        self.symbols += other.symbols;
+        self.undelivered += other.undelivered;
+        self.latency_us.extend(other.latency_us);
+    }
+}
+
+/// SplitMix64.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn unit(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+struct Channel {
+    rng: Rng,
+    bad: bool,
+    enter_bad: f64,
+    leave_bad: f64,
+    delay_us: u64,
+    jitter_us: u64,
+}
+
+impl Channel {
+    fn new(sc: &Scenario, seed: u64) -> Self {
+        let mut rng = Rng(seed);
+        let leave_bad = 1.0 / sc.burst;
+        Self {
+            bad: rng.unit() < sc.loss,
+            rng,
+            // Chosen so that the stationary probability of `bad` is `loss`.
+            enter_bad: sc.loss * leave_bad / (1.0 - sc.loss),
+            leave_bad,
+            delay_us: sc.delay_us,
+            jitter_us: sc.jitter_us,
+        }
+    }
+
+    /// Arrival time of a packet sent at `now`, or `None` if it is lost.
+    fn send(&mut self, now: u64) -> Option<u64> {
+        let lost = self.bad;
+        let flip = if self.bad {
+            self.leave_bad
+        } else {
+            self.enter_bad
+        };
+        if self.rng.unit() < flip {
+            self.bad = !self.bad;
+        }
+        let jitter = self.rng.next() % (self.jitter_us + 1);
+        (!lost).then_some(now + self.delay_us + jitter)
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Event {
+    Submit(u32),
+    Data(Vec<u8>),
+    Feedback(Vec<u8>),
+}
+
+fn payload(id: u32) -> Bytes {
+    let mut rng = Rng(u64::from(id));
+    (0..SYMBOL_SIZE).map(|_| rng.next() as u8).collect()
+}
+
+/// Mean burst length at which losses are independent of each other.
+pub fn independent_burst(loss: f64) -> f64 {
+    1.0 / (1.0 - loss)
+}
+
+pub fn simulate(sc: &Scenario, strategy: MatrixStrategy) -> anyhow::Result<Report> {
+    ensure!((0.0..1.0).contains(&sc.loss), "--loss must be in 0.0..1.0");
+    ensure!(
+        sc.burst >= 1.0 && sc.loss / (1.0 - sc.loss) <= sc.burst,
+        "--burst {} is too short for a loss rate of {}",
+        sc.burst,
+        sc.loss
+    );
+
+    let mut enc = DefaultEncoder::with_defaults(
+        EncoderConfig::builder(SYMBOL_SIZE)
+            .window_capacity(sc.window)
+            .fec_rate(sc.fec.0, sc.fec.1)
+            .matrix_strategy(strategy)
+            .backpressure(BackpressureMode::EvictOldest)
+            .build()?,
+    );
+    let mut dec = DefaultDecoder::with_defaults(DecoderConfig::builder(SYMBOL_SIZE).build()?);
+    let mut forward = Channel::new(sc, sc.seed);
+    let mut reverse = Channel::new(sc, !sc.seed);
+
+    // The stream runs on past the measured symbols, so that the last of them
+    // have the same chance of recovery as the rest.
+    let total = sc.symbols + 4 * sc.window as u32;
+    let mut events = BinaryHeap::new();
+    let mut seq = 0u64;
+    let mut push = |events: &mut BinaryHeap<_>, at: u64, ev: Event| {
+        seq += 1;
+        events.push(Reverse((at, seq, ev)));
+    };
+    push(&mut events, 0, Event::Submit(0));
+
+    let mut report = Report {
+        symbols: u64::from(sc.symbols),
+        ..Report::default()
+    };
+    while let Some(Reverse((now, _, ev))) = events.pop() {
+        match ev {
+            Event::Submit(id) => {
+                for out in enc.submit_source(payload(id))? {
+                    let raw = match out {
+                        EncoderOutput::Source(b) => {
+                            report.source_sent += 1;
+                            b
+                        }
+                        EncoderOutput::Coded(b) => b,
+                    };
+                    report.sent += 1;
+                    match forward.send(now) {
+                        Some(at) => push(&mut events, at, Event::Data(raw)),
+                        None => report.channel_lost += 1,
+                    }
+                }
+                if id + 1 < total {
+                    push(&mut events, now + sc.interval_us, Event::Submit(id + 1));
+                }
+            }
+            Event::Data(raw) => {
+                let decoded = match DelpPacket::parse(&raw)? {
+                    DelpPacket::Source(p) => dec.handle_source(&p)?,
+                    DelpPacket::Coded(p) => dec.handle_coded(&p)?,
+                    DelpPacket::Feedback(_) => unreachable!("only data goes forward"),
+                };
+                for ev in decoded {
+                    match ev {
+                        DecoderEvent::SourceReady { id, data } if id < sc.symbols => {
+                            ensure!(data == payload(id), "symbol {id} was delivered corrupted");
+                            report.latency_us.push(now - u64::from(id) * sc.interval_us);
+                        }
+                        DecoderEvent::SendFeedback(raw) => {
+                            if let Some(at) = reverse.send(now) {
+                                push(&mut events, at, Event::Feedback(raw));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Event::Feedback(raw) => {
+                if let DelpPacket::Feedback(p) = DelpPacket::parse(&raw)? {
+                    enc.handle_feedback(0, &p);
+                }
+            }
+        }
+    }
+    report.undelivered = report.symbols - report.latency_us.len() as u64;
+    report.latency_us.sort_unstable();
+    Ok(report)
+}
+
+/// Combine `runs` simulations with consecutive seeds.
+pub fn simulate_many(sc: &Scenario, strategy: MatrixStrategy, runs: u64) -> anyhow::Result<Report> {
+    let mut total = Report::default();
+    for i in 0..runs {
+        let sc = Scenario {
+            seed: sc.seed.wrapping_add(i),
+            ..sc.clone()
+        };
+        total.merge(simulate(&sc, strategy)?);
+    }
+    total.latency_us.sort_unstable();
+    Ok(total)
+}
+
+pub fn run(sc: &Scenario, strategies: &[crate::Strategy], runs: u64) -> anyhow::Result<()> {
+    println!("delp sim");
+    println!(
+        "  symbols={}×{runs} window={} fec={}:{} loss={:.1}% burst={:.2} interval={}ms delay={}ms jitter={}ms\n",
+        sc.symbols,
+        sc.window,
+        sc.fec.0,
+        sc.fec.1,
+        sc.loss * 100.0,
+        sc.burst,
+        sc.interval_us as f64 / 1000.0,
+        sc.delay_us as f64 / 1000.0,
+        sc.jitter_us as f64 / 1000.0,
+    );
+    println!("  strategy      channel loss  residual loss  overhead   latency p50 / p99 / max");
+    for &s in strategies {
+        let r = simulate_many(sc, s.into_delp(), runs)?;
+        println!(
+            "  {:<12}  {:>11.2}%  {:>12.4}%  {:>7.1}%   {:.1} / {:.1} / {:.1} ms",
+            format!("{s:?}"),
+            r.channel_loss() * 100.0,
+            r.residual_loss() * 100.0,
+            r.overhead() * 100.0,
+            r.latency_ms(0.5),
+            r.latency_ms(0.99),
+            r.latency_ms(1.0),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scenario() -> Scenario {
+        Scenario {
+            symbols: 3000,
+            window: 32,
+            fec: (1, 2),
+            loss: 0.1,
+            burst: 4.0,
+            interval_us: 1000,
+            delay_us: 20_000,
+            jitter_us: 0,
+            seed: 1,
+        }
+    }
+
+    #[test]
+    fn channel_matches_its_parameters() {
+        let mut ch = Channel::new(&scenario(), 7);
+        let lost: Vec<bool> = (0..400_000).map(|t| ch.send(t).is_none()).collect();
+        let losses = lost.iter().filter(|&&l| l).count() as f64;
+        let bursts = lost.windows(2).filter(|w| !w[0] && w[1]).count() as f64;
+        assert!((losses / lost.len() as f64 - 0.1).abs() < 0.01);
+        assert!((losses / bursts - 4.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn clean_channel_adds_no_latency_and_loses_nothing() {
+        let sc = Scenario {
+            loss: 0.0,
+            burst: 1.0,
+            ..scenario()
+        };
+        let r = simulate(&sc, MatrixStrategy::Vandermonde).unwrap();
+        assert_eq!(r.undelivered, 0);
+        assert_eq!((r.latency_ms(0.0), r.latency_ms(1.0)), (20.0, 20.0));
+    }
+
+    #[test]
+    fn same_seed_same_result() {
+        let sc = Scenario {
+            jitter_us: 5000,
+            ..scenario()
+        };
+        let a = simulate(&sc, MatrixStrategy::Cauchy).unwrap();
+        let b = simulate(&sc, MatrixStrategy::Cauchy).unwrap();
+        assert_eq!(a.latency_us, b.latency_us);
+        assert_eq!(a.undelivered, b.undelivered);
+    }
+
+    #[test]
+    fn redundancy_reduces_residual_loss() {
+        let none = Scenario {
+            fec: (0, 1),
+            ..scenario()
+        };
+        let without = simulate(&none, MatrixStrategy::Vandermonde).unwrap();
+        let with = simulate(&scenario(), MatrixStrategy::Vandermonde).unwrap();
+        assert!(with.residual_loss() < without.residual_loss() / 5.0);
+    }
+}
