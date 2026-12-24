@@ -1,23 +1,22 @@
+use alloc::{collections::BTreeMap, vec, vec::Vec};
+
 use bytes::Bytes;
-use std::collections::BTreeMap;
 
 use crate::config::Field;
 use crate::error::{DelpError, Result};
 use crate::gf::simd::ops::{mul_acc_gf2_4, mul_acc_gf2_8, mul_scale_gf2_4, mul_scale_gf2_8};
 use crate::policy::SourceSymbolId;
-use crate::wire::ev::EncodingVector;
+use crate::wire::ev::{coef_gen::vandermonde_coef, EncodingVector, MAX_ID_SPAN};
 
 // ── Dense coefficient row ─────────────────────────────────────────────────
 
-/// A row in the decoding matrix stored as a dense `Vec<u8>` indexed by
-/// `(source_id - base_id)`.  Dense storage gives O(1) access and makes
-/// `subtract_scaled` a tight SIMD loop instead of a BTreeMap walk.
+/// Coefficients of one equation, stored densely and indexed by
+/// `source_id - base_id`.  Dense storage gives O(1) access and turns
+/// `subtract_scaled` into a tight SIMD loop.
 #[derive(Debug, Clone)]
 struct DenseCoefs {
-    /// Smallest source ID covered by this row.
+    /// Source ID of `coefs[0]`.
     base_id: SourceSymbolId,
-    /// `coefs[i]` = coefficient for source `base_id + i`.  Zero entries
-    /// are explicit (sparse compression would break the SIMD pattern).
     coefs: Vec<u8>,
 }
 
@@ -29,133 +28,66 @@ impl DenseCoefs {
         }
     }
 
-    fn from_map(map: &BTreeMap<SourceSymbolId, u8>) -> Self {
-        if map.is_empty() {
-            return Self {
-                base_id: 0,
-                coefs: Vec::new(),
-            };
-        }
-        let &min = map.keys().next().unwrap();
-        let &max = map.keys().next_back().unwrap();
-        let len = (max - min) as usize + 1;
-        let mut c = Self::new(min, len);
-        for (&id, &coef) in map {
-            c.coefs[(id - min) as usize] = coef;
-        }
-        c
-    }
-
     #[inline]
     fn get(&self, id: SourceSymbolId) -> u8 {
-        if id < self.base_id {
-            return 0;
-        }
-        let idx = (id - self.base_id) as usize;
-        *self.coefs.get(idx).unwrap_or(&0)
+        id.checked_sub(self.base_id)
+            .and_then(|idx| self.coefs.get(idx as usize))
+            .copied()
+            .unwrap_or(0)
     }
 
+    /// Set the coefficient of `id` to zero and return its previous value.
     #[inline]
-    #[allow(dead_code)]
-    fn set(&mut self, id: SourceSymbolId, val: u8) {
-        self.ensure_covers(id);
-        self.coefs[(id - self.base_id) as usize] = val;
+    fn take(&mut self, id: SourceSymbolId) -> u8 {
+        id.checked_sub(self.base_id)
+            .and_then(|idx| self.coefs.get_mut(idx as usize))
+            .map(core::mem::take)
+            .unwrap_or(0)
     }
 
-    fn ensure_covers(&mut self, id: SourceSymbolId) {
-        if self.coefs.is_empty() {
-            self.base_id = id;
-            self.coefs.push(0);
-            return;
-        }
-        if id < self.base_id {
-            let prepend = (self.base_id - id) as usize;
-            let mut new = vec![0u8; prepend + self.coefs.len()];
-            new[prepend..].copy_from_slice(&self.coefs);
-            self.coefs = new;
-            self.base_id = id;
-        } else {
-            let needed = (id - self.base_id) as usize + 1;
-            if needed > self.coefs.len() {
-                self.coefs.resize(needed, 0);
-            }
-        }
-    }
-
-    /// XOR-accumulate `factor * other` into self (in-place), using SIMD.
+    /// XOR-accumulate `factor * other` into self, growing to cover it.
     fn subtract_scaled(&mut self, other: &DenseCoefs, factor: u8, field: Field) {
         if other.coefs.is_empty() || factor == 0 {
             return;
         }
-        let other_end = other.base_id + other.coefs.len() as u32;
-        self.ensure_covers(other.base_id);
-        self.ensure_covers(other_end.saturating_sub(1));
-
-        let dst_off = (other.base_id - self.base_id) as usize;
-        let len = other.coefs.len();
-        let dst = &mut self.coefs[dst_off..dst_off + len];
-
-        match field {
-            Field::Gf2_8 => mul_acc_gf2_8(dst, &other.coefs, factor),
-            Field::Gf2_4 => mul_acc_gf2_4(dst, &other.coefs, factor),
+        if other.base_id < self.base_id {
+            let prepend = (self.base_id - other.base_id) as usize;
+            self.coefs.splice(0..0, core::iter::repeat_n(0, prepend));
+            self.base_id = other.base_id;
         }
+        let off = (other.base_id - self.base_id) as usize;
+        let end = off + other.coefs.len();
+        if end > self.coefs.len() {
+            self.coefs.resize(end, 0);
+        }
+        mul_acc(&mut self.coefs[off..end], &other.coefs, factor, field);
     }
 
-    /// Scale all coefficients in-place by `factor`.
-    fn scale(&mut self, factor: u8, field: Field) {
-        match field {
-            Field::Gf2_8 => mul_scale_gf2_8(&mut self.coefs, factor),
-            Field::Gf2_4 => mul_scale_gf2_4(&mut self.coefs, factor),
-        }
+    /// Drop leading and trailing zeros so rows do not keep growing over a
+    /// long session.
+    fn trim(&mut self) {
+        let end = self
+            .coefs
+            .iter()
+            .rposition(|&c| c != 0)
+            .map_or(0, |i| i + 1);
+        self.coefs.truncate(end);
+        let start = self.coefs.iter().position(|&c| c != 0).unwrap_or(0);
+        self.coefs.drain(..start);
+        self.base_id += start as u32;
     }
 
-    /// True when at most one non-zero coefficient remains (= recovery).
-    fn is_solved(&self) -> Option<SourceSymbolId> {
-        let mut pivot = None;
-        for (i, &c) in self.coefs.iter().enumerate() {
-            if c != 0 {
-                if pivot.is_some() {
-                    return None;
-                }
-                pivot = Some(self.base_id + i as u32);
-            }
-        }
-        pivot
-    }
-
-    fn pivot_id(&self) -> Option<SourceSymbolId> {
+    /// First source ID with a non-zero coefficient, and that coefficient.
+    fn pivot(&self) -> Option<(SourceSymbolId, u8)> {
         self.coefs
             .iter()
-            .enumerate()
-            .find(|(_, &c)| c != 0)
-            .map(|(i, _)| self.base_id + i as u32)
+            .position(|&c| c != 0)
+            .map(|i| (self.base_id + i as u32, self.coefs[i]))
     }
 
-    fn pivot_coef(&self) -> Option<u8> {
-        self.coefs.iter().copied().find(|&c| c != 0)
-    }
-
-    fn remove(&mut self, id: SourceSymbolId) {
-        if id < self.base_id {
-            return;
-        }
-        let idx = (id - self.base_id) as usize;
-        if idx < self.coefs.len() {
-            self.coefs[idx] = 0;
-        }
-    }
-
-    fn is_zero(&self) -> bool {
-        self.coefs.iter().all(|&c| c == 0)
-    }
-
-    #[allow(dead_code)]
-    fn nonzero_ids(&self) -> impl Iterator<Item = SourceSymbolId> + '_ {
-        self.coefs
-            .iter()
-            .enumerate()
-            .filter(|(_, &c)| c != 0)
-            .map(move |(i, _)| self.base_id + i as u32)
+    /// True when exactly one non-zero coefficient remains (= recovery).
+    fn is_singleton(&self) -> bool {
+        self.coefs.iter().filter(|&&c| c != 0).take(2).count() == 1
     }
 }
 
@@ -170,36 +102,41 @@ struct MatrixRow {
 impl MatrixRow {
     fn subtract_scaled(&mut self, other: &MatrixRow, factor: u8, field: Field) {
         self.coefs.subtract_scaled(&other.coefs, factor, field);
-        // payload -= factor * other.payload  (same SIMD call)
-        match field {
-            Field::Gf2_8 => mul_acc_gf2_8(&mut self.payload, &other.payload, factor),
-            Field::Gf2_4 => mul_acc_gf2_4(&mut self.payload, &other.payload, factor),
-        }
+        mul_acc(&mut self.payload, &other.payload, factor, field);
     }
 
-    fn normalize(&mut self, field: Field) -> Result<()> {
-        let pivot_c = self
-            .coefs
-            .pivot_coef()
-            .ok_or(DelpError::MalformedEncodingVector {
-                reason: "zero pivot",
-            })?;
-        if pivot_c == 1 {
-            return Ok(());
+    /// Substitute a known symbol.  Returns `true` if the row referenced it.
+    fn substitute(&mut self, id: SourceSymbolId, data: &[u8], field: Field) -> bool {
+        let c = self.coefs.take(id);
+        if c != 0 {
+            mul_acc(&mut self.payload, data, c, field);
         }
+        c != 0
+    }
 
-        // Compute inverse of pivot coefficient
-        let inv = gf_inv(pivot_c, field)?;
-        self.coefs.scale(inv, field);
+    fn scale(&mut self, factor: u8, field: Field) {
         match field {
-            Field::Gf2_8 => mul_scale_gf2_8(&mut self.payload, inv),
-            Field::Gf2_4 => mul_scale_gf2_4(&mut self.payload, inv),
+            Field::Gf2_8 => {
+                mul_scale_gf2_8(&mut self.coefs.coefs, factor);
+                mul_scale_gf2_8(&mut self.payload, factor);
+            }
+            Field::Gf2_4 => {
+                mul_scale_gf2_4(&mut self.coefs.coefs, factor);
+                mul_scale_gf2_4(&mut self.payload, factor);
+            }
         }
-        Ok(())
     }
 }
 
-// ── GF inverse helpers ────────────────────────────────────────────────────
+// ── GF helpers ────────────────────────────────────────────────────────────
+
+#[inline]
+fn mul_acc(dst: &mut [u8], src: &[u8], coef: u8, field: Field) {
+    match field {
+        Field::Gf2_8 => mul_acc_gf2_8(dst, src, coef),
+        Field::Gf2_4 => mul_acc_gf2_4(dst, src, coef),
+    }
+}
 
 fn gf_inv(v: u8, field: Field) -> Result<u8> {
     use crate::gf::{Field as GfField, Gf2_4, Gf2_8};
@@ -212,29 +149,20 @@ fn gf_inv(v: u8, field: Field) -> Result<u8> {
     })
 }
 
-#[allow(dead_code)]
-fn gf_mul(a: u8, b: u8, field: Field) -> u8 {
-    use crate::gf::{Field as GfField, Gf2_4, Gf2_8};
-    match field {
-        Field::Gf2_8 => Gf2_8::new(a).mul(Gf2_8::new(b)).to_u8(),
-        Field::Gf2_4 => Gf2_4::new(a & 0x0F).mul(Gf2_4::new(b & 0x0F)).to_u8(),
-    }
-}
-
 // ── DecodingMatrix ────────────────────────────────────────────────────────
 
 /// Incremental Gaussian elimination decoding matrix.
 ///
-/// Maintains a set of rows in reduced row-echelon form, keyed by pivot ID.
-/// New equations are added one at a time; recovery is attempted after
-/// each insertion (minimal latency — symbols are recovered as soon as
-/// mathematically possible).
+/// The rows are kept in **reduced row-echelon form**: each row is stored
+/// under its pivot (its first non-zero column), that coefficient is 1, and no
+/// other row has a non-zero entry in that column.  A symbol is therefore
+/// recovered exactly when its row has a single non-zero coefficient, and
+/// removing such a row never affects the others.
 #[derive(Debug)]
 pub struct DecodingMatrix {
-    /// Pivot ID → row (row-echelon form invariant: each row has a unique pivot).
+    /// Pivot ID → row.
     rows: BTreeMap<SourceSymbolId, MatrixRow>,
     field: Field,
-    #[allow(dead_code)]
     symbol_size: usize,
     max_rows: usize,
 }
@@ -245,7 +173,7 @@ impl DecodingMatrix {
             rows: BTreeMap::new(),
             field,
             symbol_size,
-            max_rows,
+            max_rows: max_rows.max(1),
         }
     }
 
@@ -253,229 +181,170 @@ impl DecodingMatrix {
 
     /// Add a coded equation to the matrix.
     ///
-    /// Returns a list of (source_id, payload) pairs for every newly recovered
-    /// source symbol (may be empty, or cascade to multiple recoveries).
+    /// Symbols in `known_sources` are substituted before elimination.
+    /// Returns every source symbol recovered as a result.
     pub fn add_coded(
         &mut self,
         ev: &EncodingVector,
         payload: &[u8],
-        known_sources: &std::collections::BTreeMap<SourceSymbolId, Bytes>,
+        known_sources: &BTreeMap<SourceSymbolId, Bytes>,
     ) -> Result<Vec<(SourceSymbolId, Bytes)>> {
-        // Build coefficient map from encoding vector
-        let mut coef_map: BTreeMap<SourceSymbolId, u8> = BTreeMap::new();
+        if ev.field != self.field {
+            return Err(DelpError::MalformedEncodingVector {
+                reason: "field differs from the decoder's",
+            });
+        }
+        if payload.len() != self.symbol_size {
+            return Err(DelpError::SymbolSizeMismatch {
+                expected: self.symbol_size,
+                actual: payload.len(),
+            });
+        }
+
+        if ev.coded_id == 0 && !ev.has_explicit_coefs() {
+            return Err(DelpError::MalformedEncodingVector {
+                reason: "coded ID 0 is not valid for Vandermonde coefficients",
+            });
+        }
+
+        // The row spans the unknown symbols only.  With none left the packet
+        // is redundant, which on a clean link is every coded packet, so skip
+        // the payload work altogether.
+        let unknown = || {
+            ev.source_ids
+                .iter()
+                .copied()
+                .filter(|id| !known_sources.contains_key(id))
+        };
+        let (Some(min), Some(max)) = (unknown().min(), unknown().max()) else {
+            return Ok(Vec::new());
+        };
+        if max - min >= MAX_ID_SPAN {
+            return Err(DelpError::MalformedEncodingVector {
+                reason: "source IDs too far apart",
+            });
+        }
+
+        let mut row = MatrixRow {
+            coefs: DenseCoefs::new(min, (max - min) as usize + 1),
+            payload: payload.to_vec(),
+        };
         for (i, &id) in ev.source_ids.iter().enumerate() {
             let c = if ev.has_explicit_coefs() {
                 ev.coefficients[i]
             } else {
-                use crate::wire::ev::coef_gen::vandermonde_coef;
                 vandermonde_coef(ev.field, id, ev.coded_id)
             };
-            if c != 0 {
-                coef_map.insert(id, c);
+            match known_sources.get(&id) {
+                Some(data) => mul_acc(&mut row.payload, data, c, self.field),
+                None => row.coefs.coefs[(id - min) as usize] ^= c,
             }
         }
 
-        let mut row = MatrixRow {
-            coefs: DenseCoefs::from_map(&coef_map),
-            payload: payload.to_vec(),
-        };
-
-        // Substitute known sources
-        let _newly_known: Vec<(SourceSymbolId, Bytes)> = Vec::new();
-        for (&id, data) in known_sources {
-            let c = row.coefs.get(id);
-            if c == 0 {
-                continue;
-            }
-            row.coefs.remove(id);
-            let field = self.field;
-            match field {
-                Field::Gf2_8 => mul_acc_gf2_8(&mut row.payload, data, c),
-                Field::Gf2_4 => mul_acc_gf2_4(&mut row.payload, data, c),
-            }
-        }
-
-        if row.coefs.is_zero() {
-            return Ok(Vec::new());
-        } // redundant equation
-
-        // Forward-eliminate against existing pivot rows
-        self.forward_eliminate(&mut row)?;
-
-        if row.coefs.is_zero() {
-            return Ok(Vec::new());
-        } // eliminated away
-
-        // Normalise (pivot coefficient → 1)
-        row.normalize(self.field)?;
-
-        // Back-substitute: reduce all existing rows against the new pivot
-        let pivot_id = row
-            .coefs
-            .pivot_id()
-            .ok_or(DelpError::MalformedEncodingVector {
-                reason: "no pivot after elimination",
-            })?;
-
-        self.back_substitute(pivot_id, &row)?;
-
-        // Enforce max_rows limit before inserting
-        if self.rows.len() >= self.max_rows {
-            if let Some(oldest) = self.rows.keys().next().copied() {
-                self.rows.remove(&oldest);
-            }
-        }
-
-        self.rows.insert(pivot_id, row);
-
-        // Collect all newly-single-coefficient rows (the new row may have
-        // created singletons elsewhere via back-substitution)
-        let mut all_recovered: Vec<(SourceSymbolId, Bytes)> = Vec::new();
-        let mut extra_known: BTreeMap<SourceSymbolId, Bytes> = known_sources.clone();
-
-        loop {
-            // Find any row that is now a singleton
-            let solved: Vec<SourceSymbolId> = self
-                .rows
-                .iter()
-                .filter_map(|(&pid, row)| row.coefs.is_solved().map(|_| pid))
-                .collect();
-
-            if solved.is_empty() {
-                break;
-            }
-
-            for pid in solved {
-                if let Some(row) = self.rows.remove(&pid) {
-                    if let Some(solved_id) = row.coefs.is_solved() {
-                        let sym = Bytes::from(row.payload.clone());
-                        all_recovered.push((solved_id, sym.clone()));
-                        extra_known.insert(solved_id, sym.clone());
-                        // Substitute this new knowledge into remaining rows
-                        let more = self.add_known_source(solved_id, sym, &extra_known)?;
-                        for (rid, rdata) in more {
-                            extra_known.insert(rid, rdata.clone());
-                            all_recovered.push((rid, rdata));
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(all_recovered)
+        self.insert_row(row)?;
+        Ok(self.take_recovered())
     }
 
-    /// Notify the matrix that a source symbol has been received/recovered.
+    /// Notify the matrix that a source symbol has been received.
     ///
-    /// Substitutes it into all rows and cascades any resulting recoveries.
-    ///
-    /// Cascade is fully **iterative** (work queue, no recursion) so deep
-    /// chains of dependent recoveries cannot overflow the stack regardless
-    /// of window size or burst-loss depth.
+    /// Substitutes it into every row and returns the symbols this recovers.
     pub fn add_known_source(
         &mut self,
         id: SourceSymbolId,
-        data: Bytes,
-        known_sources: &std::collections::BTreeMap<SourceSymbolId, Bytes>,
+        data: &[u8],
     ) -> Result<Vec<(SourceSymbolId, Bytes)>> {
-        let mut all_recovered: Vec<(SourceSymbolId, Bytes)> = Vec::new();
+        if data.len() != self.symbol_size {
+            return Err(DelpError::SymbolSizeMismatch {
+                expected: self.symbol_size,
+                actual: data.len(),
+            });
+        }
 
-        // Work queue: (symbol_id, symbol_data) pairs still to be substituted.
-        let mut queue: std::collections::VecDeque<(SourceSymbolId, Bytes)> =
-            std::collections::VecDeque::new();
-        queue.push_back((id, data));
-
-        // Accumulated known symbols (initial set + everything we recover here).
-        let mut local_known: BTreeMap<SourceSymbolId, Bytes> = known_sources.clone();
-
-        while let Some((sym_id, sym_data)) = queue.pop_front() {
-            // Skip if we already processed this symbol in a previous iteration
-            // (can happen if the caller's known_sources set is large).
-            if local_known.contains_key(&sym_id) {
-                // Still substitute into matrix rows so they stay consistent.
-            }
-
-            let mut newly_solved: Vec<SourceSymbolId> = Vec::new();
-
-            // Substitute sym_id into every row that references it.
-            for row in self.rows.values_mut() {
-                let c = row.coefs.get(sym_id);
-                if c == 0 {
-                    continue;
-                }
-                row.coefs.remove(sym_id);
-                let field = self.field;
-                match field {
-                    Field::Gf2_8 => mul_acc_gf2_8(&mut row.payload, &sym_data, c),
-                    Field::Gf2_4 => mul_acc_gf2_4(&mut row.payload, &sym_data, c),
-                }
-                if let Some(solved_id) = row.coefs.is_solved() {
-                    newly_solved.push(solved_id);
-                }
-            }
-
-            local_known.insert(sym_id, sym_data);
-
-            // Extract newly-solved rows and enqueue them for the next round.
-            for solved_id in newly_solved {
-                if let Some(row) = self.rows.remove(&solved_id) {
-                    let sym = Bytes::from(row.payload);
-                    all_recovered.push((solved_id, sym.clone()));
-                    // Only enqueue if not already known — avoids duplicate work.
-                    if !local_known.contains_key(&solved_id) {
-                        queue.push_back((solved_id, sym));
-                    }
-                }
+        let mut changed = false;
+        if let Some(mut row) = self.rows.remove(&id) {
+            // `id` was this row's pivot.  What is left has a new first column
+            // with an arbitrary coefficient, so it has to be reduced again
+            // before it can go back in.  (No other row references `id`.)
+            row.substitute(id, data, self.field);
+            self.insert_row(row)?;
+            changed = true;
+        } else {
+            for (_, row) in self.rows.range_mut(..id) {
+                changed |= row.substitute(id, data, self.field);
             }
         }
 
-        Ok(all_recovered)
+        if changed {
+            Ok(self.take_recovered())
+        } else {
+            Ok(Vec::new())
+        }
     }
 
-    // ── Internals ────────────────────────────────────────────────────────
-
-    fn forward_eliminate(&self, row: &mut MatrixRow) -> Result<()> {
-        // `row` is an independent `&mut MatrixRow` — not part of `self.rows`.
-        // Borrowing `&self.rows[pid]` (immutable) while mutating `row`
-        // (mutable, disjoint) is safe; no clone needed.
-        for pid in self.rows.keys().copied().collect::<Vec<_>>() {
-            let c = row.coefs.get(pid);
-            if c == 0 {
-                continue;
-            }
-            let existing = &self.rows[&pid];
-            row.subtract_scaled(existing, c, self.field);
+    /// Discard the equations for symbols below `floor`.
+    ///
+    /// A row whose pivot has been given up on can only ever yield that symbol,
+    /// because no other row references its pivot.
+    pub fn drop_below(&mut self, floor: SourceSymbolId) {
+        while self
+            .rows
+            .first_key_value()
+            .is_some_and(|(&id, _)| id < floor)
+        {
+            self.rows.pop_first();
         }
-
-        // Partial pivoting: if after elimination the natural leftmost non-zero
-        // column is zero (degenerate packet) we just return — the caller will
-        // detect `coefs.is_zero()` and discard the row.  When the pivot coef
-        // is non-zero but not 1, normalization (in add_coded) scales it to 1.
-        // No explicit swap is needed here because each row is keyed by its
-        // pivot ID in a BTreeMap — the ordering is maintained automatically.
-        Ok(())
-    }
-
-    fn back_substitute(&mut self, new_pivot: SourceSymbolId, new_row: &MatrixRow) -> Result<()> {
-        // `new_row` is the row we are about to insert — it is NOT yet in
-        // `self.rows`, so borrowing it alongside `self.rows.get_mut` is safe.
-        // We only clone the pivot-ID list (a handful of u32s) to satisfy
-        // the borrow checker while iterating and mutating the map.
-        for pid in self.rows.keys().copied().collect::<Vec<_>>() {
-            let c = self.rows[&pid].coefs.get(new_pivot);
-            if c == 0 {
-                continue;
-            }
-            self.rows
-                .get_mut(&pid)
-                .unwrap()
-                .subtract_scaled(new_row, c, self.field);
-        }
-        Ok(())
     }
 
     pub fn row_count(&self) -> usize {
         self.rows.len()
+    }
+
+    // ── Internals ────────────────────────────────────────────────────────
+
+    /// Reduce `row` against the matrix and insert it, keeping the matrix in
+    /// reduced row-echelon form.  Linearly dependent rows are discarded.
+    fn insert_row(&mut self, mut row: MatrixRow) -> Result<()> {
+        for (&pid, existing) in &self.rows {
+            let c = row.coefs.get(pid);
+            if c != 0 {
+                row.subtract_scaled(existing, c, self.field);
+            }
+        }
+
+        row.coefs.trim();
+        let Some((pivot_id, pivot_coef)) = row.coefs.pivot() else {
+            return Ok(());
+        };
+        if pivot_coef != 1 {
+            row.scale(gf_inv(pivot_coef, self.field)?, self.field);
+        }
+
+        if self.rows.len() >= self.max_rows {
+            self.rows.pop_first();
+        }
+        for existing in self.rows.values_mut() {
+            let c = existing.coefs.get(pivot_id);
+            if c != 0 {
+                existing.subtract_scaled(&row, c, self.field);
+                existing.coefs.trim();
+            }
+        }
+        self.rows.insert(pivot_id, row);
+        Ok(())
+    }
+
+    /// Remove and return all rows that have been solved.
+    fn take_recovered(&mut self) -> Vec<(SourceSymbolId, Bytes)> {
+        let solved: Vec<SourceSymbolId> = self
+            .rows
+            .iter()
+            .filter(|(_, row)| row.coefs.is_singleton())
+            .map(|(&id, _)| id)
+            .collect();
+        solved
+            .into_iter()
+            .filter_map(|id| Some((id, Bytes::from(self.rows.remove(&id)?.payload))))
+            .collect()
     }
 }
 

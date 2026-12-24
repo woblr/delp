@@ -4,18 +4,24 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 /// Binary common header — 4 bytes, present in every packet type.
 ///
 /// ```text
-/// Byte 0: [V:4][C:2][S:1][Rsvd:1]
+/// Byte 0: [V:4][C:2][S:1][T:1]
 /// Byte 1: [Rsvd:8]
 /// Byte 2: [HDR_LEN:8]   — total header length in 32-bit words
 /// Byte 3: [PKT_TYPE:8]
 /// ```
+///
+/// **`T` (Targeted):** delp extension.  Set on coded packets whose cover
+/// does not start at the oldest symbol of the encoder's window, so the
+/// receiver must not read the first covered ID as "everything older has been
+/// evicted".  The bit is reserved in the base format and ignored by receivers
+/// that predate it.
 ///
 /// `zerocopy::FromBytes` lets us safely reinterpret a `&[u8]` as a
 /// `&CommonHeader` with zero allocation and no manual byte indexing.
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, KnownLayout, Immutable)]
 #[repr(C)]
 pub struct CommonHeader {
-    pub(crate) flags: u8, // [V:4][C:2][S:1][Rsvd:1]
+    pub(crate) flags: u8, // [V:4][C:2][S:1][T:1]
     pub(crate) reserved: u8,
     pub(crate) hdr_len_words: u8, // total header length in 32-bit words
     pub(crate) pkt_type: u8,
@@ -24,6 +30,8 @@ pub struct CommonHeader {
 impl CommonHeader {
     pub const SIZE: usize = 4;
     pub const VERSION: u8 = 1;
+    /// Bit in byte 0 marking a coded packet that covers a window subset.
+    pub(crate) const FLAG_TARGETED: u8 = 0x01;
 
     // ── Construction ────────────────────────────────────────────────────
 
@@ -92,6 +100,11 @@ impl CommonHeader {
     #[inline]
     pub fn has_tsi(self) -> bool {
         (self.flags >> 1) & 0x1 == 1
+    }
+    /// `true` when a coded packet covers only part of the encoder's window.
+    #[inline]
+    pub fn is_targeted(self) -> bool {
+        self.flags & Self::FLAG_TARGETED != 0
     }
     #[inline]
     pub fn hdr_len_bytes(self) -> usize {

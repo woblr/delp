@@ -18,10 +18,9 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
+use anyhow::{ensure, Context};
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
@@ -31,6 +30,7 @@ use delp::codec::encoder::{Encoder, EncoderOutput};
 use delp::config::{BackpressureMode, EncoderConfig};
 use delp::policy::defaults::{AnyAckPolicy, ConstantFecRate, NoCongestionControl};
 use delp::policy::ReceiverId;
+use delp::wire::FeedbackPacket;
 
 use crate::{AltcMode, Strategy};
 
@@ -82,7 +82,37 @@ pub fn build_end_frame() -> Vec<u8> {
     buf
 }
 
+/// The sender talks to a single peer, so all feedback is from this receiver.
+const RECEIVER: ReceiverId = 0;
+
+/// Control frames are not protected by FEC, so each is sent this many times.
+const CTRL_REPEAT: usize = 3;
+
+/// Largest symbol that still fits in a UDP datagram next to the longest
+/// possible coded-packet header (HDR_LEN is at most 255 words).
+const MAX_SYMBOL_SIZE: usize = 65_507 - 255 * 4;
+
+type FileEncoder = Encoder<AnyAckPolicy, NoCongestionControl, ConstantFecRate>;
+
+/// Feed all feedback that has arrived to the encoder.
+fn drain_feedback(socket: &UdpSocket, encoder: &mut FileEncoder) {
+    let mut buf = [0u8; 2048];
+    while let Ok((n, _)) = socket.try_recv_from(&mut buf) {
+        if let Ok(fb) = FeedbackPacket::parse(&buf[..n]) {
+            encoder.handle_feedback(RECEIVER, &fb);
+        }
+    }
+}
+
 pub async fn run(cfg: Config) -> anyhow::Result<()> {
+    ensure!(
+        (1..=MAX_SYMBOL_SIZE).contains(&cfg.symbol_size),
+        "--symbol-size must be in 1..={MAX_SYMBOL_SIZE}"
+    );
+    ensure!(
+        (0.0..=1.0).contains(&cfg.loss_rate),
+        "--loss-rate must be in 0.0..=1.0"
+    );
     let raw =
         std::fs::read(&cfg.file).with_context(|| format!("reading {}", cfg.file.display()))?;
     let file_size = raw.len() as u64;
@@ -98,6 +128,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     // Pad the trailing chunk to a full symbol — the actual file size in
     // the START frame tells the receiver how many bytes to keep.
     let n_symbols = raw.len().div_ceil(cfg.symbol_size);
+    let n_symbols_wire = u32::try_from(n_symbols).context("file has too many symbols")?;
     let padded_len = n_symbols * cfg.symbol_size;
     let mut padded = raw;
     padded.resize(padded_len, 0);
@@ -137,7 +168,12 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     );
 
     // Bind a sending socket.
-    let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+    let local: SocketAddr = if cfg.dest.is_ipv4() {
+        (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let socket = UdpSocket::bind(local).await?;
 
     // Loss-simulation PRNG (xorshift64* seeded from the clock).
     let mut rng: u64 = std::time::SystemTime::now()
@@ -147,18 +183,20 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     if rng == 0 {
         rng = 0x9E3779B97F4A7C15;
     }
-    let loss_pct: u32 = (cfg.loss_rate.clamp(0.0, 1.0) * 100.0) as u32;
     let mut should_drop = move || -> bool {
         rng ^= rng >> 12;
         rng ^= rng << 25;
         rng ^= rng >> 27;
-        ((rng.wrapping_mul(0x2545F4914F6CDD1D) >> 56) as u32 % 100) < loss_pct
+        // Top 53 bits as a uniform value in [0, 1).
+        let r = rng.wrapping_mul(0x2545F4914F6CDD1D) >> 11;
+        (r as f64 / (1u64 << 53) as f64) < cfg.loss_rate
     };
 
     // Fire the START frame (no loss applied — it's metadata).
-    let start_frame =
-        build_start_frame(cfg.symbol_size as u16, n_symbols as u32, file_size, &sha256);
-    socket.send_to(&start_frame, cfg.dest).await?;
+    let start_frame = build_start_frame(cfg.symbol_size as u16, n_symbols_wire, file_size, &sha256);
+    for _ in 0..CTRL_REPEAT {
+        socket.send_to(&start_frame, cfg.dest).await?;
+    }
 
     let started = Instant::now();
     let mut sent_src = 0u64;
@@ -167,6 +205,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
 
     // Stream the file as delp source symbols.
     for i in 0..n_symbols {
+        drain_feedback(&socket, &mut encoder);
         let off = i * cfg.symbol_size;
         let chunk = Bytes::copy_from_slice(&padded[off..off + cfg.symbol_size]);
         let outputs = encoder.submit_source(chunk)?;
@@ -205,8 +244,9 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                 }
             }
             AltcMode::PerReceiver => {
-                let rid: ReceiverId = receiver_id_from_addr(cfg.dest);
-                if let Some(EncoderOutput::Coded(raw)) = encoder.generate_coded_for_receiver(rid)? {
+                if let Some(EncoderOutput::Coded(raw)) =
+                    encoder.generate_coded_for_receiver(RECEIVER)?
+                {
                     if !should_drop() {
                         socket.send_to(&raw, cfg.dest).await?;
                         sent_cod += 1;
@@ -232,8 +272,13 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     // off before cod packets cover it).  Flush an extra `window`-sized
     // batch of coded packets so the decoder gets a full FEC budget for
     // the final symbols.
+    // Stops early once the receiver has acknowledged everything.
     let flush_count = cfg.window * 2;
-    for _ in 0..flush_count {
+    for i in 0..flush_count {
+        if i % 8 == 7 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        drain_feedback(&socket, &mut encoder);
         match encoder.generate_coded()? {
             Some(EncoderOutput::Coded(raw)) => {
                 if !should_drop() {
@@ -249,7 +294,9 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     sleep(Duration::from_millis(200)).await;
 
     // END frame.
-    socket.send_to(&build_end_frame(), cfg.dest).await?;
+    for _ in 0..CTRL_REPEAT {
+        socket.send_to(&build_end_frame(), cfg.dest).await?;
+    }
 
     let elapsed = started.elapsed();
     let mb_per_s = file_size as f64 / 1_000_000.0 / elapsed.as_secs_f64();
@@ -263,12 +310,4 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     println!("  encoder generation={}", encoder.generation());
 
     Ok(())
-}
-
-fn receiver_id_from_addr(addr: SocketAddr) -> ReceiverId {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    addr.hash(&mut h);
-    h.finish()
 }

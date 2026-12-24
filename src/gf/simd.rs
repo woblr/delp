@@ -1,6 +1,7 @@
 /// SIMD-accelerated bulk GF arithmetic — `std::arch` + runtime dispatch.
 ///
-/// Dispatch order (detected once at startup via `OnceLock`):
+/// Dispatch order (detected once at run time; without the `std` feature it is
+/// taken from the compile-time target features):
 ///
 /// | Path   | Instruction     | Bytes/iter | Requires           |
 /// |--------|-----------------|------------|--------------------|
@@ -8,6 +9,9 @@
 /// | SSSE3  | pshufb          | 16         | SSSE3 (x86_64)     |
 /// | NEON   | vqtbl1q_u8      | 16         | NEON (aarch64)     |
 /// | Scalar | nibble table    | 1          | always (fallback)  |
+///
+/// The SIMD kernels are left out on soft-float targets such as
+/// `x86_64-unknown-none`, which have no vector registers to use.
 ///
 /// **Algorithm — split-nibble table lookup:**
 ///
@@ -21,10 +25,8 @@
 /// SSSE3 `pshufb` / AVX2 `vpshufb` perform 16/32 parallel table lookups
 /// in a single instruction — the key to high throughput.
 ///
-/// All 256 GF(2^8) nibble table pairs are precomputed in a static
-/// `OnceLock` (8 KB), eliminating per-call table construction.
-use std::sync::OnceLock;
-
+/// All 256 nibble table pairs per field are computed at compile time (8 KB
+/// each), eliminating per-call table construction.
 use super::tables::{GF2_4_EXP, GF2_4_LOG, GF2_4_ORDER, GF2_8_EXP, GF2_8_LOG};
 
 // ═══════════════════════════════════════════════════════════════
@@ -40,52 +42,73 @@ pub struct NibbleTables {
 }
 
 impl NibbleTables {
-    fn for_gf2_8(coef: u8) -> Self {
+    const fn for_gf2_8(coef: u8) -> Self {
         let mut lo = [0u8; 16];
         let mut hi = [0u8; 16];
-        for x in 0u8..16 {
+        let mut x = 0u8;
+        while x < 16 {
             lo[x as usize] = gf2_8_mul_raw(x, coef);
             hi[x as usize] = gf2_8_mul_raw(x << 4, coef);
+            x += 1;
         }
         NibbleTables { lo, hi }
     }
 
     /// `coef` is a packed byte: high nibble coef for high element,
     /// low nibble coef for low element.
-    fn for_gf2_4(coef: u8) -> Self {
+    const fn for_gf2_4(coef: u8) -> Self {
         let c_lo = coef & 0x0F;
         let c_hi = coef >> 4;
         let mut lo = [0u8; 16];
         let mut hi = [0u8; 16];
-        for x in 0u8..16 {
+        let mut x = 0u8;
+        while x < 16 {
             lo[x as usize] = gf2_4_mul_raw(x, c_lo); // low element product
             hi[x as usize] = gf2_4_mul_raw(x, c_hi) << 4; // high element product, pre-shifted
+            x += 1;
         }
         NibbleTables { lo, hi }
     }
 }
 
 // ═══════════════════════════════════════════════════════════════
-// Precomputed static tables — initialised once on first use
+// Precomputed static tables
 // ═══════════════════════════════════════════════════════════════
 
-static GF2_8_TBL: OnceLock<Box<[NibbleTables; 256]>> = OnceLock::new();
-static GF2_4_TBL: OnceLock<Box<[NibbleTables; 256]>> = OnceLock::new();
+static GF2_8_TBL: [NibbleTables; 256] = {
+    let mut t = [const { NibbleTables::for_gf2_8(0) }; 256];
+    let mut c = 0;
+    while c < 256 {
+        t[c] = NibbleTables::for_gf2_8(c as u8);
+        c += 1;
+    }
+    t
+};
+
+static GF2_4_TBL: [NibbleTables; 256] = {
+    let mut t = [const { NibbleTables::for_gf2_4(0) }; 256];
+    let mut c = 0;
+    while c < 256 {
+        t[c] = NibbleTables::for_gf2_4(c as u8);
+        c += 1;
+    }
+    t
+};
 
 #[inline]
 pub(crate) fn gf2_8_tbl() -> &'static [NibbleTables; 256] {
-    GF2_8_TBL.get_or_init(|| Box::new(std::array::from_fn(|c| NibbleTables::for_gf2_8(c as u8))))
+    &GF2_8_TBL
 }
 
 #[inline]
 pub(crate) fn gf2_4_tbl() -> &'static [NibbleTables; 256] {
-    GF2_4_TBL.get_or_init(|| Box::new(std::array::from_fn(|c| NibbleTables::for_gf2_4(c as u8))))
+    &GF2_4_TBL
 }
 
 /// Low-level accumulate using a pre-resolved dispatch and pre-fetched table.
 ///
 /// Call this in tight loops where the caller holds the table ref and dispatch
-/// value for the entire loop — avoids repeating the OnceLock dereference on
+/// value for the entire loop — avoids repeating the dispatch lookup on
 /// every iteration.
 ///
 /// # Safety
@@ -93,11 +116,11 @@ pub(crate) fn gf2_4_tbl() -> &'static [NibbleTables; 256] {
 #[inline]
 pub(crate) fn mul_acc_raw(dst: &mut [u8], src: &[u8], t: &NibbleTables, dispatch: Dispatch) {
     match dispatch {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         Dispatch::Avx2 => unsafe { avx2_mul_acc(dst, src, t) },
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         Dispatch::Ssse3 => unsafe { ssse3_mul_acc(dst, src, t) },
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         Dispatch::Neon => unsafe { neon_mul_acc(dst, src, t) },
         Dispatch::Scalar => scalar_mul_acc(dst, src, t),
     }
@@ -109,21 +132,21 @@ pub(crate) fn mul_acc_raw(dst: &mut [u8], src: &[u8], t: &NibbleTables, dispatch
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Dispatch {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     Avx2,
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     Ssse3,
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     Neon,
     Scalar,
 }
 
-static DISPATCH: OnceLock<Dispatch> = OnceLock::new();
-
+#[cfg(feature = "std")]
 #[inline]
 pub(crate) fn dispatch() -> Dispatch {
+    static DISPATCH: std::sync::OnceLock<Dispatch> = std::sync::OnceLock::new();
     *DISPATCH.get_or_init(|| {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         {
             if is_x86_feature_detected!("avx2") {
                 return Dispatch::Avx2;
@@ -132,7 +155,7 @@ pub(crate) fn dispatch() -> Dispatch {
                 return Dispatch::Ssse3;
             }
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         {
             if std::arch::is_aarch64_feature_detected!("neon") {
                 return Dispatch::Neon;
@@ -140,6 +163,29 @@ pub(crate) fn dispatch() -> Dispatch {
         }
         Dispatch::Scalar
     })
+}
+
+/// Without `std` there is no run-time CPU detection: use what the target is
+/// compiled for.
+#[cfg(not(feature = "std"))]
+#[inline]
+pub(crate) fn dispatch() -> Dispatch {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        if cfg!(target_feature = "avx2") {
+            return Dispatch::Avx2;
+        }
+        if cfg!(target_feature = "ssse3") {
+            return Dispatch::Ssse3;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        if cfg!(target_feature = "neon") {
+            return Dispatch::Neon;
+        }
+    }
+    Dispatch::Scalar
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -155,11 +201,11 @@ pub fn mul_acc_gf2_8(dst: &mut [u8], src: &[u8], coef: u8) {
     }
     let t = &gf2_8_tbl()[coef as usize];
     match dispatch() {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         Dispatch::Avx2 => unsafe { avx2_mul_acc(dst, src, t) },
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         Dispatch::Ssse3 => unsafe { ssse3_mul_acc(dst, src, t) },
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         Dispatch::Neon => unsafe { neon_mul_acc(dst, src, t) },
         Dispatch::Scalar => scalar_mul_acc(dst, src, t),
     }
@@ -177,11 +223,11 @@ pub fn mul_scale_gf2_8(buf: &mut [u8], coef: u8) {
     }
     let t = &gf2_8_tbl()[coef as usize];
     match dispatch() {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         Dispatch::Avx2 => unsafe { avx2_mul_scale(buf, t) },
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         Dispatch::Ssse3 => unsafe { ssse3_mul_scale(buf, t) },
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         Dispatch::Neon => unsafe { neon_mul_scale(buf, t) },
         Dispatch::Scalar => scalar_mul_scale(buf, t),
     }
@@ -204,11 +250,11 @@ pub fn mul_acc_gf2_4(dst: &mut [u8], src: &[u8], coef: u8) {
     let packed = (c << 4) | c;
     let t = &gf2_4_tbl()[packed as usize];
     match dispatch() {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         Dispatch::Avx2 => unsafe { avx2_mul_acc(dst, src, t) },
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         Dispatch::Ssse3 => unsafe { ssse3_mul_acc(dst, src, t) },
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         Dispatch::Neon => unsafe { neon_mul_acc(dst, src, t) },
         Dispatch::Scalar => scalar_mul_acc(dst, src, t),
     }
@@ -229,11 +275,11 @@ pub fn mul_scale_gf2_4(buf: &mut [u8], coef: u8) {
     let packed = (c << 4) | c;
     let t = &gf2_4_tbl()[packed as usize];
     match dispatch() {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         Dispatch::Avx2 => unsafe { avx2_mul_scale(buf, t) },
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         Dispatch::Ssse3 => unsafe { ssse3_mul_scale(buf, t) },
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         Dispatch::Neon => unsafe { neon_mul_scale(buf, t) },
         Dispatch::Scalar => scalar_mul_scale(buf, t),
     }
@@ -267,10 +313,10 @@ fn scalar_mul_scale(dst: &mut [u8], t: &NibbleTables) {
 // SSSE3 kernel — 16 bytes/iter
 // ═══════════════════════════════════════════════════════════════
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "ssse3")]
 unsafe fn ssse3_mul_acc(dst: &mut [u8], src: &[u8], t: &NibbleTables) {
-    use std::arch::x86_64::*;
+    use core::arch::x86_64::*;
     let lo_tbl = _mm_loadu_si128(t.lo.as_ptr() as *const __m128i);
     let hi_tbl = _mm_loadu_si128(t.hi.as_ptr() as *const __m128i);
     let mask_0f = _mm_set1_epi8(0x0F_u8 as i8);
@@ -298,10 +344,10 @@ unsafe fn ssse3_mul_acc(dst: &mut [u8], src: &[u8], t: &NibbleTables) {
     scalar_mul_acc(&mut dst[base..base + tail], &src[base..base + tail], t);
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "ssse3")]
 unsafe fn ssse3_mul_scale(dst: &mut [u8], t: &NibbleTables) {
-    use std::arch::x86_64::*;
+    use core::arch::x86_64::*;
     let lo_tbl = _mm_loadu_si128(t.lo.as_ptr() as *const __m128i);
     let hi_tbl = _mm_loadu_si128(t.hi.as_ptr() as *const __m128i);
     let mask_0f = _mm_set1_epi8(0x0F_u8 as i8);
@@ -326,13 +372,13 @@ unsafe fn ssse3_mul_scale(dst: &mut [u8], t: &NibbleTables) {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// AVX2 kernel — 32 bytes/iter (this machine: AVX2 detected)
+// AVX2 kernel — 32 bytes/iter
 // ═══════════════════════════════════════════════════════════════
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx2")]
 unsafe fn avx2_mul_acc(dst: &mut [u8], src: &[u8], t: &NibbleTables) {
-    use std::arch::x86_64::*;
+    use core::arch::x86_64::*;
     let lo128 = _mm_loadu_si128(t.lo.as_ptr() as *const __m128i);
     let hi128 = _mm_loadu_si128(t.hi.as_ptr() as *const __m128i);
     let lo_tbl = _mm256_broadcastsi128_si256(lo128);
@@ -385,10 +431,10 @@ unsafe fn avx2_mul_acc(dst: &mut [u8], src: &[u8], t: &NibbleTables) {
     ssse3_mul_acc(&mut dst[base..base + rem], &src[base..base + rem], t);
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx2")]
 unsafe fn avx2_mul_scale(dst: &mut [u8], t: &NibbleTables) {
-    use std::arch::x86_64::*;
+    use core::arch::x86_64::*;
     let lo128 = _mm_loadu_si128(t.lo.as_ptr() as *const __m128i);
     let hi128 = _mm_loadu_si128(t.hi.as_ptr() as *const __m128i);
     let lo_tbl = _mm256_broadcastsi128_si256(lo128);
@@ -435,10 +481,10 @@ unsafe fn avx2_mul_scale(dst: &mut [u8], t: &NibbleTables) {
 // aarch64 NEON kernel — 16 bytes/iter via vqtbl1q_u8
 // ═══════════════════════════════════════════════════════════════
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 unsafe fn neon_mul_acc(dst: &mut [u8], src: &[u8], t: &NibbleTables) {
-    use std::arch::aarch64::*;
+    use core::arch::aarch64::*;
     let lo_tbl = vld1q_u8(t.lo.as_ptr());
     let hi_tbl = vld1q_u8(t.hi.as_ptr());
     let mask_0f = vdupq_n_u8(0x0F);
@@ -466,10 +512,10 @@ unsafe fn neon_mul_acc(dst: &mut [u8], src: &[u8], t: &NibbleTables) {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 unsafe fn neon_mul_scale(dst: &mut [u8], t: &NibbleTables) {
-    use std::arch::aarch64::*;
+    use core::arch::aarch64::*;
     let lo_tbl = vld1q_u8(t.lo.as_ptr());
     let hi_tbl = vld1q_u8(t.hi.as_ptr());
     let mask_0f = vdupq_n_u8(0x0F);
@@ -499,7 +545,7 @@ unsafe fn neon_mul_scale(dst: &mut [u8], t: &NibbleTables) {
 // ═══════════════════════════════════════════════════════════════
 
 #[inline(always)]
-fn gf2_8_mul_raw(a: u8, b: u8) -> u8 {
+const fn gf2_8_mul_raw(a: u8, b: u8) -> u8 {
     if a == 0 || b == 0 {
         return 0;
     }
@@ -507,7 +553,7 @@ fn gf2_8_mul_raw(a: u8, b: u8) -> u8 {
 }
 
 #[inline(always)]
-fn gf2_4_mul_raw(a: u8, b: u8) -> u8 {
+const fn gf2_4_mul_raw(a: u8, b: u8) -> u8 {
     if a == 0 || b == 0 {
         return 0;
     }
@@ -557,11 +603,11 @@ mod tests {
         // but we verify a level was selected and is sane.
         let d = dispatch();
         match d {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             Dispatch::Avx2 => assert!(is_x86_feature_detected!("avx2")),
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             Dispatch::Ssse3 => assert!(is_x86_feature_detected!("ssse3")),
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
             Dispatch::Neon => assert!(std::arch::is_aarch64_feature_detected!("neon")),
             Dispatch::Scalar => {}
         }

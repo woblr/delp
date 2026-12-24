@@ -3,6 +3,7 @@
 // intentional — flattening it would force heap allocation on the hot
 // zero-copy paths.
 #![allow(clippy::large_enum_variant)]
+#![cfg_attr(not(feature = "std"), no_std)]
 
 //! # delp
 //!
@@ -94,11 +95,15 @@
 //! - **Zero-copy payloads** — symbol data is passed as [`bytes::Bytes`]; no
 //!   unnecessary copies on the hot path.
 //! - **SIMD-accelerated GF arithmetic** — AVX2 / SSSE3 / NEON / scalar
-//!   dispatch via `std::arch`; all selected at compile time.
+//!   dispatch, detected at run time with the `std` feature and taken from
+//!   the compile-time target features without it.
 //! - **Pluggable strategies** — window eviction, congestion control, FEC
 //!   rate, and feedback scheduling are all swappable without forking the codec.
+//! - **`no_std`** — disable default features; only `alloc` is required.
 //! - **Compile-time GF tables** — log/exp/mul tables are `const fn`; zero
 //!   runtime initialisation cost.
+
+extern crate alloc;
 
 pub mod codec;
 pub mod config;

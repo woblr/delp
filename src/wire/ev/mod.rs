@@ -1,10 +1,20 @@
 pub mod coef_gen;
 pub mod id_storage;
 
+use alloc::vec::Vec;
+
 use crate::config::Field;
 use crate::error::{DelpError, Result};
 use id_storage::IdStorageFormat;
 use smallvec::SmallVec;
+
+/// Most source IDs one encoding vector can carry (`NB_IDS` is one byte).
+pub const MAX_SOURCE_IDS: usize = u8::MAX as usize;
+
+/// Source IDs in one encoding vector must lie within this distance of each
+/// other.  It keeps every ID delta representable in 16 bits and bounds the
+/// memory a single packet can make the decoder allocate.
+pub const MAX_ID_SPAN: u32 = 1 << 16;
 
 /// Delp Encoding Vector.
 ///
@@ -49,7 +59,14 @@ impl EncodingVector {
     /// Build an encoding vector with implicit Vandermonde coefficients
     /// (most bandwidth-efficient; C=0 on the wire).  Generation defaults to 0
     /// — Vandermonde does not use generation rotation.
+    ///
+    /// `source_ids` must be strictly ascending.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there are more than [`MAX_SOURCE_IDS`] IDs.
     pub fn vandermonde(field: Field, coded_id: u32, source_ids: SmallVec<[u32; 64]>) -> Self {
+        assert!(source_ids.len() <= MAX_SOURCE_IDS);
         let id_format = IdStorageFormat::best_for(&source_ids);
         Self {
             field,
@@ -64,12 +81,20 @@ impl EncodingVector {
     /// Build an encoding vector with explicit per-source coefficients (C=1).
     /// Generation defaults to 0; use [`Self::with_generation`] to set it for
     /// Cauchy long-session rotation.
+    ///
+    /// `source_ids` must be strictly ascending.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there are more than [`MAX_SOURCE_IDS`] IDs, or if the two
+    /// lists differ in length.
     pub fn explicit(
         field: Field,
         coded_id: u32,
         source_ids: SmallVec<[u32; 64]>,
         coefficients: SmallVec<[u8; 64]>,
     ) -> Self {
+        assert!(source_ids.len() <= MAX_SOURCE_IDS);
         assert_eq!(source_ids.len(), coefficients.len());
         let id_format = IdStorageFormat::best_for(&source_ids);
         Self {
@@ -174,6 +199,14 @@ impl EncodingVector {
                 ev_len_words: buf[0],
             });
         }
+        if ev_bytes < 8 {
+            return Err(DelpError::MalformedEncodingVector {
+                reason: "EV_LEN shorter than the fixed header",
+            });
+        }
+        // Everything below reads from the declared vector only, never from
+        // the payload behind it.
+        let buf = &buf[..ev_bytes];
 
         let byte1 = buf[1];
         let ccgi_bit = (byte1 >> 4) & 0xF;
@@ -193,6 +226,11 @@ impl EncodingVector {
 
         let nb_ids = buf[2] as usize;
         let nb_coefs = buf[3] as usize;
+        if nb_ids == 0 {
+            return Err(DelpError::MalformedEncodingVector {
+                reason: "no source IDs",
+            });
+        }
 
         if c_bit == 0 && nb_coefs != 0 {
             return Err(DelpError::CoefficientFieldInconsistency);
@@ -218,7 +256,18 @@ impl EncodingVector {
 
         let id_format = IdStorageFormat::from_wire(i_bits)?;
         let (source_ids, id_bytes_consumed) =
-            id_storage::decode(&buf[body_off..ev_bytes], nb_ids, first_src_id, id_format)?;
+            id_storage::decode(&buf[body_off..], nb_ids, first_src_id, id_format)?;
+
+        if source_ids.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(DelpError::MalformedEncodingVector {
+                reason: "source IDs not strictly ascending",
+            });
+        }
+        if source_ids[nb_ids - 1] - source_ids[0] >= MAX_ID_SPAN {
+            return Err(DelpError::MalformedEncodingVector {
+                reason: "source IDs too far apart",
+            });
+        }
 
         let coef_offset = body_off + pad32(id_bytes_consumed);
         let coefficients = if c_bit == 1 {

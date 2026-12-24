@@ -14,7 +14,7 @@ categories = ["network-programming", "algorithms", "no-std"]
 
 [features]
 default = ["std"]
-std = ["thiserror/std", "bytes/std"]
+std = ["thiserror/std", "bytes/std", "tracing/std"]
 async = ["std", "dep:tokio", "dep:futures-core", "dep:futures-sink", "dep:futures-util"]
 
 [dependencies]

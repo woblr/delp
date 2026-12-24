@@ -1,6 +1,7 @@
+use alloc::{collections::BTreeMap, vec::Vec};
+
 use crate::policy::SourceSymbolId;
 use bytes::Bytes;
-use std::collections::BTreeMap;
 
 /// In-order symbol delivery buffer for the decoder.
 ///
@@ -25,8 +26,11 @@ impl SymbolBuffer {
     // ── Write ────────────────────────────────────────────────────────────
 
     /// Store a symbol.  Silently drops duplicates (already-delivered IDs).
+    ///
+    /// The last ID is never assigned by an encoder.  It is dropped as well,
+    /// since delivering it would wrap `next_delivery_id` back to 0.
     pub fn insert(&mut self, id: SourceSymbolId, data: Bytes) {
-        if id >= self.next_delivery_id {
+        if id >= self.next_delivery_id && id != SourceSymbolId::MAX {
             self.symbols.entry(id).or_insert(data);
         }
     }

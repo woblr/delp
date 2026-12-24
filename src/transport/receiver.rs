@@ -15,14 +15,15 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
+use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
+use tracing::debug;
 
 use crate::codec::decoder::{Decoder, DecoderEvent};
 use crate::policy::{FeedbackPolicy, SourceSymbolId};
-use crate::wire::coded::CodedPacket;
-use crate::wire::common::{CommonHeader, PacketType};
-use crate::wire::source::SourcePacket;
+use crate::wire::DelpPacket;
 
+use super::demux::{self, Link};
 use super::{TransportError, TransportResult};
 
 // ── FecReceiver ───────────────────────────────────────────────────────────
@@ -41,6 +42,10 @@ pub struct FecReceiver<P: FeedbackPolicy> {
     ready: VecDeque<(SourceSymbolId, Bytes)>,
     /// Reusable datagram receive buffer (max UDP payload = 65 507 bytes).
     rx_buf: Vec<u8>,
+    /// Connection to the sender half when both share the socket.
+    link: Option<Link>,
+    symbols_lost: u64,
+    datagrams_rejected: u64,
 }
 
 impl<P: FeedbackPolicy> FecReceiver<P> {
@@ -57,70 +62,92 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
             encoder_addr,
             ready: VecDeque::new(),
             rx_buf: vec![0u8; 65536],
+            link: None,
+            symbols_lost: 0,
+            datagrams_rejected: 0,
         }
+    }
+
+    pub(super) fn with_link(mut self, link: Link) -> Self {
+        self.link = Some(link);
+        self
     }
 
     // ── Receiving ─────────────────────────────────────────────────────────
 
     /// Wait for and process one UDP datagram.
     ///
-    /// May return zero or more recovered symbols in `ready` as a side effect.
-    /// Feedback packets are sent back to `encoder_addr` automatically.
+    /// Recovered symbols end up in `ready`; feedback packets are sent back to
+    /// `encoder_addr`.
+    async fn process_one(&mut self) -> TransportResult<()> {
+        let feedback = tokio::select! {
+            (raw, _src) = demux::recv(&mut self.link) => self.ingest(&raw),
+            res = self.socket.recv_from(&mut self.rx_buf) => {
+                let (n, src) = res?;
+                self.ingest_from_socket(n, src)
+            }
+        };
+        for fb in feedback {
+            // Best-effort: a lost feedback packet is superseded by the next.
+            let _ = self.socket.send_to(&fb, self.encoder_addr).await;
+        }
+        Ok(())
+    }
+
+    /// Process the first `n` bytes of `rx_buf`.
+    fn ingest_from_socket(&mut self, n: usize, src: SocketAddr) -> Vec<Vec<u8>> {
+        if demux::is_feedback(&self.rx_buf[..n]) {
+            // Meant for the sender half, if there is one.
+            if let Some(link) = &self.link {
+                link.forward(&self.rx_buf[..n], src);
+            }
+            return Vec::new();
+        }
+        let buf = std::mem::take(&mut self.rx_buf);
+        let feedback = self.ingest(&buf[..n]);
+        self.rx_buf = buf;
+        feedback
+    }
+
+    /// Run one datagram through the decoder and queue what it delivers.
+    /// Returns the feedback packets to send.
     ///
-    /// Returns `true` if at least one source symbol became ready.
-    async fn process_one(&mut self) -> TransportResult<bool> {
-        let (n, _src) = self.socket.recv_from(&mut self.rx_buf).await?;
-        let raw = &self.rx_buf[..n];
-
-        // Determine packet type from common header.
-        let hdr = match CommonHeader::parse(raw) {
-            Ok(h) => h,
-            Err(_) => return Ok(false), // silently drop malformed datagrams
+    /// Anyone can send to a UDP port, so a datagram the decoder rejects is
+    /// counted and dropped; it must not end the session.
+    fn ingest(&mut self, raw: &[u8]) -> Vec<Vec<u8>> {
+        let events = match DelpPacket::parse(raw) {
+            Ok(DelpPacket::Source(p)) => self.decoder.handle_source(&p),
+            Ok(DelpPacket::Coded(p)) => self.decoder.handle_coded(&p),
+            Ok(DelpPacket::Feedback(_)) => return Vec::new(),
+            Err(e) => Err(e),
         };
-
-        let pkt_type = match hdr.packet_type() {
-            Ok(t) => t,
-            Err(_) => return Ok(false),
-        };
-
-        let events = match pkt_type {
-            PacketType::Source => match SourcePacket::parse(raw) {
-                Ok(sp) => self.decoder.handle_source(&sp)?,
-                Err(_) => return Ok(false),
-            },
-            PacketType::Coded => match CodedPacket::parse(raw) {
-                Ok(cp) => self.decoder.handle_coded(&cp)?,
-                Err(_) => return Ok(false),
-            },
-            PacketType::Feedback => {
-                // Feedback arriving at the receiver is unexpected but harmless.
-                return Ok(false);
+        let events = match events {
+            Ok(events) => events,
+            Err(error) => {
+                debug!(%error, "rejected datagram");
+                self.datagrams_rejected += 1;
+                return Vec::new();
             }
         };
 
-        let mut became_ready = false;
+        let mut feedback = Vec::new();
         for ev in events {
             match ev {
-                DecoderEvent::SourceReady { id, data } => {
-                    self.ready.push_back((id, data));
-                    became_ready = true;
-                }
-                DecoderEvent::SendFeedback(raw_fb) => {
-                    // Best-effort — ignore send failures (fire and forget).
-                    let _ = self.socket.send_to(&raw_fb, self.encoder_addr).await;
-                }
-                DecoderEvent::UnrecoverableGap { .. } => {
-                    // Gap events are silently swallowed at the transport layer.
-                    // Higher-level protocols should handle retransmission.
+                DecoderEvent::SourceReady { id, data } => self.ready.push_back((id, data)),
+                DecoderEvent::SendFeedback(fb) => feedback.push(fb),
+                DecoderEvent::UnrecoverableGap { count, .. } => {
+                    self.symbols_lost += u64::from(count);
                 }
             }
         }
-        Ok(became_ready)
+        feedback
     }
 
     /// Receive the next delivered source symbol, waiting as long as necessary.
     ///
-    /// Symbols are delivered in strictly ascending ID order.
+    /// Symbols are delivered in strictly ascending ID order.  A jump in the IDs
+    /// means the symbols in between could not be recovered; see also
+    /// [`Self::symbols_lost`].
     pub async fn recv_source(&mut self) -> TransportResult<(SourceSymbolId, Bytes)> {
         loop {
             if let Some(sym) = self.ready.pop_front() {
@@ -155,6 +182,19 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
     pub fn ready_count(&self) -> usize {
         self.ready.len()
     }
+
+    /// Symbols given up on so far because the sender can no longer code for
+    /// them.
+    pub fn symbols_lost(&self) -> u64 {
+        self.symbols_lost
+    }
+
+    /// Datagrams dropped so far because they were malformed or did not match
+    /// the decoder's configuration.  If this grows while nothing is delivered,
+    /// the two ends probably disagree on symbol size or field.
+    pub fn datagrams_rejected(&self) -> u64 {
+        self.datagrams_rejected
+    }
 }
 
 // ── futures_core::Stream ──────────────────────────────────────────────────
@@ -165,89 +205,30 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
 impl<P: FeedbackPolicy + Unpin> futures_core::Stream for FecReceiver<P> {
     type Item = TransportResult<(SourceSymbolId, Bytes)>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        // 1. Return any already-decoded symbol immediately.
-        if let Some(sym) = self.ready.pop_front() {
-            return Poll::Ready(Some(Ok(sym)));
-        }
-
-        // 2. Clone the socket Arc so the borrow checker sees it as
-        //    independent of `self.rx_buf`.
-        let sock = Arc::clone(&self.socket);
-
-        // 3. Try a non-blocking recv into a temporary local buffer to avoid
-        //    holding a borrow into `self.rx_buf` while calling `dispatch_datagram`.
-        let mut tmp = vec![0u8; 65536];
-        match sock.try_recv_from(&mut tmp) {
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                let waker = cx.waker().clone();
-                tokio::spawn(async move {
-                    let _ = sock.readable().await;
-                    waker.wake();
-                });
-                Poll::Pending
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            if let Some(sym) = this.ready.pop_front() {
+                return Poll::Ready(Some(Ok(sym)));
             }
-            Err(e) => Poll::Ready(Some(Err(TransportError::Io(e)))),
-            Ok((n, _src)) => {
-                let raw = tmp[..n].to_vec();
-                let result = self.dispatch_datagram(&raw);
-                match result {
-                    Err(e) => Poll::Ready(Some(Err(e))),
-                    Ok(Some(sym)) => Poll::Ready(Some(Ok(sym))),
-                    Ok(None) => {
-                        cx.waker().wake_by_ref();
-                        Poll::Pending
+
+            let feedback = if let Poll::Ready((raw, _src)) = demux::poll_recv(&mut this.link, cx) {
+                this.ingest(&raw)
+            } else {
+                let mut buf = ReadBuf::new(&mut this.rx_buf);
+                match this.socket.poll_recv_from(cx, &mut buf) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(TransportError::Io(e)))),
+                    Poll::Ready(Ok(src)) => {
+                        let n = buf.filled().len();
+                        this.ingest_from_socket(n, src)
                     }
                 }
+            };
+            for fb in feedback {
+                // Best-effort: a lost feedback packet is superseded by the next.
+                let _ = this.socket.try_send_to(&fb, this.encoder_addr);
             }
         }
-    }
-}
-
-impl<P: FeedbackPolicy> FecReceiver<P> {
-    /// Synchronous datagram dispatch (no async feedback sending in Stream path).
-    ///
-    /// Feedback is queued and sent lazily; in the Stream path we fire-and-forget
-    /// via `try_send_to` rather than `.await`-ing.
-    fn dispatch_datagram(
-        &mut self,
-        raw: &[u8],
-    ) -> TransportResult<Option<(SourceSymbolId, Bytes)>> {
-        let hdr = match CommonHeader::parse(raw) {
-            Ok(h) => h,
-            Err(_) => return Ok(None),
-        };
-        let pkt_type = match hdr.packet_type() {
-            Ok(t) => t,
-            Err(_) => return Ok(None),
-        };
-
-        let events = match pkt_type {
-            PacketType::Source => match SourcePacket::parse(raw) {
-                Ok(sp) => self.decoder.handle_source(&sp)?,
-                Err(_) => return Ok(None),
-            },
-            PacketType::Coded => match CodedPacket::parse(raw) {
-                Ok(cp) => self.decoder.handle_coded(&cp)?,
-                Err(_) => return Ok(None),
-            },
-            PacketType::Feedback => return Ok(None),
-        };
-
-        let encoder_addr = self.encoder_addr;
-        for ev in events {
-            match ev {
-                DecoderEvent::SourceReady { id, data } => {
-                    self.ready.push_back((id, data));
-                }
-                DecoderEvent::SendFeedback(fb) => {
-                    // Best-effort non-blocking send.
-                    let _ = self.socket.try_send_to(&fb, encoder_addr);
-                }
-                DecoderEvent::UnrecoverableGap { .. } => {}
-            }
-        }
-
-        Ok(self.ready.pop_front())
     }
 }

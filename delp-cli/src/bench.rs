@@ -1,7 +1,7 @@
 //! `delp bench` — single-pass encoder + decoder throughput in MB/s.
 //!
 //! Generates a deterministic payload, runs it through the codec
-//! end-to-end (no network, no loss), and reports wall-clock throughput
+//! end-to-end (no network, optional simulated loss), and reports wall-clock throughput
 //! alongside the SIMD dispatch level chosen on this host.
 
 use std::time::Instant;
@@ -21,16 +21,18 @@ pub fn run(
     window: usize,
     n_symbols: usize,
     strategy: Strategy,
+    loss_rate: f64,
 ) -> anyhow::Result<()> {
     let total_bytes = (symbol_size * n_symbols) as u64;
     println!("delp bench");
     println!(
-        "  symbol_size={} window={} symbols={} total={} MiB strategy={:?}",
+        "  symbol_size={} window={} symbols={} total={} MiB strategy={:?} loss={:.1}%",
         symbol_size,
         window,
         n_symbols,
         total_bytes / (1024 * 1024),
-        strategy
+        strategy,
+        loss_rate * 100.0
     );
 
     // Build encoder.  FEC rate is 1:1 to exercise both the source and
@@ -80,6 +82,17 @@ pub fn run(
         }
     }
     let enc_elapsed = enc_started.elapsed();
+    let n_emitted = wire.len();
+
+    // Drop source packets up front, so that only decoding is timed.  Fixed
+    // seed: every run loses the same packets.
+    let mut x: u64 = 0x853C49E6748FEA9B;
+    wire.retain(|raw| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        raw[3] != 0x00 || (x >> 11) as f64 / (1u64 << 53) as f64 >= loss_rate
+    });
 
     // Decode pass.
     let dec_started = Instant::now();
@@ -110,7 +123,7 @@ pub fn run(
     println!(
         "  encode: {:.2} MB/s  ({} pkts emitted in {:.3}s)",
         enc_mb_s,
-        wire.len(),
+        n_emitted,
         enc_elapsed.as_secs_f64()
     );
     println!(

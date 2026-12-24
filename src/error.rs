@@ -11,8 +11,11 @@ pub enum DelpError {
     #[error("symbol_size must be in 1..=65535, got {0}")]
     InvalidSymbolSize(usize),
 
-    /// `window_capacity` was zero.
-    #[error("window_capacity must be ≥ 1")]
+    /// `window_capacity` was zero, or larger than the strategy and field
+    /// allow.
+    #[error(
+        "window_capacity must be in 1..=255 (Cauchy: at most 128 over GF(2^8), 7 over GF(2^4))"
+    )]
     InvalidWindowCapacity,
 
     /// FEC redundancy denominator was zero (would imply infinite rate).

@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use super::{
     CongestionControl, DecoderState, EncoderState, FecRateController, FeedbackPolicy,
     ReceiverAckState, SourceSymbolId, WindowPolicy,
@@ -188,7 +190,7 @@ impl AdaptiveFecRate {
 impl FecRateController for AdaptiveFecRate {
     fn coded_packets_to_generate(&mut self, _state: EncoderState<'_>) -> usize {
         self.acc += self.current_rate;
-        let count = self.acc.floor() as usize;
+        let count = self.acc as usize;
         self.acc -= count as f64;
         count
     }

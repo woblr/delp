@@ -24,12 +24,13 @@
 //!
 //! See `examples/udp_fec.rs` for a complete working example.
 
+mod demux;
 pub mod receiver;
 pub mod sender;
 pub mod session;
 
 pub use receiver::FecReceiver;
-pub use sender::FecSender;
+pub use sender::{FecSender, SinkSender};
 pub use session::DelpSession;
 
 // ── Transport error ───────────────────────────────────────────────────────

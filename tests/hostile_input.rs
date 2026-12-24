@@ -1,0 +1,155 @@
+//! The decoder faces the open network: no datagram may panic it, make it
+//! allocate without bound, or make it deliver wrong data.
+
+use bytes::Bytes;
+use delp::codec::{DecoderEvent, DefaultDecoder, DefaultEncoder, EncoderOutput};
+use delp::config::{BackpressureMode, DecoderConfig, EncoderConfig, Field, MatrixStrategy};
+use delp::wire::DelpPacket;
+use proptest::prelude::*;
+
+const SYM: usize = 16;
+
+fn sym(i: u32) -> Vec<u8> {
+    (0..SYM as u32)
+        .map(|b| (i.wrapping_mul(2_654_435_761) >> (b % 24)) as u8 ^ b as u8)
+        .collect()
+}
+
+fn feed(dec: &mut DefaultDecoder, raw: &[u8]) -> Vec<DecoderEvent> {
+    match DelpPacket::parse(raw) {
+        Ok(DelpPacket::Source(p)) => dec.handle_source(&p).unwrap_or_default(),
+        Ok(DelpPacket::Coded(p)) => dec.handle_coded(&p).unwrap_or_default(),
+        Ok(DelpPacket::Feedback(p)) => {
+            p.acked_ids().for_each(drop);
+            Vec::new()
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+fn stream(
+    n: u32,
+    window: usize,
+    field: Field,
+    strategy: MatrixStrategy,
+    altc: bool,
+) -> Vec<Vec<u8>> {
+    let mut enc = DefaultEncoder::with_defaults(
+        EncoderConfig::builder(SYM)
+            .window_capacity(window)
+            .field(field)
+            .matrix_strategy(strategy)
+            .fec_rate(1, 1)
+            .backpressure(BackpressureMode::EvictOldest)
+            .build()
+            .unwrap(),
+    );
+    let mut out = Vec::new();
+    for i in 0..n {
+        let mut pkts = enc.submit_source(Bytes::from(sym(i))).unwrap();
+        if altc {
+            pkts.extend(enc.generate_coded_recent(3).unwrap());
+        }
+        out.extend(pkts.into_iter().map(|p| match p {
+            EncoderOutput::Source(b) | EncoderOutput::Coded(b) => b,
+        }));
+    }
+    out
+}
+
+fn code() -> impl Strategy<Value = (Field, MatrixStrategy, usize)> {
+    prop_oneof![
+        Just((Field::Gf2_8, MatrixStrategy::Vandermonde, 12)),
+        Just((Field::Gf2_8, MatrixStrategy::Cauchy, 12)),
+        Just((Field::Gf2_4, MatrixStrategy::Vandermonde, 12)),
+        Just((Field::Gf2_4, MatrixStrategy::Cauchy, 7)),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    #[test]
+    fn random_bytes_never_panic(pkts in prop::collection::vec(
+        (0u8..4, prop::collection::vec(any::<u8>(), 0..80)), 0..20,
+    )) {
+        let mut dec = DefaultDecoder::with_defaults(DecoderConfig::builder(SYM).build().unwrap());
+        for (ty, mut raw) in pkts {
+            // Get past the version and type checks most of the time.
+            if raw.len() >= 4 {
+                raw[0] = 0x10 | (raw[0] & 0x0F);
+                raw[3] = ty;
+            }
+            feed(&mut dec, &raw);
+        }
+    }
+
+    #[test]
+    fn mutated_packets_never_panic(
+        edits in prop::collection::vec((any::<prop::sample::Index>(), 0usize..40, any::<u8>()), 1..40),
+        cut in 0usize..60,
+    ) {
+        let mut pkts = stream(20, 8, Field::Gf2_8, MatrixStrategy::Cauchy, true);
+        for (which, at, value) in edits {
+            let p = which.get_mut(&mut pkts);
+            let at = at % p.len();
+            p[at] = value;
+        }
+        let mut dec = DefaultDecoder::with_defaults(DecoderConfig::builder(SYM).build().unwrap());
+        for p in &pkts {
+            feed(&mut dec, p);
+            feed(&mut dec, &p[..cut.min(p.len())]);
+        }
+    }
+
+    /// Whatever the network does to valid packets, what is delivered is
+    /// correct and ascending, and every ID is delivered or reported missing.
+    #[test]
+    fn loss_reordering_and_duplication_never_corrupt(
+        (field, strategy, window) in code(),
+        altc in any::<bool>(),
+        loss in 0u32..60,
+        jitter in 0u64..12,
+        seed in any::<u64>(),
+    ) {
+        let mut rng = seed | 1;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng >> 16
+        };
+        let mut arrivals: Vec<(u64, Vec<u8>)> = Vec::new();
+        for (t, p) in stream(60, window, field, strategy, altc).into_iter().enumerate() {
+            if next() % 100 < loss as u64 {
+                continue;
+            }
+            if next() % 10 == 0 {
+                arrivals.push((t as u64 + next() % (jitter + 1), p.clone()));
+            }
+            arrivals.push((t as u64 + next() % (jitter + 1), p));
+        }
+        arrivals.sort_by_key(|a| a.0);
+
+        let mut dec = DefaultDecoder::with_defaults(
+            DecoderConfig::builder(SYM).field(field).build().unwrap(),
+        );
+        let mut expected = 0u32;
+        for (_, p) in &arrivals {
+            for ev in feed(&mut dec, p) {
+                match ev {
+                    DecoderEvent::SourceReady { id, data } => {
+                        prop_assert_eq!(id, expected);
+                        prop_assert_eq!(&data[..], &sym(id)[..], "symbol {} corrupt", id);
+                        expected += 1;
+                    }
+                    DecoderEvent::UnrecoverableGap { first_missing, count } => {
+                        prop_assert_eq!(first_missing, expected);
+                        expected += count;
+                    }
+                    DecoderEvent::SendFeedback(_) => {}
+                }
+            }
+        }
+    }
+}
