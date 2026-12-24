@@ -69,6 +69,7 @@ Most useful flags:
 **Simulation.** Runs the codec over a simulated network with bursty loss (Gilbert-Elliott), delay and jitter, and reports residual loss, overhead and delivery latency. It uses virtual time and a seed, so results are reproducible.
 
     delp sim --loss 0.1 --burst 5 --fec 1:2 --window 64
+    delp sim --loss 0.1 --burst 5 --hybrid 1.5 --feedback-every 4 --window 128
 
 **Demos.** Two subcommands prove the two delp-specific extensions on stdout, no network needed.
 
@@ -89,6 +90,7 @@ Library:
 - Two coefficient strategies switchable per encoder: Vandermonde and Cauchy.
 - Pluggable strategy traits for window eviction, congestion control, FEC rate, and feedback scheduling.
 - Late recovery: a symbol that has left the sender's window is given up only when the equations already received can no longer yield it. `DecoderConfig::late_recovery` turns this off for applications that prefer a gap over a delay.
+- `HybridFecRate`: redundancy sized by the measured loss, plus exactly as many repair packets as the receiver reports missing. Use it with a window that covers more than one round trip.
 - Multi-receiver ACK tracking with cumulative + selective acknowledgment encoding.
 - Optional async UDP transport built on `tokio::net::UdpSocket`, with `Stream` and `Sink` impls.
 - Backpressure flow control — the encoder can return `WindowFull` to the caller instead of evicting unacknowledged symbols.

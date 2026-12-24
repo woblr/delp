@@ -5,14 +5,15 @@ Changes to recovery behaviour are judged with `delp sim`; changes to speed with 
 ## Next
 
 1. **Measure CI against `delp sim`.** Fail when residual loss in a few fixed scenarios gets worse.
-2. **FEC rate control driven by loss and burst length.** `AdaptiveFecRate` only doubles and halves. The simulator has no adaptive mode yet.
-3. **Deadline-aware delivery.** `late_recovery` is on or off; real-time media wants "wait at most N ms".
-4. **Congestion control and pacing.** Only `NoCongestionControl` exists.
-5. **Flow control for `delp send`.** It evicts unacknowledged symbols and so cannot guarantee a transfer.
-6. **Session handshake, variable-length payloads.** Both ends must be configured identically today.
-7. **Packet authentication**, using an established crate.
-8. **AVX2 in CI, GFNI / AVX-512 kernels.**
-9. **C and WebAssembly bindings.**
+2. **Make `HybridFecRate` easy to pick.** It needs `Encoder::new` today; the transport and the CLI use a constant rate. Decide whether it should be the default, and size the proactive rate by burst length as well as loss.
+3. **Feedback that survives bursts.** With bursty loss on the return path too, one report per 16 packets leaves the sender blind for a long time. Consider sending feedback at once when a gap appears.
+4. **Deadline-aware delivery.** `late_recovery` is on or off; real-time media wants "wait at most N ms".
+5. **Congestion control and pacing.** Only `NoCongestionControl` exists.
+6. **Flow control for `delp send`.** It evicts unacknowledged symbols and so cannot guarantee a transfer.
+7. **Session handshake, variable-length payloads.** Both ends must be configured identically today.
+8. **Packet authentication**, using an established crate.
+9. **AVX2 in CI, GFNI / AVX-512 kernels.**
+10. **C and WebAssembly bindings.**
 
 ## Done
 
