@@ -8,7 +8,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 2. **An independent review of the encryption.** The primitives are established ones, the handshake around them is delp's own. An established protocol such as Noise would replace it, but it needs the two ends to agree on who starts.
 3. **AVX-512, and GF(2⁴) sums on aarch64.** The GFNI kernel uses 32-byte vectors; 64-byte ones need Rust 1.89 for the target feature. On aarch64 GF(2⁴) still goes through the symbols one by one. CI has no guaranteed GFNI: some of its x86-64 runners have it and some do not, and the kernel is only tested on those that do.
 4. **JavaScript in real browsers.** `delp-js` is only tested in Node.js, over a simulated link. Missing are a run in browsers over WebRTC or WebTransport, where timers are coarser than pacing would like, and a package on npm. Rust's own tests do not run on WebAssembly either; a test compares the SIMD code with the portable one instead.
-5. **More for `delp tunnel`.** A serving end decrypts the datagrams of all other ends in one task, which has not been measured with many busy ones. When the serving end is restarted, the others still take `--timeout-secs` to notice. Filling gaps between datagrams costs the receiving end an acknowledgement for each repair packet, which could be fewer; and with 10 datagrams per second it made no clear difference. Real VPNs, games and links are untested.
+5. **More for `delp tunnel`.** A serving end decrypts the datagrams of all other ends in one task, which has not been measured with many busy ones. Filling gaps between datagrams costs the receiving end an acknowledgement for each repair packet, which could be fewer; and with 10 datagrams per second it made no clear difference. Real VPNs, games and links are untested.
 
 ## Done
 
@@ -203,6 +203,17 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | Same, as fast as the sender managed (10 000–13 000 per second): delivered | 68–83 % | 77–90 % |
 
   The last two are ranges of 4 interleaved runs of 2 s. The datagrams of a tunnel with one end are delivered as before otherwise. Flows stay with their ports at the service when an end connects anew; two ends whose random flow numbers are the same are only told apart by their IP addresses.
+- The connecting end of `delp tunnel` does not wait for `--timeout-secs` any more when its session is dead. After a second without feedback on a coded packet (`FecSender::contact`) it tries to begin a new one while the old one goes on, and keeps whichever gets an answer first. Data from the other end is no answer: it may still come through when the way there is broken. Its flows stay with their ports at the service even if its IP address has changed: the serving end hands over a flow of the same number if its old owner has not been heard for half a second. No change to the wire format, and the serving end still does not answer packets it cannot authenticate. A program that sends datagrams to an echo service through real tunnels and a relay with a 25 ms one-way delay; time from the event to the first answer to a datagram sent after it, median and range of 4 runs:
+
+  | Event, time between datagrams | Before | After |
+  |---|---|---|
+  | Serving end restarted, 20 ms | 11.15 s (11.14–11.17) | 1.36 s (1.26–1.64) |
+  | Serving end restarted, 1 s | 11.70 s (11.20–12.00) | 2.70 s (2.19–2.99) |
+  | NAT forgets the connecting end, 20 ms | 11.13 s (11.11–11.14) | 1.37 s (1.26–1.64) |
+  | Link down for 0.5 s, 20 ms | 0.56 s | 0.56 s |
+  | Link down for 3 s, 20 ms | 3.06 s | 3.06 s |
+
+  No session was replaced without need in one run of 30 s each at 0, 20, 40 and 60 % independent loss each way and with an 800 ms one-way delay, with at most 2 % more packets, except for 7 % without loss and with a datagram every 45 ms: when no feedback comes by itself, the tunnel now asks for some. Links with long bursts of loss or changing delays were not tried.
 
 ## Tried or considered, not worth it for now
 

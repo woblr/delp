@@ -37,6 +37,7 @@ use crate::policy::{
 use crate::wire::feedback::FeedbackPacket;
 
 use super::channel::Channel;
+use super::contact::Contact;
 use super::demux::{self, Link};
 use super::{TransportError, TransportResult};
 
@@ -81,16 +82,19 @@ struct Path {
     /// Equations the receiver holds for symbols it is missing.
     unused: usize,
     bytes_sent: u64,
+    /// That of the channel.
+    contact: Contact,
 }
 
 impl Path {
-    fn new() -> Self {
+    fn new(contact: Contact) -> Self {
         Self {
             epoch: Instant::now(),
             packets: PacedPath::unpaced(Duration::ZERO),
             coded_at: VecDeque::new(),
             unused: 0,
             bytes_sent: 0,
+            contact,
         }
     }
 
@@ -101,6 +105,7 @@ impl Path {
         let now = self.epoch.elapsed();
         self.packets.on_send(source, now);
         if source.is_none() {
+            self.contact.on_ask();
             if self.coded_at.len() >= PacedPath::MAX_TIMED {
                 self.coded_at.pop_front();
             }
@@ -214,14 +219,15 @@ where
     /// of the decoder.
     pub fn new(encoder: Encoder<W, C, F>, socket: Arc<UdpSocket>, remote: SocketAddr) -> Self {
         let receiver_id = addr_to_receiver_id(remote);
+        let channel = Channel::new(socket);
         Self {
             encoder,
-            channel: Channel::new(socket),
+            path: Path::new(channel.contact.clone()),
+            channel,
             remote,
             receiver_id,
             rx_buf: vec![0u8; 65536],
             link: None,
-            path: Path::new(),
             pause: None,
         }
     }
@@ -252,6 +258,7 @@ where
     }
 
     pub(super) fn with_channel(mut self, channel: Channel) -> Self {
+        self.path.contact = channel.contact.clone();
         self.channel = channel;
         self
     }
@@ -599,6 +606,11 @@ where
     }
     pub fn receiver_id(&self) -> ReceiverId {
         self.receiver_id
+    }
+
+    /// Tells whether the other end still answers.
+    pub fn contact(&self) -> Contact {
+        self.path.contact.clone()
     }
 
     /// Bytes in all datagrams sent so far, without IP and UDP headers.

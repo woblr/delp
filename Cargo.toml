@@ -39,7 +39,7 @@ x25519-dalek     = { version = "3", features = ["getrandom", "reusable_secrets"]
 [dev-dependencies]
 proptest     = "1"
 criterion    = { version = "0.5", features = ["html_reports"] }
-tokio        = { version = "1", features = ["full"] }
+tokio        = { version = "1", features = ["full", "test-util"] }
 tokio-stream = "0.1"
 
 [[bench]]
