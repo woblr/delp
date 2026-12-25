@@ -7,7 +7,11 @@
 //!   cargo test --features async --test async_transport
 
 #[cfg(feature = "async")]
+mod common;
+
+#[cfg(feature = "async")]
 mod tests {
+    use super::common::free_addr;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -240,12 +244,7 @@ mod tests {
     async fn session_builder_constructs() {
         use delp::transport::session::SessionBuilder;
 
-        let sock_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr_a = sock_a.local_addr().unwrap();
-        let addr_b = sock_b.local_addr().unwrap();
-        drop(sock_a);
-        drop(sock_b);
+        let (addr_a, addr_b) = (free_addr(), free_addr());
 
         let session = SessionBuilder::new()
             .symbol_size(256)
@@ -270,9 +269,7 @@ mod tests {
         const SYM: usize = 64;
         const N: u32 = 300;
 
-        let any = "127.0.0.1:0";
-        let addr_a = UdpSocket::bind(any).await.unwrap().local_addr().unwrap();
-        let addr_b = UdpSocket::bind(any).await.unwrap().local_addr().unwrap();
+        let (addr_a, addr_b) = (free_addr(), free_addr());
 
         let mut tasks = Vec::new();
         for (local, remote) in [(addr_a, addr_b), (addr_b, addr_a)] {

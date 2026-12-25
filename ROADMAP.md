@@ -8,7 +8,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 2. **GF(2⁴) over long distances.** Its Vandermonde coefficients repeat every 15 IDs, so symbols that far apart cannot be told apart by packets that cover both. GF(2⁸) avoids this by choosing which symbols share a packet; with 15 per packet that costs too much. Seeded random coefficients may be the answer here.
 3. **Forward secrecy and a key for `delp send`.** Sessions with a key derive theirs from the shared key alone, so whoever gets it can decrypt what was recorded before. An established protocol such as Noise would replace delp's own handshake, but it needs the two ends to agree on who starts.
 4. **AVX2 in CI, GFNI / AVX-512 kernels.**
-5. **C and WebAssembly bindings.**
+5. **WebAssembly bindings, and the pacer in the C interface.**
 
 ## Done
 
@@ -67,6 +67,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 
   Both completed every stream. A `flush` only starts sending at intervals after a round trip if no loss was reported, which saves packets on a clean link. That is probably also why it is slower for short streams with bursts of 5, but this was not tested separately.
 - `HybridFecRate` sends half of the repair packets that are still needed with each symbol, 2 to 8, instead of 2. In 18 simulated scenarios (2–30 % loss, bursts of 1–20, windows of 64–512) 24 % fewer symbols were lost or late (geometric mean), at 0.5 points more overhead. Up to 32 at a time was no better.
+- C interface to the codec and to messages (`delp-capi`).
 
 ## Tried or considered, not worth it for now
 

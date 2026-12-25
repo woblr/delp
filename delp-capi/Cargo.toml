@@ -1,0 +1,18 @@
+[package]
+name         = "delp-capi"
+version      = "1.0.0"
+edition      = "2021"
+rust-version = "1.82"
+license      = "Apache-2.0"
+description  = "C interface to delp, a sliding-window erasure code for lossy networks."
+
+[lib]
+name       = "delp_c"
+# The last one lets the tests in `tests/` build.
+crate-type = ["cdylib", "staticlib", "rlib"]
+# The interface is documented in include/delp.h.
+doc        = false
+
+[dependencies]
+delp  = { path = "..", version = "1" }
+bytes = "1"

@@ -1,6 +1,8 @@
 //! Messages of any length over a session that loses packets.
 #![cfg(feature = "async")]
 
+mod common;
+
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -9,12 +11,9 @@ use delp::BackpressureMode;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
-const LIMIT: Duration = Duration::from_secs(10);
+use common::free_addr;
 
-async fn free_addr() -> SocketAddr {
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    socket.local_addr().unwrap()
-}
+const LIMIT: Duration = Duration::from_secs(10);
 
 /// The address at which `a` and `b` both reach the other end.  Loses the given
 /// percentage of the packets both ways.
@@ -48,7 +47,7 @@ fn message(i: u32) -> Vec<u8> {
 async fn all_messages_arrive_despite_loss() {
     const N: u32 = 35;
     for seed in 1..=4 {
-        let (a, b) = (free_addr().await, free_addr().await);
+        let (a, b) = (free_addr(), free_addr());
         let link = lossy_link(a, b, 30, seed).await;
         let builder = || SessionBuilder::new().symbol_size(200);
         let (one, other) = tokio::join!(
@@ -83,7 +82,7 @@ async fn all_messages_arrive_despite_loss() {
 #[tokio::test]
 async fn messages_with_lost_symbols_are_left_out() {
     const N: u32 = 400;
-    let (a, b) = (free_addr().await, free_addr().await);
+    let (a, b) = (free_addr(), free_addr());
     let link = lossy_link(a, b, 20, 1).await;
     let builder = || {
         SessionBuilder::new()

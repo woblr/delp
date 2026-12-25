@@ -113,6 +113,15 @@ Two extensions on top of the standard sliding-window construction:
 - **Generation rotation.** Cauchy GF(2⁸) admits 128 distinct coded IDs per cycle because the y-point set has 128 disjoint values. delp adds a one-byte generation field to the encoding vector. The y-point assignment rotates by `(coded_id + gen·K) mod cycle` with `K` coprime to the cycle, so a coded ID that comes round again uses a different row than in the previous cycle and the session never has to be reset. The field has 128 distinct rows for any one position of the window, which is as many as a window of at most 128 symbols can use; a long session keeps getting useful rows because its window moves on. The wire change is backward compatible: when generation is zero the encoding vector is byte-identical to the base format.
 - **Adaptive Loss-Targeted Coding.** A coded packet does not have to cover the entire window. The encoder exposes three subset selectors: an explicit list of source IDs, the most-recent N symbols, or the IDs that a specific receiver has not yet acknowledged. Smaller covers translate directly into fewer GF multiplications at the encoder, sparser rows at the decoder, and (under Cauchy, where the coefficient list is sent explicitly) shorter packets on the wire. A reserved header bit marks packets that do not reach back to the start of the window, so the receiver does not mistake a small cover for a window that has moved on.
 
+## C interface
+
+`delp-capi` builds a static and a shared library with a C interface to the codec and to messages of any length. It does no I/O: your program sends and receives the packets and passes in the time. The transport with its pacing, handshake and encryption is not included.
+
+    cargo build --release -p delp-capi
+    cc -Idelp-capi/include delp-capi/examples/lossy.c target/release/libdelp_c.a -lm -lpthread -ldl -o lossy
+
+[delp.h](delp-capi/include/delp.h) documents the functions, and [lossy.c](delp-capi/examples/lossy.c) shows a complete sender and receiver. The interface may still change.
+
 ## Performance
 
 Median of five runs of `delp bench --window 64` on an Apple M1 (NEON), 1024-byte symbols, one coded packet per source packet, no network. Treat as orientation, not as benchmark results.
@@ -142,6 +151,7 @@ Encoding is dominated by the SIMD multiply-accumulate and scales with the window
 - Messages of any length over lossy sessions, with and without symbols that are lost for good.
 - Sessions with a key against someone in between who drops, damages, repeats, reflects and forges packets, or replays a recorded session.
 - File transfers with the real `delp` binary.
+- The C interface, from C programs built with AddressSanitizer (needs a C and a C++ compiler).
 
 Fuzz targets for the parsers, the decoder and the encoder live in `fuzz/` and need a nightly toolchain and [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz):
 

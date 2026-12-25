@@ -1,0 +1,166 @@
+/* delp: a sliding-window erasure code for lossy networks.
+ *
+ * This is the codec without any I/O.  You send and receive the packets, and
+ * tell the decoder the time:
+ *
+ *     sender                                          receiver
+ *     delp_encoder_send_message()
+ *     delp_encoder_poll_packet()    -- your network ->  delp_decoder_receive()
+ *                                                     delp_decoder_poll_message()
+ *     delp_encoder_feedback()       <- your network --  delp_decoder_poll_feedback()
+ *
+ * Packets may get lost, repeated or reordered on the way, but damaged ones must
+ * be dropped, as UDP does.  They are neither encrypted nor authenticated.
+ *
+ * An encoder or a decoder may be used by any thread, but only by one at a time.
+ * Pointers to data returned by a `poll` function are valid until the next call
+ * with the same encoder or decoder.
+ *
+ * The interface may still change between versions: build against the header of
+ * the library you link.
+ */
+#ifndef DELP_H
+#define DELP_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* What the functions that return `int` return, unless noted otherwise. */
+enum {
+    DELP_OK = 0,
+    /* A NULL pointer, or a setting that is out of range. */
+    DELP_ERR_INVALID_ARGUMENT = -1,
+    /* The receiver has to acknowledge something first.  Nothing was sent. */
+    DELP_ERR_WINDOW_FULL = -2,
+    /* A symbol of the wrong size, or a message that needs more symbols than the
+     * window holds. */
+    DELP_ERR_SIZE = -3,
+    /* Not a valid packet, or one that does not fit the configuration.  Drop it
+     * and go on. */
+    DELP_ERR_PACKET = -4,
+    /* All 2^32 - 1 symbols of a session have been sent. */
+    DELP_ERR_EXHAUSTED = -5,
+    /* A bug in delp.  Free the encoder or decoder. */
+    DELP_ERR_INTERNAL = -6
+};
+
+/* Describes a return value in English.  Never NULL. */
+const char *delp_strerror(int code);
+
+enum { DELP_VANDERMONDE = 0, DELP_CAUCHY = 1 };
+
+/* Call delp_config_init() first, then change what you need. */
+typedef struct delp_config {
+    /* Bytes per symbol, 1 to 65535 (default: 1024).  Must be the same at both
+     * ends.  Packets are up to about 40 bytes larger with DELP_VANDERMONDE and
+     * a window of up to 255 symbols whose IDs have no gaps, otherwise more. */
+    size_t symbol_size;
+    /* 8 or 4 (default: 8).  Must be the same at both ends. */
+    int field_bits;
+
+    /* For the encoder: */
+
+    /* Symbols kept for repair (default: 128).  Should hold more than one round
+     * trip's worth. */
+    size_t window;
+    /* DELP_VANDERMONDE (default) or DELP_CAUCHY, which allows windows of up to
+     * 128 symbols. */
+    int strategy;
+    /* If not 0, a full window drops its oldest symbol instead of refusing new
+     * ones (default: 0). */
+    int evict_oldest;
+    /* Repair packets per symbols, for example 1 and 4.  If fec_denom is 0, their
+     * number follows the loss that the receiver reports (default). */
+    size_t fec_numer;
+    size_t fec_denom;
+
+    /* For the decoder: */
+
+    /* Longest time in microseconds to hold back what has arrived because
+     * something before it is missing.  0 means no limit (default). */
+    uint64_t max_wait_us;
+    /* Longest message to accept, in bytes (default: 16 MiB). */
+    size_t max_message_len;
+} delp_config;
+
+void delp_config_init(delp_config *config);
+
+/* ---- Encoder ---------------------------------------------------------- */
+
+typedef struct delp_encoder delp_encoder;
+
+/* On success, *encoder must be freed with delp_encoder_free(). */
+int delp_encoder_new(const delp_config *config, delp_encoder **encoder);
+/* Does nothing if `encoder` is NULL. */
+void delp_encoder_free(delp_encoder *encoder);
+
+/* Send a message of any length that fits in the window, at symbol_size - 2 bytes
+ * per symbol.  Do not mix this with delp_encoder_send_symbol(). */
+int delp_encoder_send_message(delp_encoder *encoder, const void *data, size_t len);
+/* Send one symbol; `len` must be symbol_size. */
+int delp_encoder_send_symbol(delp_encoder *encoder, const void *data, size_t len);
+
+/* Prepare one repair packet for all symbols that are not acknowledged yet, if
+ * there are any.
+ *
+ * Repair packets otherwise only go out together with new data.  So when you have
+ * nothing more to send, call this every now and then, such as every 20 ms, until
+ * delp_encoder_unacknowledged() returns 0. */
+int delp_encoder_repair(delp_encoder *encoder);
+
+/* Get the next packet to send to the receiver.  Returns 1, or 0 if there is none.
+ * Call this until it returns 0 after every call of the functions above. */
+int delp_encoder_poll_packet(delp_encoder *encoder, const uint8_t **packet, size_t *len);
+
+/* Process a packet from the receiver. */
+int delp_encoder_feedback(delp_encoder *encoder, const void *packet, size_t len);
+
+/* Symbols in the window: those the receiver has not acknowledged. */
+size_t delp_encoder_unacknowledged(const delp_encoder *encoder);
+/* Fraction of packets lost, as last reported by the receiver. */
+double delp_encoder_loss_rate(const delp_encoder *encoder);
+
+/* ---- Decoder ---------------------------------------------------------- */
+
+typedef struct delp_decoder delp_decoder;
+
+/* On success, *decoder must be freed with delp_decoder_free(). */
+int delp_decoder_new(const delp_config *config, delp_decoder **decoder);
+/* Does nothing if `decoder` is NULL. */
+void delp_decoder_free(delp_decoder *decoder);
+
+/* Process a packet from the sender.  `now_us` is the time in microseconds on any
+ * clock that does not go back. */
+int delp_decoder_receive(delp_decoder *decoder, const void *packet, size_t len,
+                         uint64_t now_us);
+
+/* When to call delp_decoder_timeout(), on the same clock.  Returns 1, or 0 if
+ * there is no need to.  Changes with every packet. */
+int delp_decoder_next_timeout(const delp_decoder *decoder, uint64_t *at_us);
+int delp_decoder_timeout(delp_decoder *decoder, uint64_t now_us);
+
+/* Get the next packet to send back to the sender.  Returns 1, or 0 if there is
+ * none.  Call this until it returns 0 after delp_decoder_receive() and
+ * delp_decoder_timeout(). */
+int delp_decoder_poll_feedback(delp_decoder *decoder, const uint8_t **packet, size_t *len);
+
+/* Get the next message.  Returns 1, or 0 if there is none.  Messages come in
+ * order; those that could not be recovered or are too long are left out. */
+int delp_decoder_poll_message(delp_decoder *decoder, const uint8_t **data, size_t *len);
+/* Get the next symbol, if the sender uses delp_encoder_send_symbol().  They are
+ * numbered from 0; a jump means that those in between could not be recovered. */
+int delp_decoder_poll_symbol(delp_decoder *decoder, uint32_t *id, const uint8_t **data,
+                             size_t *len);
+
+/* Symbols given up on so far. */
+uint64_t delp_decoder_symbols_lost(const delp_decoder *decoder);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
