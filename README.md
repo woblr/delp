@@ -52,6 +52,8 @@ Sender:
 
     delp send --file input.bin --dest 127.0.0.1:9000 --loss-rate 0.10
 
+The sender keeps every symbol until the receiver has acknowledged it, and repairs what is missing, so the transfer completes as long as some packets get through both ways. Redundancy adapts to the measured loss unless `--fec` sets a fixed ratio. Throughput is limited to `--window` symbols per round trip.
+
 The sender drops a configurable fraction of source and coded packets before they hit the wire and announces the file's SHA-256 in a session-start frame. The receiver verifies the digest before writing the output, so a successful run is a byte-exact recovery, not a "looks fine" recovery.
 
 Most useful flags:
@@ -59,12 +61,13 @@ Most useful flags:
 | Flag | Effect |
 |---|---|
 | `--symbol-size N` | Bytes per FEC symbol (default 1024). |
-| `--window N` | Sliding-window capacity, at most 255, or 128 with Cauchy (default 32). |
-| `--fec N:D` | Redundancy ratio, `1:1` = one coded packet per source packet (default `1:2`). |
+| `--window N` | Sliding-window capacity, at most 255, or 128 with Cauchy (default 128). |
+| `--fec N:D` | Fixed redundancy ratio, `1:1` = one coded packet per source packet (default: adapt to the loss). |
 | `--strategy {vandermonde,cauchy}` | Coefficient strategy. |
 | `--altc {none,recent,per-receiver}` | Adaptive subset coding (see below). |
 | `--altc-recent N` | Under `--altc recent`, cover the last N symbols. |
 | `--loss-rate F` | Drop a fraction of source and coded packets at the sender. |
+| `--timeout-secs N` | Give up after N seconds without a sign of the receiver (default 10). |
 
 **Simulation.** Runs the codec over a simulated network with bursty loss (Gilbert-Elliott), delay and jitter, and reports residual loss, overhead and delivery latency. It uses virtual time and a seed, so results are reproducible.
 

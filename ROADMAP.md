@@ -5,10 +5,10 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 ## Next
 
 1. **Measure CI against `delp sim`.** Fail when residual loss in a few fixed scenarios gets worse.
-2. **Make `HybridFecRate` easy to pick.** It needs `Encoder::new` today, and `LossAwareFeedbackPolicy` needs `Decoder::new`; the transport and the CLI use a constant rate. Decide whether it should be the default, and size the proactive rate by burst length as well as loss.
+2. **Make `HybridFecRate` easy to pick in `SessionBuilder`.** The CLI uses it, but library users need `Encoder::new`, and `Decoder::new` for `LossAwareFeedbackPolicy`. Decide whether it should be the default, and size the proactive rate by burst length as well as loss.
 3. **Deadline-aware delivery.** `late_recovery` is on or off; real-time media wants "wait at most N ms".
 4. **Congestion control and pacing.** Only `NoCongestionControl` exists.
-5. **Flow control for `delp send`.** It evicts unacknowledged symbols and so cannot guarantee a transfer.
+5. **Throughput of `delp send` on long links.** It is limited to window / round-trip time, and a window holds at most 255 symbols. Needs a wider encoding vector or several windows side by side.
 6. **Session handshake, variable-length payloads.** Both ends must be configured identically today.
 7. **Packet authentication**, using an established crate.
 8. **AVX2 in CI, GFNI / AVX-512 kernels.**
@@ -19,6 +19,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 - Network simulator.
 - Late recovery of evicted symbols. With 10 % loss in bursts of 5, FEC 1:2 and a window of 64, residual loss went from 0.28 % to 0.019 % with the same packets. The maximum delivery latency went from 111 to 182 ms.
 - `HybridFecRate` and `LossAwareFeedbackPolicy`. Over a million symbols with 10 % loss in bursts of 5 and a window of 128: 0.005 % residual loss and a p99 latency of 153 ms at 22 % overhead, against 0.35 % and 626 ms for a fixed 1:5 at 20 %.
+- Flow control and repair in `delp send`. A transfer completes at any loss rate as long as some packets get through both ways. A 5 MB file at 40 % loss used to fail every time.
 
 ## Tried or considered, not worth it for now
 

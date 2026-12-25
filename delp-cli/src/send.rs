@@ -15,7 +15,13 @@
 //! The receiver knows the packet is a control frame because byte 3 of the
 //! delp common header is the packet type; control frames use values
 //! outside `{0x00, 0x01, 0x02}` so the receiver can demultiplex.
+//!
+//! A symbol stays in the encoder's window until the receiver has acknowledged
+//! it, so nothing is given up while the receiver is there: when the window is
+//! full, the sender waits for feedback and sends as many coded packets as the
+//! receiver still needs.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -24,12 +30,12 @@ use anyhow::{ensure, Context};
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 use delp::codec::encoder::{Encoder, EncoderOutput};
 use delp::config::{BackpressureMode, EncoderConfig};
-use delp::policy::defaults::{AnyAckPolicy, ConstantFecRate, NoCongestionControl};
-use delp::policy::ReceiverId;
+use delp::policy::defaults::{AnyAckPolicy, ConstantFecRate, HybridFecRate, NoCongestionControl};
+use delp::policy::{FecRateController, ReceiverId};
 use delp::wire::FeedbackPacket;
 
 use crate::{AltcMode, Strategy};
@@ -39,12 +45,14 @@ pub struct Config {
     pub dest: SocketAddr,
     pub symbol_size: usize,
     pub window: usize,
-    pub fec_n: usize,
-    pub fec_d: usize,
+    /// Fixed redundancy as coded per source packets; adaptive if `None`.
+    pub fec: Option<(usize, usize)>,
     pub strategy: Strategy,
     pub altc: AltcMode,
     pub altc_recent: usize,
     pub loss_rate: f64,
+    /// Give up when the receiver has been silent for this long.
+    pub silence: Duration,
 }
 
 pub const CTRL_START: u8 = 0xFF;
@@ -92,19 +100,182 @@ const CTRL_REPEAT: usize = 3;
 /// possible coded-packet header (HDR_LEN is at most 255 words).
 const MAX_SYMBOL_SIZE: usize = 65_507 - 255 * 4;
 
-type FileEncoder = Encoder<AnyAckPolicy, NoCongestionControl, ConstantFecRate>;
+type FileEncoder<F> = Encoder<AnyAckPolicy, NoCongestionControl, F>;
 
-/// Feed all feedback that has arrived to the encoder.
-fn drain_feedback(socket: &UdpSocket, encoder: &mut FileEncoder) {
-    let mut buf = [0u8; 2048];
-    while let Ok((n, _)) = socket.try_recv_from(&mut buf) {
-        if let Ok(fb) = FeedbackPacket::parse(&buf[..n]) {
-            encoder.handle_feedback(RECEIVER, &fb);
+/// How long to wait for feedback before the round-trip time is known.
+const INITIAL_WAIT: Duration = Duration::from_millis(100);
+const MAX_WAIT: Duration = Duration::from_millis(500);
+
+/// The sending side of a transfer: encoder, socket and what is known about the
+/// receiver.
+struct Sender<F: FecRateController> {
+    encoder: FileEncoder<F>,
+    socket: UdpSocket,
+    dest: SocketAddr,
+    start_frame: Vec<u8>,
+    silence: Duration,
+
+    loss_rate: f64,
+    rng: u64,
+
+    /// When each source symbol not known to have arrived was sent.
+    sent_at: BTreeMap<u32, Instant>,
+    /// Shortest time from sending a symbol to hearing of it.
+    min_rtt: Option<Duration>,
+    last_send: Instant,
+    last_repair: Instant,
+    /// Last time the receiver was heard of, and whether it ever was.
+    last_heard: Instant,
+    heard: bool,
+
+    sent_src: u64,
+    sent_cod: u64,
+    dropped: u64,
+}
+
+impl<F: FecRateController> Sender<F> {
+    /// Simulate loss (xorshift64*).
+    fn should_drop(&mut self) -> bool {
+        self.rng ^= self.rng >> 12;
+        self.rng ^= self.rng << 25;
+        self.rng ^= self.rng >> 27;
+        // Top 53 bits as a uniform value in [0, 1).
+        let r = self.rng.wrapping_mul(0x2545F4914F6CDD1D) >> 11;
+        (r as f64 / (1u64 << 53) as f64) < self.loss_rate
+    }
+
+    async fn send(&mut self, pkt: EncoderOutput) -> anyhow::Result<()> {
+        self.last_send = Instant::now();
+        let (raw, count) = match pkt {
+            EncoderOutput::Source(b) => (b, &mut self.sent_src),
+            EncoderOutput::Coded(b) => (b, &mut self.sent_cod),
+        };
+        *count += 1;
+        if self.should_drop() {
+            self.dropped += 1;
+        } else {
+            self.socket.send_to(&raw, self.dest).await?;
         }
+        Ok(())
+    }
+
+    async fn send_source(&mut self, data: Bytes) -> anyhow::Result<()> {
+        self.sent_at
+            .insert(self.encoder.next_source_id(), Instant::now());
+        for pkt in self.encoder.submit_source(data)? {
+            self.send(pkt).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_repair(&mut self, count: usize) -> anyhow::Result<()> {
+        self.last_repair = Instant::now();
+        for _ in 0..count {
+            let Some(pkt) = self.encoder.generate_coded()? else {
+                break;
+            };
+            self.send(pkt).await?;
+        }
+        Ok(())
+    }
+
+    /// Returns the feedback if `datagram` is some.
+    fn on_datagram(&mut self, datagram: &[u8], from: SocketAddr) -> Option<FeedbackPacket> {
+        if from != self.dest {
+            return None;
+        }
+        let fb = FeedbackPacket::parse(datagram).ok()?;
+        self.encoder.handle_feedback(RECEIVER, &fb);
+
+        let now = Instant::now();
+        self.last_heard = now;
+        self.heard = true;
+        let high = fb.acked_ids().last().or(fb.first_src_id.checked_sub(1));
+        if let Some(high) = high {
+            if let Some(&at) = self.sent_at.get(&high) {
+                let rtt = now - at;
+                self.min_rtt = Some(self.min_rtt.map_or(rtt, |m| m.min(rtt)));
+            }
+            self.sent_at.retain(|&id, _| id > high);
+        }
+        Some(fb)
+    }
+
+    /// Handle all feedback that has already arrived.
+    fn drain_feedback(&mut self) {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, from)) = self.socket.try_recv_from(&mut buf) {
+            self.on_datagram(&buf[..n], from);
+        }
+    }
+
+    /// Wait, repairing losses, until the window holds at most `max` symbols.
+    async fn wait_for_window(&mut self, max: usize) -> anyhow::Result<()> {
+        let mut buf = [0u8; 2048];
+        let mut timeouts = 0u32;
+        while self.encoder.window_size() > max {
+            ensure!(
+                self.last_heard.elapsed() < self.silence,
+                "the receiver at {} {}",
+                self.dest,
+                if self.heard {
+                    "stopped responding before it had the whole file"
+                } else {
+                    "does not respond"
+                }
+            );
+
+            // Room for the receiver's own delay before it reports.
+            let wait = self.min_rtt.map_or(INITIAL_WAIT, |rtt| {
+                rtt * 2 + 4 * crate::recv::FEEDBACK_DELAY
+            });
+            let wait = (wait * 2u32.pow(timeouts.min(4))).min(MAX_WAIT);
+            let Ok(received) = timeout(wait, self.socket.recv_from(&mut buf)).await else {
+                timeouts += 1;
+                if !self.heard {
+                    // It may have missed all START frames.
+                    self.socket.send_to(&self.start_frame, self.dest).await?;
+                }
+                // Makes the receiver report what it is missing.
+                self.send_repair(1).await?;
+                continue;
+            };
+            // Some systems report an ICMP error for an earlier datagram here.
+            // Only silence decides whether the receiver is gone.
+            let Ok((n, from)) = received else {
+                sleep(Duration::from_millis(1)).await;
+                continue;
+            };
+            let Some(fb) = self.on_datagram(&buf[..n], from) else {
+                continue;
+            };
+            timeouts = 0;
+
+            let rtt = self.min_rtt.unwrap_or(INITIAL_WAIT);
+            let outstanding = self.encoder.window_size();
+            let needed = if self.last_send.elapsed() >= rtt {
+                // Nothing is in flight: what is not acknowledged is lost.
+                outstanding
+            } else if self.last_repair.elapsed() >= rtt {
+                outstanding.min(fb.nb_missing_src as usize)
+            } else {
+                0
+            };
+            self.send_repair(needed.saturating_sub(fb.nb_not_used_coded as usize))
+                .await?;
+        }
+        Ok(())
     }
 }
 
 pub async fn run(cfg: Config) -> anyhow::Result<()> {
+    match cfg.fec {
+        Some((n, d)) => run_with(cfg, ConstantFecRate::new(n, d)).await,
+        None => run_with(cfg, HybridFecRate::new(1.5, 0.02, 1.0)).await,
+    }
+}
+
+async fn run_with<F: FecRateController>(cfg: Config, rate: F) -> anyhow::Result<()> {
     ensure!(
         (1..=MAX_SYMBOL_SIZE).contains(&cfg.symbol_size),
         "--symbol-size must be in 1..={MAX_SYMBOL_SIZE}"
@@ -140,8 +311,12 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         file_size
     );
     println!(
-        "  destination: {}  symbol_size={} window={} fec={}:{}",
-        cfg.dest, cfg.symbol_size, cfg.window, cfg.fec_n, cfg.fec_d
+        "  destination: {}  symbol_size={} window={} fec={}",
+        cfg.dest,
+        cfg.symbol_size,
+        cfg.window,
+        cfg.fec
+            .map_or("adaptive".into(), |(n, d)| format!("{n}:{d}"))
     );
     println!(
         "  strategy:    {:?}  altc={:?}  loss_rate={:.1}%",
@@ -150,22 +325,12 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         cfg.loss_rate * 100.0
     );
 
-    // Build encoder.  EvictOldest lets the window slide naturally as
-    // the file streams through; the receiver has delivered (or recovered
-    // via in-flight coded packets) every evicted symbol by the time the
-    // encoder rotates past it.
     let enc_cfg = EncoderConfig::builder(cfg.symbol_size)
         .window_capacity(cfg.window)
-        .fec_rate(cfg.fec_n, cfg.fec_d)
         .matrix_strategy(cfg.strategy.into_delp())
-        .backpressure(BackpressureMode::EvictOldest)
+        .backpressure(BackpressureMode::Reject)
         .build()?;
-    let mut encoder = Encoder::new(
-        enc_cfg,
-        AnyAckPolicy,
-        NoCongestionControl,
-        ConstantFecRate::new(cfg.fec_n, cfg.fec_d),
-    );
+    let encoder = Encoder::new(enc_cfg, AnyAckPolicy, NoCongestionControl, rate);
 
     // Bind a sending socket.
     let local: SocketAddr = if cfg.dest.is_ipv4() {
@@ -175,139 +340,84 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     };
     let socket = UdpSocket::bind(local).await?;
 
-    // Loss-simulation PRNG (xorshift64* seeded from the clock).
-    let mut rng: u64 = std::time::SystemTime::now()
+    let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x853c49e6748fea9b);
-    if rng == 0 {
-        rng = 0x9E3779B97F4A7C15;
-    }
-    let mut should_drop = move || -> bool {
-        rng ^= rng >> 12;
-        rng ^= rng << 25;
-        rng ^= rng >> 27;
-        // Top 53 bits as a uniform value in [0, 1).
-        let r = rng.wrapping_mul(0x2545F4914F6CDD1D) >> 11;
-        (r as f64 / (1u64 << 53) as f64) < cfg.loss_rate
-    };
-
-    // Fire the START frame (no loss applied — it's metadata).
-    let start_frame = build_start_frame(cfg.symbol_size as u16, n_symbols_wire, file_size, &sha256);
-    for _ in 0..CTRL_REPEAT {
-        socket.send_to(&start_frame, cfg.dest).await?;
-    }
+        .map_or(1, |d| d.as_nanos() as u64 | 1);
 
     let started = Instant::now();
-    let mut sent_src = 0u64;
-    let mut sent_cod = 0u64;
-    let mut dropped = 0u64;
+    let mut tx = Sender {
+        encoder,
+        socket,
+        dest: cfg.dest,
+        start_frame: build_start_frame(cfg.symbol_size as u16, n_symbols_wire, file_size, &sha256),
+        silence: cfg.silence,
+        loss_rate: cfg.loss_rate,
+        rng: seed,
+        sent_at: BTreeMap::new(),
+        min_rtt: None,
+        last_send: started,
+        last_repair: started,
+        last_heard: started,
+        heard: false,
+        sent_src: 0,
+        sent_cod: 0,
+        dropped: 0,
+    };
 
-    // Stream the file as delp source symbols.
-    for i in 0..n_symbols {
-        drain_feedback(&socket, &mut encoder);
-        let off = i * cfg.symbol_size;
-        let chunk = Bytes::copy_from_slice(&padded[off..off + cfg.symbol_size]);
-        let outputs = encoder.submit_source(chunk)?;
-
-        // Process each emitted packet.
-        for pkt in outputs {
-            let (raw, is_source) = match pkt {
-                EncoderOutput::Source(b) => (b, true),
-                EncoderOutput::Coded(b) => (b, false),
-            };
-            if should_drop() {
-                dropped += 1;
-                continue;
-            }
-            socket.send_to(&raw, cfg.dest).await?;
-            if is_source {
-                sent_src += 1;
-            } else {
-                sent_cod += 1;
-            }
-        }
-
-        // ALTC: emit one extra targeted coded packet per symbol.
-        match cfg.altc {
-            AltcMode::None => {}
-            AltcMode::Recent => {
-                if let Some(EncoderOutput::Coded(raw)) =
-                    encoder.generate_coded_recent(cfg.altc_recent)?
-                {
-                    if !should_drop() {
-                        socket.send_to(&raw, cfg.dest).await?;
-                        sent_cod += 1;
-                    } else {
-                        dropped += 1;
-                    }
-                }
-            }
-            AltcMode::PerReceiver => {
-                if let Some(EncoderOutput::Coded(raw)) =
-                    encoder.generate_coded_for_receiver(RECEIVER)?
-                {
-                    if !should_drop() {
-                        socket.send_to(&raw, cfg.dest).await?;
-                        sent_cod += 1;
-                    } else {
-                        dropped += 1;
-                    }
-                }
-            }
-        }
-
-        // Pacing: yield every ~32 source submits.  Without this the
-        // sender can outrun the receiver's UDP socket buffer on
-        // loopback and packets get silently dropped by the kernel —
-        // *worse* than the configured loss-rate.
-        if i % 32 == 31 {
-            sleep(Duration::from_micros(200)).await;
-        }
-    }
-
-    // Tail flush: after the last source the encoder window still holds
-    // up to `window` symbols.  Without extra coded packets, any late
-    // source loss in that tail can't be recovered (the window slides
-    // off before cod packets cover it).  Flush an extra `window`-sized
-    // batch of coded packets so the decoder gets a full FEC budget for
-    // the final symbols.
-    // Stops early once the receiver has acknowledged everything.
-    let flush_count = cfg.window * 2;
-    for i in 0..flush_count {
-        if i % 8 == 7 {
-            sleep(Duration::from_millis(1)).await;
-        }
-        drain_feedback(&socket, &mut encoder);
-        match encoder.generate_coded()? {
-            Some(EncoderOutput::Coded(raw)) => {
-                if !should_drop() {
-                    socket.send_to(&raw, cfg.dest).await?;
-                    sent_cod += 1;
-                } else {
-                    dropped += 1;
-                }
-            }
-            _ => break,
-        }
-    }
-    sleep(Duration::from_millis(200)).await;
-
-    // END frame.
+    // No simulated loss for control frames.
     for _ in 0..CTRL_REPEAT {
-        socket.send_to(&build_end_frame(), cfg.dest).await?;
+        tx.socket.send_to(&tx.start_frame, cfg.dest).await?;
     }
+    let result = stream(&mut tx, &cfg, &padded).await;
+    // Also after a failure, so that the receiver need not wait.
+    for _ in 0..CTRL_REPEAT {
+        tx.socket.send_to(&build_end_frame(), cfg.dest).await?;
+    }
+    result?;
 
     let elapsed = started.elapsed();
     let mb_per_s = file_size as f64 / 1_000_000.0 / elapsed.as_secs_f64();
     println!();
     println!(
-        "✓ sent {file_size} bytes in {:.3} s ({:.2} MB/s)",
+        "✓ sent {file_size} bytes, all acknowledged, in {:.3} s ({:.2} MB/s)",
         elapsed.as_secs_f64(),
         mb_per_s
     );
-    println!("  source pkts={sent_src}  coded pkts={sent_cod}  dropped(simulated)={dropped}");
-    println!("  encoder generation={}", encoder.generation());
+    println!(
+        "  source pkts={}  coded pkts={}  dropped(simulated)={}",
+        tx.sent_src, tx.sent_cod, tx.dropped
+    );
+    println!("  encoder generation={}", tx.encoder.generation());
 
     Ok(())
+}
+
+/// Send all symbols and wait until the receiver has them.
+async fn stream<F: FecRateController>(
+    tx: &mut Sender<F>,
+    cfg: &Config,
+    padded: &[u8],
+) -> anyhow::Result<()> {
+    for (i, chunk) in padded.chunks_exact(cfg.symbol_size).enumerate() {
+        tx.drain_feedback();
+        tx.wait_for_window(cfg.window - 1).await?;
+        tx.send_source(Bytes::copy_from_slice(chunk)).await?;
+
+        // ALTC: emit one extra targeted coded packet per symbol.
+        let extra = match cfg.altc {
+            AltcMode::None => None,
+            AltcMode::Recent => tx.encoder.generate_coded_recent(cfg.altc_recent)?,
+            AltcMode::PerReceiver => tx.encoder.generate_coded_for_receiver(RECEIVER)?,
+        };
+        if let Some(pkt) = extra {
+            tx.send(pkt).await?;
+        }
+
+        // Pacing: without this the sender can overflow the receiver's socket
+        // buffer on loopback, which loses more than the configured loss rate.
+        if i % 32 == 31 {
+            sleep(Duration::from_micros(200)).await;
+        }
+    }
+    tx.wait_for_window(0).await
 }

@@ -86,12 +86,25 @@ fn empty_file() {
     assert_transfers("empty", 0, &[]);
 }
 
-/// Without redundancy a lossy transfer cannot complete: `recv` must say so
-/// and must not leave a damaged file behind.
+/// What redundancy does not cover must be repaired after feedback.
+#[test]
+fn lossy_transfer_without_proactive_redundancy() {
+    let args = ["--fec", "0:1", "--window", "16", "--loss-rate", "0.3"];
+    assert_transfers("no_fec", 300_000, &args);
+}
+
+#[test]
+fn heavy_loss_adaptive() {
+    assert_transfers("heavy", 200_000, &["--loss-rate", "0.6"]);
+}
+
+/// If nothing gets through, both sides must say so, and `recv` must not leave
+/// a damaged file behind.
 #[test]
 fn incomplete_transfer_writes_nothing() {
-    let args = ["--fec", "0:1", "--window", "1", "--loss-rate", "0.9"];
-    let (_, recv, output) = transfer("incomplete", &data(200_000), &args);
+    let args = ["--loss-rate", "1.0", "--timeout-secs", "1"];
+    let (send, recv, output) = transfer("incomplete", &data(200_000), &args);
+    assert!(!send.status.success());
     assert!(!recv.status.success());
     assert!(!output.exists());
 }

@@ -3,7 +3,8 @@
 //! Listens for the START control frame, builds a delp decoder matched to
 //! that session, then absorbs source + coded packets until the file is
 //! complete, giving up shortly after the END frame or when the inactivity
-//! timeout fires.  The SHA-256 of the reconstructed file must match the
+//! timeout fires.  Once complete, it keeps acknowledging until the sender knows.
+//!  The SHA-256 of the reconstructed file must match the
 //! digest from the START frame before anything is written to disk.
 
 use std::collections::BTreeMap;
@@ -21,7 +22,7 @@ use tokio::time::timeout;
 use delp::codec::decoder::Decoder;
 use delp::codec::DecoderEvent;
 use delp::config::DecoderConfig;
-use delp::policy::defaults::ConstantFeedbackPolicy;
+use delp::policy::defaults::LossAwareFeedbackPolicy;
 use delp::wire::DelpPacket;
 
 use crate::send::{CTRL_END, CTRL_START};
@@ -30,6 +31,12 @@ const MAGIC: &[u8; 4] = b"DELP";
 const RX_BUF: usize = 65_536;
 /// How long to wait for stragglers once END has been seen.
 const END_GRACE: Duration = Duration::from_millis(500);
+
+/// How long the sender may be quiet before it is told where things stand.  It
+/// may be waiting for an acknowledgement that the feedback policy held back.
+pub const FEEDBACK_DELAY: Duration = Duration::from_millis(5);
+/// How long to keep acknowledging a complete file if END never arrives.
+const LINGER: Duration = Duration::from_secs(1);
 
 struct Session {
     symbol_size: usize,
@@ -116,7 +123,7 @@ pub async fn run(bind: SocketAddr, output: PathBuf, inactivity: Duration) -> any
 
     // 2) Build the matched decoder.
     let dec_cfg = DecoderConfig::builder(session.symbol_size).build()?;
-    let mut decoder = Decoder::new(dec_cfg, ConstantFeedbackPolicy::new(8));
+    let mut decoder = Decoder::new(dec_cfg, LossAwareFeedbackPolicy::new(4, 16));
 
     let mut symbols: BTreeMap<u32, Bytes> = BTreeMap::new();
     let mut pkts_in = 0u64;
@@ -125,11 +132,15 @@ pub async fn run(bind: SocketAddr, output: PathBuf, inactivity: Duration) -> any
 
     // 3) Receive loop.
     while (symbols.len() as u32) < session.n_symbols {
-        let (n, src) = match timeout(wait, socket.recv_from(&mut buf)).await {
+        let mut received = timeout(FEEDBACK_DELAY.min(wait), socket.recv_from(&mut buf)).await;
+        if received.is_err() {
+            let _ = socket.send_to(&decoder.feedback(), peer).await;
+            received = timeout(wait, socket.recv_from(&mut buf)).await;
+        }
+        let (n, src) = match received {
             Ok(r) => r?,
             Err(_) => anyhow::bail!(
-                "transfer incomplete: {} of {} symbols could not be recovered; \
-                 retry with more redundancy (--fec) or a larger --window",
+                "transfer incomplete: {} of {} symbols did not arrive",
                 session.n_symbols - symbols.len() as u32,
                 session.n_symbols
             ),
@@ -194,5 +205,18 @@ pub async fn run(bind: SocketAddr, output: PathBuf, inactivity: Duration) -> any
         out_buf.len(),
         pkts_in
     );
+
+    // 6) The sender waits for the last acknowledgement, which may get lost.
+    let done = decoder.feedback();
+    let _ = socket.send_to(&done, peer).await;
+    while let Ok(Ok((n, src))) = timeout(LINGER, socket.recv_from(&mut buf)).await {
+        if src != peer || n < 4 {
+            continue;
+        }
+        if buf[3] == CTRL_END {
+            break;
+        }
+        let _ = socket.send_to(&done, peer).await;
+    }
     Ok(())
 }
