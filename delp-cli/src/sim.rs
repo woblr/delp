@@ -13,7 +13,7 @@ use anyhow::ensure;
 use bytes::Bytes;
 
 use delp::codec::{Decoder, DecoderEvent, Encoder, EncoderOutput};
-use delp::config::{BackpressureMode, DecoderConfig, EncoderConfig, MatrixStrategy};
+use delp::config::{BackpressureMode, DecoderConfig, EncoderConfig, Field, MatrixStrategy};
 use delp::policy::{FecRateController, FeedbackPolicy};
 use delp::wire::DelpPacket;
 use delp::{
@@ -35,6 +35,7 @@ pub enum Rate {
 pub struct Scenario {
     pub symbols: u32,
     pub window: usize,
+    pub field: Field,
     pub rate: Rate,
     /// Packets the receiver takes in per feedback packet it sends.
     pub feedback_every: u32,
@@ -216,6 +217,7 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
     let mut enc = Encoder::new(
         EncoderConfig::builder(SYMBOL_SIZE)
             .window_capacity(sc.window)
+            .field(sc.field)
             .matrix_strategy(strategy)
             .backpressure(BackpressureMode::EvictOldest)
             .build()?,
@@ -223,7 +225,7 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
         NoCongestionControl,
         rate,
     );
-    let mut dec_cfg = DecoderConfig::builder(SYMBOL_SIZE);
+    let mut dec_cfg = DecoderConfig::builder(SYMBOL_SIZE).field(sc.field);
     if let Some(us) = sc.max_wait_us {
         dec_cfg = dec_cfg.max_wait(Duration::from_micros(us));
     }
@@ -336,9 +338,10 @@ pub fn run(
 ) -> anyhow::Result<()> {
     println!("delp sim");
     println!(
-        "  symbols={}×{runs} window={} rate={:?} loss={:.1}% burst={:.2} interval={}ms delay={}ms jitter={}ms\n",
+        "  symbols={}×{runs} window={} field={:?} rate={:?} loss={:.1}% burst={:.2} interval={}ms delay={}ms jitter={}ms\n",
         sc.symbols,
         sc.window,
+        sc.field,
         sc.rate,
         sc.loss * 100.0,
         sc.burst,
@@ -382,6 +385,7 @@ mod tests {
         Scenario {
             symbols: 3000,
             window: 32,
+            field: Field::Gf2_8,
             rate: Rate::Fixed(1, 2),
             feedback_every: 16,
             feedback_busy: None,
@@ -514,33 +518,39 @@ mod tests {
     /// the seed only, so the limits can be close to what was measured.
     #[test]
     fn recovery_does_not_regress() {
+        use Field::{Gf2_4, Gf2_8};
         use MatrixStrategy::{Cauchy, Vandermonde};
-        // strategy, window, coded packets per source packet, loss, burst, jitter
+        // strategy, field, window, coded packets per source packet, loss, burst, jitter
         // in ms; most symbols that may stay undelivered, highest p99 latency in ms
         let cases = [
-            (Vandermonde, 32, (1, 2), 0.1, 4.0, 0, 28, 56.0),
-            (Vandermonde, 64, (1, 5), 0.05, 1.06, 0, 0, 34.0),
-            (Vandermonde, 64, (1, 3), 0.05, 3.0, 10, 0, 64.0),
-            (Vandermonde, 128, (1, 2), 0.2, 20.0, 0, 490, 455.0),
-            (Cauchy, 128, (1, 2), 0.2, 20.0, 0, 490, 455.0),
-            (Vandermonde, 512, (1, 4), 0.1, 40.0, 0, 340, 1780.0),
-            (Vandermonde, 1024, (1, 4), 0.1, 100.0, 0, 750, 2730.0),
+            (Vandermonde, Gf2_8, 32, (1, 2), 0.1, 4.0, 0, 28, 56.0),
+            (Vandermonde, Gf2_8, 64, (1, 5), 0.05, 1.06, 0, 0, 34.0),
+            (Vandermonde, Gf2_8, 64, (1, 3), 0.05, 3.0, 10, 0, 64.0),
+            (Vandermonde, Gf2_8, 128, (1, 2), 0.2, 20.0, 0, 490, 455.0),
+            (Cauchy, Gf2_8, 128, (1, 2), 0.2, 20.0, 0, 490, 455.0),
+            (Vandermonde, Gf2_8, 512, (1, 4), 0.1, 40.0, 0, 340, 1780.0),
+            (Vandermonde, Gf2_8, 1024, (1, 4), 0.1, 100.0, 0, 750, 2730.0),
+            (Vandermonde, Gf2_4, 32, (1, 2), 0.1, 4.0, 0, 28, 56.0),
+            (Vandermonde, Gf2_4, 128, (1, 2), 0.2, 20.0, 0, 490, 455.0),
         ];
         let results = std::thread::scope(|scope| {
-            let runs = cases.map(|(strategy, window, (n, d), loss, burst, jitter_ms, ..)| {
-                scope.spawn(move || {
-                    let sc = Scenario {
-                        symbols: 10_000,
-                        window,
-                        rate: Rate::Fixed(n, d),
-                        loss,
-                        burst,
-                        jitter_us: jitter_ms * 1000,
-                        ..scenario()
-                    };
-                    simulate_many(&sc, strategy, 2).unwrap()
-                })
-            });
+            let runs = cases.map(
+                |(strategy, field, window, (n, d), loss, burst, jitter_ms, ..)| {
+                    scope.spawn(move || {
+                        let sc = Scenario {
+                            symbols: 10_000,
+                            window,
+                            field,
+                            rate: Rate::Fixed(n, d),
+                            loss,
+                            burst,
+                            jitter_us: jitter_ms * 1000,
+                            ..scenario()
+                        };
+                        simulate_many(&sc, strategy, 2).unwrap()
+                    })
+                },
+            );
             runs.map(|run| run.join().unwrap())
         });
         let mut worse = 0;

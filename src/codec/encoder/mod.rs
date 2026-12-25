@@ -17,7 +17,7 @@ use crate::policy::{
 use crate::wire::{
     coded::CodedPacket,
     ev::{
-        coef_gen::{cauchy_batch_gf2_4, cauchy_batch_gf2_8, vandermonde_batch},
+        coef_gen::{cauchy_batch_gf2_4, cauchy_batch_gf2_8, seeded_batch_gf2_4, vandermonde_batch},
         EncodingVector, MAX_ID_SPAN,
     },
     feedback::FeedbackPacket,
@@ -62,7 +62,8 @@ where
     config: EncoderConfig,
     window: EncodingWindow,
     /// Next coded ID to assign.  Wraps within the strategy+field range:
-    /// Vandermonde 1..=ORDER-2, Cauchy 0..=127 (GF(2⁸)) / 0..=6 (GF(2⁴)).
+    /// Vandermonde 1..=254 (GF(2⁸)) / 1..=`u32::MAX` (GF(2⁴)),
+    /// Cauchy 0..=127 (GF(2⁸)) / 0..=6 (GF(2⁴)).
     next_coded_id: u32,
     /// Total coded packets generated this session — informational counter.
     coded_ids_used: u64,
@@ -185,7 +186,7 @@ where
     /// | Strategy    | Field  | Cycle |
     /// |-------------|--------|-------|
     /// | Vandermonde | GF(2⁸) |  254  |
-    /// | Vandermonde | GF(2⁴) |   14  |
+    /// | Vandermonde | GF(2⁴) | `u32::MAX` (seeded coefficients) |
     /// | Cauchy      | GF(2⁸) |  128  |
     /// | Cauchy      | GF(2⁴) |    7  |
     ///
@@ -198,7 +199,7 @@ where
             },
             MatrixStrategy::Vandermonde => match self.config.field {
                 Field::Gf2_8 => 254,
-                Field::Gf2_4 => 14,
+                Field::Gf2_4 => u32::MAX,
             },
         }
     }
@@ -357,20 +358,14 @@ where
 
         // Advance the coded-id counter and rotate the generation on wrap
         // (Cauchy only).  See the docs on `coded_id_cycle()` for the math.
-        self.next_coded_id += 1;
         self.coded_ids_used += 1;
+        let cycle = self.coded_id_cycle();
         match self.config.matrix_strategy {
             MatrixStrategy::Vandermonde => {
-                let order_minus_1 = match self.config.field {
-                    Field::Gf2_8 => 255u32,
-                    Field::Gf2_4 => 15u32,
-                };
-                if self.next_coded_id >= order_minus_1 {
-                    self.next_coded_id = 1;
-                }
+                self.next_coded_id = if coded_id == cycle { 1 } else { coded_id + 1 };
             }
             MatrixStrategy::Cauchy => {
-                let cycle = self.coded_id_cycle();
+                self.next_coded_id += 1;
                 if self.next_coded_id >= cycle {
                     self.next_coded_id = 0;
                     self.generation = self.generation.wrapping_add(1);
@@ -379,11 +374,16 @@ where
         }
 
         let (coefs, ev) = match self.config.matrix_strategy {
-            MatrixStrategy::Vandermonde => {
-                let c = vandermonde_batch(self.config.field, &cover, coded_id);
-                let e = EncodingVector::vandermonde(self.config.field, coded_id, cover.clone());
-                (c, e)
-            }
+            MatrixStrategy::Vandermonde => match self.config.field {
+                Field::Gf2_8 => (
+                    vandermonde_batch(Field::Gf2_8, &cover, coded_id),
+                    EncodingVector::vandermonde(Field::Gf2_8, coded_id, cover.clone()),
+                ),
+                Field::Gf2_4 => (
+                    seeded_batch_gf2_4(&cover, coded_id),
+                    EncodingVector::seeded(coded_id, cover.clone()),
+                ),
+            },
             MatrixStrategy::Cauchy => {
                 debug_assert!(
                     coded_id < self.coded_id_cycle(),
@@ -704,6 +704,26 @@ mod tests {
         assert_eq!(enc.coded_ids_used(), (cycle * 3) as u64);
         // Vandermonde never advances the generation counter.
         assert_eq!(enc.generation(), 0);
+    }
+
+    #[test]
+    fn seeded_coded_ids_wrap_to_one() {
+        let cfg = EncoderConfig::builder(8)
+            .field(Field::Gf2_4)
+            .fec_rate(0, 1)
+            .build()
+            .unwrap();
+        let mut enc = DefaultEncoder::with_defaults(cfg);
+        enc.submit_source(Bytes::from(vec![1u8; 8])).unwrap();
+        enc.next_coded_id = u32::MAX;
+        for expected in [u32::MAX, 1, 2] {
+            let Some(EncoderOutput::Coded(raw)) = enc.generate_coded().unwrap() else {
+                panic!("no coded packet");
+            };
+            let pkt = CodedPacket::parse(&raw).unwrap();
+            assert_eq!(pkt.coded_symbol_id, expected);
+            assert!(pkt.ev.is_seeded());
+        }
     }
 
     /// Cauchy advances the generation counter when coded_id wraps,

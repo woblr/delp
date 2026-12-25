@@ -252,7 +252,7 @@ fn cauchy_head_drop_recovers_all() {
 /// nibble-broadcast SIMD path on a real encode/decode pipeline.
 #[test]
 fn gf2_4_all_sources_dropped_recovers() {
-    let n_symbols = 6; // GF(2⁴) coded-id limit is 14
+    let n_symbols = 6;
     let r = run_session(
         Field::Gf2_4,
         MatrixStrategy::Vandermonde,

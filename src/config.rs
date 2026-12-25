@@ -11,8 +11,8 @@ pub const MAX_WINDOW: usize = FeedbackPacket::MAX_SACK_BYTES * 8;
 /// Which Galois field to use for coefficient arithmetic.
 ///
 /// - `Gf2_8` — 8-bit coefficients, lower overhead per symbol, wider window.
-/// - `Gf2_4` — 4-bit coefficients, two per byte; useful for very small
-///   symbol sizes where header overhead dominates.
+/// - `Gf2_4` — 4-bit coefficients, two per byte.  Only makes packets smaller
+///   with [`MatrixStrategy::Cauchy`], as others do not carry coefficients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Field {
     #[default]
@@ -41,6 +41,9 @@ pub enum MatrixStrategy {
     ///
     /// Standard Delp/RFC 9407 construction.  Fast to compute; no strict
     /// MDS proof for all window sizes.
+    ///
+    /// That formula is for GF(2⁸).  With GF(2⁴) it would repeat every 15 IDs, so
+    /// the coefficients are pseudorandom ones that follow from the two IDs.
     #[default]
     Vandermonde,
 

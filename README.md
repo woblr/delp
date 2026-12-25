@@ -82,6 +82,8 @@ Most useful flags:
     delp sim --loss 0.1 --burst 5 --hybrid 1.5 --feedback-every 32 --feedback-busy 4 --window 128
     delp sim --loss 0.1 --burst 5 --fec 1:4 --window 128 --max-wait-ms 125 --playout-ms 150
 
+`--field gf16` simulates GF(2⁴) instead of GF(2⁸).
+
 `--playout-ms` also reports the symbols that were lost or came later than that, which is what a player with a fixed delay cares about.
 
 **Demos.** Two subcommands prove the two delp-specific extensions on stdout, no network needed.
@@ -100,7 +102,7 @@ Library:
 
 - GF(2⁴) and GF(2⁸) finite-field arithmetic with compile-time log/exp tables (no `OnceLock` initialisation cost).
 - SIMD multiply-accumulate kernels for the hot path: AVX2 (64 B/iter, 2× unrolled), SSSE3 (16 B/iter), aarch64 NEON (16 B/iter via `vqtbl1q_u8`), scalar fallback. Runtime dispatch.
-- Two coefficient strategies switchable per encoder: Vandermonde and Cauchy.
+- Two coefficient strategies switchable per encoder: Vandermonde and Cauchy. With GF(2⁴), Vandermonde coefficients are combined with a pseudorandom factor for every 15 symbols, as they would repeat otherwise. Versions before this change drop such coded packets and recover nothing from them, so update both ends if you use GF(2⁴).
 - Pluggable strategy traits for window eviction, congestion control, FEC rate, and feedback scheduling.
 - Late recovery: a symbol that has left the sender's window is given up only when the equations already received can no longer yield it. `DecoderConfig::late_recovery` turns this off for applications that prefer a gap over a delay.
 - Deadline-aware delivery: `DecoderConfig::max_wait` limits how long a symbol that has arrived is held back by a missing one, for real-time media with a fixed playout delay. `FecReceiver` keeps the time by itself; a `Decoder` used directly is told the time by the caller.

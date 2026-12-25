@@ -27,6 +27,7 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(p.ev.source_ids, q.ev.source_ids);
             assert_eq!(p.ev.coefficients, q.ev.coefficients);
             assert_eq!(p.ev.generation, q.ev.generation);
+            assert_eq!(p.ev.is_seeded(), q.ev.is_seeded());
             assert_eq!((p.payload, p.cci, p.tsi), (q.payload, q.cci, q.tsi));
         }
         Ok(DelpPacket::Feedback(p)) => {

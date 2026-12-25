@@ -48,6 +48,21 @@ impl Strategy {
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
+pub enum FieldArg {
+    Gf16,
+    Gf256,
+}
+
+impl FieldArg {
+    fn into_delp(self) -> delp::config::Field {
+        match self {
+            FieldArg::Gf16 => delp::config::Field::Gf2_4,
+            FieldArg::Gf256 => delp::config::Field::Gf2_8,
+        }
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
 pub enum AltcMode {
     /// Cover the entire window (RFC 9407 default).
     None,
@@ -136,6 +151,9 @@ enum Command {
         runs: u64,
         #[arg(long, default_value = "32")]
         window: usize,
+        /// Field of the coefficients.
+        #[arg(long, value_enum, default_value_t = FieldArg::Gf256)]
+        field: FieldArg,
         /// FEC redundancy ratio numer:denom.
         #[arg(long, default_value = "1:4")]
         fec: String,
@@ -273,6 +291,7 @@ async fn main() -> anyhow::Result<()> {
             symbols,
             runs,
             window,
+            field,
             fec,
             hybrid,
             feedback_every,
@@ -291,6 +310,7 @@ async fn main() -> anyhow::Result<()> {
             let sc = sim::Scenario {
                 symbols,
                 window,
+                field: field.into_delp(),
                 rate: match hybrid {
                     Some(margin) => sim::Rate::Hybrid(margin),
                     None => {
