@@ -31,11 +31,15 @@ mod pace;
 pub mod receiver;
 #[cfg(feature = "secure")]
 mod secure;
+#[cfg(feature = "secure")]
+mod secure_socket;
 pub mod sender;
 pub mod session;
 
 pub use pace::Pacer;
 pub use receiver::FecReceiver;
+#[cfg(feature = "secure")]
+pub use secure_socket::{random_key, SecureSocket};
 pub use sender::{FecSender, SinkSender};
 pub use session::DelpSession;
 

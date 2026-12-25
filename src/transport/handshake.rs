@@ -9,6 +9,8 @@
 //! numbers in them make the keys of the session.
 
 use std::collections::hash_map::RandomState;
+#[cfg(feature = "secure")]
+use std::collections::VecDeque;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Error, ErrorKind};
 use std::net::SocketAddr;
@@ -46,6 +48,26 @@ pub(super) struct Hello {
 }
 
 impl Hello {
+    /// The first one of a session.
+    fn first(config: &EncoderConfig, envelope: &Envelope) -> Self {
+        Self {
+            packet: HelloPacket {
+                nonce: nonce(),
+                peer_nonce: 0,
+                symbol_size: config.symbol_size() as u16,
+                window: config.window_capacity() as u16,
+                field: config.field(),
+                confirmed: false,
+            },
+            salt: match envelope {
+                Envelope::Plain => Salt::default(),
+                #[cfg(feature = "secure")]
+                Envelope::Sealed(_) => secure::random_salt(),
+            },
+            peer_salt: Salt::default(),
+        }
+    }
+
     /// Identifies the session of the end that sent this.
     fn id(&self) -> (u32, Salt) {
         (self.packet.nonce, self.salt)
@@ -162,22 +184,7 @@ pub(super) async fn shake_hands(
     limit: Duration,
     envelope: Envelope,
 ) -> TransportResult<Established> {
-    let mut ours = Hello {
-        packet: HelloPacket {
-            nonce: nonce(),
-            peer_nonce: 0,
-            symbol_size: config.symbol_size() as u16,
-            window: config.window_capacity() as u16,
-            field: config.field(),
-            confirmed: false,
-        },
-        salt: match envelope {
-            Envelope::Plain => Salt::default(),
-            #[cfg(feature = "secure")]
-            Envelope::Sealed(_) => secure::random_salt(),
-        },
-        peer_salt: Salt::default(),
-    };
+    let mut ours = Hello::first(config, &envelope);
     let mut channel = Channel::new(Arc::new(socket));
     let socket = Arc::clone(&channel.socket);
     let mut peer = None;
@@ -273,6 +280,144 @@ pub(super) async fn shake_hands(
                 channel,
                 early,
             });
+        }
+    }
+}
+
+/// Peers whose handshake may be under way at once.  One that is pushed out only
+/// has to announce itself again.
+#[cfg(feature = "secure")]
+const MAX_CANDIDATES: usize = 16;
+/// How often each is told again that it was heard.  Limited, as what it sent may
+/// be a recording that came from a forged address.
+#[cfg(feature = "secure")]
+const REPEAT_ANSWER: u32 = 10;
+
+#[cfg(feature = "secure")]
+struct Candidate {
+    addr: SocketAddr,
+    /// Our answer.
+    ours: Hello,
+    channel: Channel,
+    /// When to repeat it, the pause after that, and how many times are left.
+    next: Instant,
+    pause: Duration,
+    repeats: u32,
+}
+
+/// Like [`shake_hands`], but with the first end that calls it for this one and
+/// has the same key.  Returns the way to it, its address and early data.
+#[cfg(feature = "secure")]
+pub(super) async fn accept(
+    socket: UdpSocket,
+    config: &EncoderConfig,
+    limit: Duration,
+    key: SharedKey,
+) -> TransportResult<(Channel, SocketAddr, Vec<Datagram>)> {
+    let envelope = Envelope::Sealed(key.clone());
+    let first = Hello::first(config, &envelope);
+    let socket = Arc::new(socket);
+    let give_up = Instant::now().checked_add(limit);
+    // Those that announced themselves, with the answer and the keys.  They may
+    // be recordings: only one that has used our salt is known to be genuine.
+    let mut candidates: VecDeque<Candidate> = VecDeque::new();
+    let mut unusable = None;
+    let mut buf = vec![0u8; 65536];
+    loop {
+        let now = Instant::now();
+        if give_up.is_some_and(|at| at <= now) {
+            let reason = match unusable {
+                Some((from, why)) => format!("cannot connect to {from}: {why}"),
+                None => "nobody has connected".into(),
+            };
+            return Err(Error::new(ErrorKind::TimedOut, reason).into());
+        }
+        // The peer may consider the handshake done and be waiting for us, while
+        // its last packet was lost.
+        for c in &mut candidates {
+            if c.repeats > 0 && c.next <= now {
+                c.repeats -= 1;
+                c.next = now + c.pause;
+                c.pause = (c.pause * 2).min(MAX_PAUSE);
+                send(&socket, c.addr, &envelope.close(&c.ours)).await?;
+            }
+        }
+        let repeat = candidates.iter().filter(|c| c.repeats > 0).map(|c| c.next);
+        let receiving = socket.recv_from(&mut buf);
+        let received = match repeat.chain(give_up).min() {
+            Some(at) => match timeout_at(at, receiving).await {
+                Ok(received) => received,
+                Err(_) => continue,
+            },
+            None => receiving.await,
+        };
+        let (n, from) = match received {
+            Ok(ok) => ok,
+            Err(e) if is_unreachable(&e) => {
+                sleep(Duration::from_millis(1)).await;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let raw = &mut buf[..n];
+        let mut early = Vec::new();
+        let genuine = match envelope.open(raw) {
+            Opened::Hello(theirs) if theirs.id() == first.id() => continue,
+            Opened::Hello(theirs) => {
+                let known = |c: &Candidate| c.addr == from && c.ours.peer_id() == theirs.id();
+                let i = candidates.iter().position(known).unwrap_or_else(|| {
+                    if candidates.len() == MAX_CANDIDATES {
+                        candidates.pop_front();
+                    }
+                    let mut ours = first;
+                    (ours.packet.peer_nonce, ours.peer_salt) = theirs.id();
+                    let mut channel = Channel::new(Arc::clone(&socket));
+                    channel.keys = Some(Arc::new(key.session(&ours.salt, &theirs.salt)));
+                    candidates.push_back(Candidate {
+                        addr: from,
+                        ours,
+                        channel,
+                        next: now + FIRST_PAUSE,
+                        pause: 2 * FIRST_PAUSE,
+                        repeats: REPEAT_ANSWER,
+                    });
+                    candidates.len() - 1
+                });
+                let ours = &mut candidates[i].ours;
+                ours.packet.confirmed = theirs.peer_id() == ours.id();
+                if !(ours.packet.confirmed && theirs.packet.confirmed) {
+                    send(&socket, from, &envelope.close(ours)).await?;
+                }
+                ours.packet.confirmed.then_some(i)
+            }
+            Opened::Unusable(why) => {
+                unusable = Some((from, why));
+                continue;
+            }
+            // Data shows as well that the peer has our salt.
+            Opened::Other => {
+                let opened = candidates.iter().enumerate().find_map(|(i, c)| {
+                    if c.addr != from {
+                        return None;
+                    }
+                    let mut raw = raw.to_vec();
+                    Some((i, c.channel.open(&mut raw, from)?.to_vec()))
+                });
+                opened.map(|(i, packet)| {
+                    early.push((packet, from));
+                    i
+                })
+            }
+        };
+        if let Some(c) = genuine.and_then(|i| candidates.remove(i)) {
+            let (remote, mut ours, mut channel) = (c.addr, c.ours, c.channel);
+            ours.packet.confirmed = true;
+            channel.greeting = Some(Arc::new(Greeting {
+                envelope,
+                ours,
+                remote,
+            }));
+            return Ok((channel, remote, early));
         }
     }
 }

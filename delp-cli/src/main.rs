@@ -13,6 +13,7 @@ mod demo;
 mod recv;
 mod send;
 mod sim;
+mod wire;
 
 #[derive(Parser)]
 #[command(name = "delp", version, about = "delp FEC — CLI test harness")]
@@ -20,6 +21,7 @@ mod sim;
 delp is a pure-Rust forward-error-correction library.  This CLI exposes:
 
   send / recv      file transfer over UDP with simulated packet loss
+  keygen           key to encrypt transfers with
   sim              recovery and latency over a simulated lossy network
   bench            encoder + decoder throughput (MB/s)
   demo altc        live wire-size proof of Adaptive Loss-Targeted Coding
@@ -88,6 +90,10 @@ enum Command {
         /// Give up after this many seconds without a sign of the receiver.
         #[arg(long, default_value = "10")]
         timeout_secs: u64,
+        /// Encrypt and authenticate the transfer with the key in this file, which
+        /// `delp recv` needs too.  See `delp keygen`.
+        #[arg(long, value_name = "FILE")]
+        key_file: Option<PathBuf>,
     },
     /// Receive a file sent by `delp send`.
     Recv {
@@ -98,6 +104,14 @@ enum Command {
         /// Inactivity timeout in seconds before bailing out.
         #[arg(long, default_value = "30")]
         timeout_secs: u64,
+        /// Only accept a transfer encrypted with the key in this file.
+        #[arg(long, value_name = "FILE")]
+        key_file: Option<PathBuf>,
+    },
+    /// Write a new random key for `--key-file` to a file.
+    Keygen {
+        /// Must not exist yet.
+        file: PathBuf,
     },
     /// Encoder + decoder throughput benchmark.
     Bench {
@@ -216,6 +230,7 @@ async fn main() -> anyhow::Result<()> {
             altc_recent,
             loss_rate,
             timeout_secs,
+            key_file,
         } => {
             let fec = fec.as_deref().map(parse_fec_ratio).transpose()?;
             let window = window.unwrap_or(match strategy {
@@ -233,6 +248,7 @@ async fn main() -> anyhow::Result<()> {
                 altc_recent,
                 loss_rate,
                 silence: Duration::from_secs(timeout_secs),
+                key: key_file.as_deref().map(wire::read_key).transpose()?,
             })
             .await
         }
@@ -240,7 +256,12 @@ async fn main() -> anyhow::Result<()> {
             bind,
             output,
             timeout_secs,
-        } => recv::run(bind, output, Duration::from_secs(timeout_secs)).await,
+            key_file,
+        } => {
+            let key = key_file.as_deref().map(wire::read_key).transpose()?;
+            recv::run(bind, output, Duration::from_secs(timeout_secs), key).await
+        }
+        Command::Keygen { file } => wire::write_key(&file),
         Command::Bench {
             symbol_size,
             window,

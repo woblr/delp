@@ -83,7 +83,7 @@ fn emulate(link: Link, dest: SocketAddr) -> (SocketAddr, Arc<Traffic>) {
 
 /// Transfer `data`; returns both outputs and the path `recv` was to write.
 fn transfer(name: &str, data: &[u8], send_args: &[&str]) -> (Output, Output, PathBuf) {
-    transfer_via(name, data, send_args, |dest| dest)
+    transfer_via(name, data, send_args, &[], |dest| dest)
 }
 
 /// Like [`transfer`], but send to the address `via` returns for the receiver's.
@@ -91,6 +91,7 @@ fn transfer_via(
     name: &str,
     data: &[u8],
     send_args: &[&str],
+    recv_args: &[&str],
     via: impl FnOnce(SocketAddr) -> SocketAddr,
 ) -> (Output, Output, PathBuf) {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
@@ -103,6 +104,7 @@ fn transfer_via(
         .args(["recv", "--bind", "127.0.0.1:0", "--timeout-secs", "10"])
         .arg("--output")
         .arg(&output)
+        .args(recv_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -255,7 +257,7 @@ fn slow_link_is_not_flooded() {
     let mut traffic = None;
     let start = Instant::now();
     let args = ["--timeout-secs", "20"];
-    let (send, recv, output) = transfer_via("slow_link", &data, &args, |dest| {
+    let (send, recv, output) = transfer_via("slow_link", &data, &args, &[], |dest| {
         let (addr, t) = emulate(link, dest);
         traffic = Some(t);
         addr
@@ -274,4 +276,155 @@ fn slow_link_is_not_flooded() {
         dropped * 100 < offered * 15,
         "{dropped} of {offered} dropped"
     );
+}
+
+/// Create a key file with `delp keygen`.
+fn keygen(name: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_file(&path);
+    let out = Command::new(BIN).arg("keygen").arg(&path).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    path.into_os_string().into_string().unwrap()
+}
+
+#[test]
+fn encrypted_transfer() {
+    let key = keygen("encrypted.key");
+    let text = b"nobody else can read this. ".repeat(20_000);
+    let mut send_args = vec!["--key-file", &key, "--loss-rate", "0.2"];
+    send_args.extend(["--symbol-size", "1000"]);
+    let link = Link {
+        rate: 20_000.0,
+        queue: 500.0,
+        delay: Duration::from_millis(5),
+    };
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let (send, recv, output) = transfer_via(
+        "encrypted",
+        &text,
+        &send_args,
+        &["--key-file", &key],
+        // What passes here is what an observer would see.
+        |dest| emulate(link, tap(dest, log)).0,
+    );
+    assert!(send.status.success(), "{send:?}");
+    assert!(recv.status.success(), "{recv:?}");
+    assert!(std::fs::read(output).unwrap() == text, "contents differ");
+    let seen = seen.lock().unwrap();
+    assert!(seen.len() > 400);
+    for raw in seen.iter() {
+        assert!(!raw.windows(6).any(|w| w == b"nobody"));
+        assert!(raw[3] != 0xFF && raw[3] > 3, "not sealed: {:?}", &raw[..4]);
+    }
+}
+
+/// Forwards everything to `dest`, and the answers back, and keeps a copy of
+/// both.  Returns the address to send to.
+fn tap(dest: SocketAddr, log: Arc<std::sync::Mutex<Vec<Vec<u8>>>>) -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0; 65_536];
+        let mut client = None;
+        while let Ok((n, from)) = socket.recv_from(&mut buf) {
+            log.lock().unwrap().push(buf[..n].to_vec());
+            let to = if from == dest {
+                client
+            } else {
+                client = Some(from);
+                Some(dest)
+            };
+            if let Some(to) = to {
+                let _ = socket.send_to(&buf[..n], to);
+            }
+        }
+    });
+    addr
+}
+
+#[test]
+fn largest_symbols_fit_with_encryption() {
+    let key = keygen("largest.key");
+    let args = ["--key-file", &key, "--symbol-size", "8000"];
+    let data = data(300_000);
+    let (send, recv, output) =
+        transfer_via("largest", &data, &args, &["--key-file", &key], |dest| dest);
+    assert!(send.status.success(), "{send:?}");
+    assert!(recv.status.success(), "{recv:?}");
+    assert!(std::fs::read(output).unwrap() == data, "contents differ");
+}
+
+/// With different keys, or a key at one end only, nothing is transferred.
+#[test]
+fn both_ends_need_the_same_key() {
+    let (key, other) = (keygen("one.key"), keygen("other.key"));
+    for (i, (send_key, recv_key)) in [
+        (Some(&key), Some(&other)),
+        (Some(&key), None),
+        (None, Some(&key)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut send_args = vec!["--timeout-secs", "1"];
+        let mut recv_args = Vec::new();
+        if let Some(key) = send_key {
+            send_args.extend(["--key-file", key]);
+        }
+        if let Some(key) = recv_key {
+            recv_args.extend(["--key-file", key.as_str()]);
+        }
+        let (send, recv, output) = transfer_via(
+            &format!("keys{i}"),
+            &data(10_000),
+            &send_args,
+            &recv_args,
+            |dest| dest,
+        );
+        assert_eq!(send.status.code(), Some(1), "{send:?}");
+        assert_eq!(recv.status.code(), Some(1), "{recv:?}");
+        let error = String::from_utf8_lossy(&send.stderr);
+        assert!(
+            error.contains("key") || error.contains("handshake"),
+            "{error}"
+        );
+        assert!(!output.exists());
+    }
+}
+
+#[test]
+fn key_files() {
+    let key = keygen("file.key");
+    let text = std::fs::read_to_string(&key).unwrap();
+    assert_eq!(text.trim().len(), 64);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // Never replaces a key.
+    let out = Command::new(BIN).args(["keygen", &key]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(std::fs::read_to_string(&key).unwrap(), text);
+
+    for bad in [
+        "",
+        "1234",
+        &"g".repeat(64),
+        &"ü".repeat(32),
+        &"a".repeat(65),
+    ] {
+        std::fs::write(&key, bad).unwrap();
+        let out = Command::new(BIN)
+            .args(["send", "--dest", "127.0.0.1:9", "--file", &key])
+            .args(["--key-file", &key])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{bad}: {out:?}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains("is not a key"), "{error}");
+        assert!(bad.is_empty() || !error.contains(bad), "shows the key");
+    }
 }

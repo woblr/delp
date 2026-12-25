@@ -16,6 +16,8 @@
 //! delp common header is the packet type; control frames use values
 //! outside `{0x00, 0x01, 0x02}` so the receiver can demultiplex.
 //!
+//! With a key, all of this is sealed by a [`SecureSocket`].
+//!
 //! A symbol stays in the encoder's window until the receiver has acknowledged
 //! it, so nothing is given up while the receiver is there: when the window is
 //! full, the sender waits for feedback and sends as many coded packets as the
@@ -36,9 +38,10 @@ use delp::codec::encoder::{Encoder, EncoderOutput};
 use delp::config::{BackpressureMode, EncoderConfig, MAX_WINDOW};
 use delp::policy::defaults::{AnyAckPolicy, ConstantFecRate, HybridFecRate, NoCongestionControl};
 use delp::policy::{FecRateController, ReceiverId};
-use delp::transport::Pacer;
+use delp::transport::{Pacer, SecureSocket};
 use delp::wire::FeedbackPacket;
 
+use crate::wire::Wire;
 use crate::{AltcMode, Strategy};
 
 pub struct Config {
@@ -54,6 +57,8 @@ pub struct Config {
     pub loss_rate: f64,
     /// Give up when the receiver has been silent for this long.
     pub silence: Duration,
+    /// Encrypt the transfer.
+    pub key: Option<[u8; 32]>,
 }
 
 pub const CTRL_START: u8 = 0xFF;
@@ -98,8 +103,8 @@ const RECEIVER: ReceiverId = 0;
 const CTRL_REPEAT: usize = 3;
 
 /// Largest symbol that still fits in a UDP datagram next to the longest
-/// possible coded-packet header (HDR_LEN is at most 255 words).
-const MAX_SYMBOL_SIZE: usize = 65_507 - 255 * 4;
+/// possible coded-packet header (HDR_LEN is at most 255 words) and encryption.
+const MAX_SYMBOL_SIZE: usize = 65_507 - 255 * 4 - SecureSocket::OVERHEAD;
 
 type FileEncoder<F> = Encoder<AnyAckPolicy, NoCongestionControl, F>;
 
@@ -111,7 +116,7 @@ const MAX_WAIT: Duration = Duration::from_millis(500);
 /// receiver.
 struct Sender<F: FecRateController> {
     encoder: FileEncoder<F>,
-    socket: UdpSocket,
+    wire: Wire,
     dest: SocketAddr,
     start_frame: Vec<u8>,
     silence: Duration,
@@ -171,7 +176,7 @@ impl<F: FecRateController> Sender<F> {
         if self.should_drop() {
             self.dropped += 1;
         } else {
-            self.socket.send_to(&raw, self.dest).await?;
+            self.wire.send(&raw).await?;
         }
         Ok(())
     }
@@ -205,10 +210,7 @@ impl<F: FecRateController> Sender<F> {
     }
 
     /// Returns the feedback if `datagram` is some.
-    fn on_datagram(&mut self, datagram: &[u8], from: SocketAddr) -> Option<FeedbackPacket> {
-        if from != self.dest {
-            return None;
-        }
+    fn on_datagram(&mut self, datagram: &[u8]) -> Option<FeedbackPacket> {
         let fb = FeedbackPacket::parse(datagram).ok()?;
         self.encoder.handle_feedback(RECEIVER, &fb);
 
@@ -254,8 +256,8 @@ impl<F: FecRateController> Sender<F> {
     /// Handle all feedback that has already arrived.
     fn drain_feedback(&mut self) {
         let mut buf = [0u8; 2048];
-        while let Ok((n, from)) = self.socket.try_recv_from(&mut buf) {
-            self.on_datagram(&buf[..n], from);
+        while let Ok(n) = self.wire.try_recv(&mut buf) {
+            self.on_datagram(&buf[..n]);
         }
     }
 
@@ -274,7 +276,7 @@ impl<F: FecRateController> Sender<F> {
                 if self.heard {
                     "stopped responding before it had the whole file"
                 } else {
-                    "does not respond"
+                    "does not respond; does it have the same key, or also none?"
                 }
             );
 
@@ -283,12 +285,12 @@ impl<F: FecRateController> Sender<F> {
                 rtt * 2 + 4 * crate::recv::FEEDBACK_DELAY
             });
             let wait = (wait * 2u32.pow(timeouts.min(4))).min(MAX_WAIT);
-            let Ok(received) = timeout(wait, self.socket.recv_from(&mut buf)).await else {
+            let Ok(received) = timeout(wait, self.wire.recv(&mut buf)).await else {
                 // Whatever was in flight has arrived or is lost.
                 self.settled = self.sent();
                 if !self.heard {
                     // It may have missed all START frames.
-                    self.socket.send_to(&self.start_frame, self.dest).await?;
+                    self.wire.send(&self.start_frame).await?;
                 }
                 // Makes the receiver report what it is missing.  If it stays
                 // silent, the probes are probably getting lost.
@@ -299,11 +301,11 @@ impl<F: FecRateController> Sender<F> {
             };
             // Some systems report an ICMP error for an earlier datagram here.
             // Only silence decides whether the receiver is gone.
-            let Ok((n, from)) = received else {
+            let Ok(n) = received else {
                 sleep(Duration::from_millis(1)).await;
                 continue;
             };
-            let Some(fb) = self.on_datagram(&buf[..n], from) else {
+            let Some(fb) = self.on_datagram(&buf[..n]) else {
                 continue;
             };
             timeouts = 0;
@@ -390,10 +392,11 @@ async fn run_with<F: FecRateController>(cfg: Config, rate: F) -> anyhow::Result<
             .map_or("adaptive".into(), |(n, d)| format!("{n}:{d}"))
     );
     println!(
-        "  strategy:    {:?}  altc={:?}  loss_rate={:.1}%",
+        "  strategy:    {:?}  altc={:?}  loss_rate={:.1}%  encrypted={}",
         cfg.strategy,
         cfg.altc,
-        cfg.loss_rate * 100.0
+        cfg.loss_rate * 100.0,
+        if cfg.key.is_some() { "yes" } else { "no" }
     );
 
     let enc_cfg = EncoderConfig::builder(cfg.symbol_size)
@@ -410,6 +413,11 @@ async fn run_with<F: FecRateController>(cfg: Config, rate: F) -> anyhow::Result<
         (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
     };
     let socket = UdpSocket::bind(local).await?;
+    let peer = cfg.dest;
+    let wire = match &cfg.key {
+        Some(key) => Wire::Sealed(SecureSocket::connect(socket, peer, key, cfg.silence).await?),
+        None => Wire::Plain { socket, peer },
+    };
 
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -418,7 +426,7 @@ async fn run_with<F: FecRateController>(cfg: Config, rate: F) -> anyhow::Result<
     let started = Instant::now();
     let mut tx = Sender {
         encoder,
-        socket,
+        wire,
         dest: cfg.dest,
         start_frame: build_start_frame(cfg.symbol_size as u16, n_symbols_wire, file_size, &sha256),
         silence: cfg.silence,
@@ -439,12 +447,12 @@ async fn run_with<F: FecRateController>(cfg: Config, rate: F) -> anyhow::Result<
 
     // No simulated loss for control frames.
     for _ in 0..CTRL_REPEAT {
-        tx.socket.send_to(&tx.start_frame, cfg.dest).await?;
+        tx.wire.send(&tx.start_frame).await?;
     }
     let result = stream(&mut tx, &cfg, &padded).await;
     // Also after a failure, so that the receiver need not wait.
     for _ in 0..CTRL_REPEAT {
-        tx.socket.send_to(&build_end_frame(), cfg.dest).await?;
+        tx.wire.send(&build_end_frame()).await?;
     }
     result?;
 

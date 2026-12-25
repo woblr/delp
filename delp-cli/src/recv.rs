@@ -23,9 +23,11 @@ use delp::codec::decoder::Decoder;
 use delp::codec::DecoderEvent;
 use delp::config::DecoderConfig;
 use delp::policy::defaults::LossAwareFeedbackPolicy;
+use delp::transport::SecureSocket;
 use delp::wire::DelpPacket;
 
 use crate::send::{CTRL_END, CTRL_START};
+use crate::wire::Wire;
 
 const MAGIC: &[u8; 4] = b"DELP";
 const RX_BUF: usize = 65_536;
@@ -76,7 +78,33 @@ fn parse_start(buf: &[u8]) -> anyhow::Result<Session> {
     })
 }
 
-pub async fn run(bind: SocketAddr, output: PathBuf, inactivity: Duration) -> anyhow::Result<()> {
+/// Returns the session if `datagram` begins one.
+fn on_start(datagram: &[u8], from: SocketAddr) -> Option<Session> {
+    if datagram.get(3) != Some(&CTRL_START) {
+        return None;
+    }
+    match parse_start(datagram) {
+        Ok(s) => {
+            println!(
+                "  session: {} symbols × {} B = {} bytes  (peer {from})",
+                s.n_symbols, s.symbol_size, s.file_size
+            );
+            Some(s)
+        }
+        // Not ours, or corrupted: keep listening.
+        Err(e) => {
+            eprintln!("  ignoring START from {from}: {e}");
+            None
+        }
+    }
+}
+
+pub async fn run(
+    bind: SocketAddr,
+    output: PathBuf,
+    inactivity: Duration,
+    key: Option<[u8; 32]>,
+) -> anyhow::Result<()> {
     // Build the socket via socket2 so we can crank up SO_RCVBUF before
     // the kernel hands us the bound fd.  Loopback floods at >100 MB/s,
     // and the default 208 KB receive buffer drops packets long before
@@ -99,26 +127,28 @@ pub async fn run(bind: SocketAddr, output: PathBuf, inactivity: Duration) -> any
 
     let mut buf = vec![0u8; RX_BUF];
 
-    // 1) Wait for the START frame.
-    let (session, peer) = loop {
-        let (n, src) = timeout(inactivity, socket.recv_from(&mut buf))
-            .await
-            .map_err(|_| anyhow!("timed out waiting for START"))??;
-        if n >= 4 && buf[3] == CTRL_START {
-            // Not ours, or corrupted: keep listening.
-            let s = match parse_start(&buf[..n]) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("  ignoring START from {src}: {e}");
-                    continue;
+    // 1) Wait for the START frame.  With a key, only from a sender that has it.
+    let (session, mut wire) = match key {
+        Some(key) => {
+            let mut socket = SecureSocket::accept(socket, &key, inactivity).await?;
+            let session = loop {
+                let n = timeout(inactivity, socket.recv(&mut buf))
+                    .await
+                    .map_err(|_| anyhow!("timed out waiting for START"))??;
+                if let Some(session) = on_start(&buf[..n], socket.remote()) {
+                    break session;
                 }
             };
-            println!(
-                "  session: {} symbols × {} B = {} bytes  (peer {src})",
-                s.n_symbols, s.symbol_size, s.file_size
-            );
-            break (s, src);
+            (session, Wire::Sealed(socket))
         }
+        None => loop {
+            let (n, peer) = timeout(inactivity, socket.recv_from(&mut buf))
+                .await
+                .map_err(|_| anyhow!("timed out waiting for START"))??;
+            if let Some(session) = on_start(&buf[..n], peer) {
+                break (session, Wire::Plain { socket, peer });
+            }
+        },
     };
 
     // 2) Build the matched decoder.
@@ -132,12 +162,12 @@ pub async fn run(bind: SocketAddr, output: PathBuf, inactivity: Duration) -> any
 
     // 3) Receive loop.
     while (symbols.len() as u32) < session.n_symbols {
-        let mut received = timeout(FEEDBACK_DELAY.min(wait), socket.recv_from(&mut buf)).await;
+        let mut received = timeout(FEEDBACK_DELAY.min(wait), wire.recv(&mut buf)).await;
         if received.is_err() {
-            let _ = socket.send_to(&decoder.feedback(), peer).await;
-            received = timeout(wait, socket.recv_from(&mut buf)).await;
+            let _ = wire.send(&decoder.feedback()).await;
+            received = timeout(wait, wire.recv(&mut buf)).await;
         }
-        let (n, src) = match received {
+        let n = match received {
             Ok(r) => r?,
             Err(_) => anyhow::bail!(
                 "transfer incomplete: {} of {} symbols did not arrive",
@@ -145,7 +175,7 @@ pub async fn run(bind: SocketAddr, output: PathBuf, inactivity: Duration) -> any
                 session.n_symbols
             ),
         };
-        if n < 4 || src != peer {
+        if n < 4 {
             continue;
         }
         pkts_in += 1;
@@ -169,7 +199,7 @@ pub async fn run(bind: SocketAddr, output: PathBuf, inactivity: Duration) -> any
                 }
                 DecoderEvent::SendFeedback(fb) => {
                     // Best-effort: lets the sender code for what is missing.
-                    let _ = socket.send_to(&fb, peer).await;
+                    let _ = wire.send(&fb).await;
                 }
                 _ => {}
             }
@@ -208,15 +238,15 @@ pub async fn run(bind: SocketAddr, output: PathBuf, inactivity: Duration) -> any
 
     // 6) The sender waits for the last acknowledgement, which may get lost.
     let done = decoder.feedback();
-    let _ = socket.send_to(&done, peer).await;
-    while let Ok(Ok((n, src))) = timeout(LINGER, socket.recv_from(&mut buf)).await {
-        if src != peer || n < 4 {
+    let _ = wire.send(&done).await;
+    while let Ok(Ok(n)) = timeout(LINGER, wire.recv(&mut buf)).await {
+        if n < 4 {
             continue;
         }
         if buf[3] == CTRL_END {
             break;
         }
-        let _ = socket.send_to(&done, peer).await;
+        let _ = wire.send(&done).await;
     }
     Ok(())
 }

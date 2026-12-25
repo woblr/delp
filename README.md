@@ -12,7 +12,7 @@ Links where retransmission is too expensive to wait out: real-time video and aud
 
 The library compiles, runs, and passes its full test suite (codec round trips, wire format, SIMD kernels, property tests, hostile-input tests, stress tests, async transport, long-session Cauchy, and CLI transfers). CI runs format, clippy with warnings denied, the tests on x86-64 and aarch64 Linux, `no_std` builds, builds on Rust 1.82 (the MSRV), 1.85 and 1.90, `cargo audit`, a short run of each fuzz target, and a documentation build.
 
-By default packets are neither encrypted nor authenticated. A malformed datagram is dropped, but someone who can forge valid ones can inject data or make the receiver skip ahead. If that matters, give both ends of a session a shared key (`SessionBuilder::key`, feature `secure`) or run delp inside an authenticated channel. `delp send` has no such option. The code has not been audited by anyone other than the author. The public API is not yet stable; expect breaking changes.
+By default packets are neither encrypted nor authenticated. A malformed datagram is dropped, but someone who can forge valid ones can inject data or make the receiver skip ahead. If that matters, give both ends of a session a shared key (`SessionBuilder::key`, feature `secure`) or run delp inside an authenticated channel. `delp send` and `delp recv` encrypt with `--key-file`. The code has not been audited by anyone other than the author. The public API is not yet stable; expect breaking changes.
 
 ## Install
 
@@ -56,6 +56,12 @@ The sender keeps every symbol until the receiver has acknowledged it, and repair
 
 The sender drops a configurable fraction of source and coded packets before they hit the wire and announces the file's SHA-256 in a session-start frame. The receiver verifies the digest before writing the output, so a successful run is a byte-exact recovery, not a "looks fine" recovery.
 
+To encrypt and authenticate a transfer, give both ends the same key:
+
+    delp keygen delp.key      # then copy it to the other end over a channel you trust
+    delp recv --bind 0.0.0.0:9000 --output out.bin --key-file delp.key
+    delp send --file in.bin --dest 192.0.2.1:9000 --key-file delp.key
+
 Most useful flags:
 
 | Flag | Effect |
@@ -68,6 +74,7 @@ Most useful flags:
 | `--altc-recent N` | Under `--altc recent`, cover the last N symbols. |
 | `--loss-rate F` | Drop a fraction of source and coded packets at the sender. |
 | `--timeout-secs N` | Give up after N seconds without a sign of the receiver (default 10). |
+| `--key-file FILE` | Encrypt with the key in this file; `delp recv` needs it too. |
 
 **Simulation.** Runs the codec over a simulated network with bursty loss (Gilbert-Elliott), delay and jitter, and reports residual loss, overhead and delivery latency. It uses virtual time and a seed, so results are reproducible.
 
@@ -103,6 +110,7 @@ Library:
 - `FecSender::pacing`: congestion control for the async transport. Measures the link's bandwidth and round-trip time and sends no faster than it can take. Off by default. `Pacer` does the same for applications with their own I/O.
 - `SessionBuilder::connect`: a handshake in which each end announces its symbol size, field and window, so that the two need not be configured alike. Repeated until both ends know that it worked. Not authenticated without a key.
 - `SessionBuilder::key` (feature `secure`): encrypts and authenticates sessions set up with `connect`, using a 32-byte key both ends share. ChaCha20-Poly1305 with fresh keys for each session and direction (HKDF-SHA256), and protection against repeated packets; 28 bytes per packet. The primitives come from the RustCrypto crates, the way they are combined is delp's own and has not been reviewed. No forward secrecy: whoever gets the key can decrypt sessions recorded earlier.
+- `SecureSocket` (feature `secure`): the same protection for applications with their own protocol, as datagrams between two ends of which one may wait to be called.
 - `FecSender::send_message` / `FecReceiver::recv_message`: messages of any length (up to 16 MiB by default) on top of the fixed-size symbols, at a cost of two bytes per symbol plus padding. A symbol that is lost for good costs only the message it belongs to. `delp::message` offers the same without the transport.
 - Multi-receiver ACK tracking with cumulative + selective acknowledgment encoding.
 - Optional async UDP transport built on `tokio::net::UdpSocket`, with `Stream` and `Sink` impls.
