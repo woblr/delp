@@ -87,9 +87,17 @@ pub fn lossy_link(dest: SocketAddr, percent: u64) -> SocketAddr {
     counting_link(dest, percent).0
 }
 
-/// Also counts the packets on their way to `dest`.
-pub fn counting_link(dest: SocketAddr, percent: u64) -> (SocketAddr, Arc<AtomicU32>) {
-    let count = Arc::new(AtomicU32::new(0));
+/// Packets that a link was given.
+#[derive(Default)]
+pub struct Count {
+    /// On their way to the destination.
+    pub there: AtomicU32,
+    pub back: AtomicU32,
+}
+
+/// Also counts the packets.
+pub fn counting_link(dest: SocketAddr, percent: u64) -> (SocketAddr, Arc<Count>) {
+    let count = Arc::new(Count::default());
     let counter = count.clone();
     let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
     let addr = socket.local_addr().unwrap();
@@ -112,7 +120,9 @@ pub fn counting_link(dest: SocketAddr, percent: u64) -> (SocketAddr, Arc<AtomicU
             };
             if from != dest {
                 client = Some(from);
-                counter.fetch_add(1, Ordering::Relaxed);
+                counter.there.fetch_add(1, Ordering::Relaxed);
+            } else {
+                counter.back.fetch_add(1, Ordering::Relaxed);
             }
             rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
             if (rng >> 33) % 100 < percent {

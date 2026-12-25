@@ -84,7 +84,8 @@ impl Contact {
     /// `None` if there was no such packet.
     ///
     /// [`FecReceiver`](super::FecReceiver) answers each coded packet within 10 ms
-    /// by default, so if this takes much longer than a round trip, either end is
+    /// by default, or a little later with
+    /// [`calm_feedback_interval`](super::FecReceiver::calm_feedback_interval), so if this takes much longer than a round trip, either end is
     /// cut off, or the other one has been restarted.  Packets get lost, too: keep
     /// sending some before drawing conclusions.
     pub fn unanswered(&self) -> Option<Duration> {

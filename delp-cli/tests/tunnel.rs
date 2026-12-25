@@ -138,30 +138,31 @@ fn does_not_flood_the_link_with_repair() {
     ask(&socket, b"hello", LIMIT).expect("no answer");
 
     const N: u32 = 1000;
-    let before = packets.load(Ordering::Relaxed);
+    let before = packets.there.load(Ordering::Relaxed);
     for _ in 0..N {
         socket.send(&[1; 200]).unwrap();
         std::thread::sleep(Duration::from_millis(2));
     }
     // The tunnel may be behind on a busy machine.
     let start = Instant::now();
-    while packets.load(Ordering::Relaxed) - before < N && start.elapsed() < LIMIT {
+    while packets.there.load(Ordering::Relaxed) - before < N && start.elapsed() < LIMIT {
         std::thread::sleep(Duration::from_millis(10));
     }
-    let sent = packets.load(Ordering::Relaxed) - before;
+    let sent = packets.there.load(Ordering::Relaxed) - before;
     assert!((N..N * 17 / 10).contains(&sent), "{sent} packets for {N}");
 }
 
-/// The next datagram comes before the tunnel takes this for a pause.
+/// The next datagram comes before the tunnel takes this for a pause.  Most of the
+/// packets in between need no answer of their own.
 #[test]
 fn fills_gaps_between_datagrams() {
     let key = keygen("tunnel_gaps.key");
     let key = key.as_str();
-    let packets_per_datagram = |kbps: &str| {
+    let packets_per_datagram = |kbps: &str, percent: u64| {
         let (near, far) = (free_addr(), free_addr());
         let service = UdpSocket::bind("127.0.0.1:0").unwrap();
         let _serve = serve(far, service.local_addr().unwrap(), key);
-        let (link, packets) = counting_link(far, 10);
+        let (link, packets) = counting_link(far, percent);
         let _connect = tunnel(
             &["connect", "--gap-kbps", kbps],
             [("--listen", near), ("--peer", link)],
@@ -179,20 +180,26 @@ fn fills_gaps_between_datagrams() {
         ask(&socket, b"hello", LIMIT).expect("no answer");
 
         const N: u32 = 200;
-        let before = packets.load(Ordering::Relaxed);
+        let count = || [&packets.there, &packets.back].map(|n| n.load(Ordering::Relaxed));
+        let before = count();
         for _ in 0..N {
             socket.send(&[1; 100]).unwrap();
             std::thread::sleep(Duration::from_millis(20));
         }
-        f64::from(packets.load(Ordering::Relaxed) - before) / f64::from(N)
+        let after = count();
+        [0, 1].map(|i| f64::from(after[i] - before[i]) / f64::from(N))
     };
-    let (filled, not_filled) = std::thread::scope(|s| {
-        let filled = s.spawn(|| packets_per_datagram("128"));
-        let not_filled = packets_per_datagram("0");
-        (filled.join().unwrap(), not_filled)
+    let ([filled, _], [not_filled, _], [_, answers]) = std::thread::scope(|s| {
+        let filled = s.spawn(|| packets_per_datagram("128", 10));
+        // Losses are answered at once, so there should be few.
+        let calm = s.spawn(|| packets_per_datagram("128", 3));
+        let not_filled = packets_per_datagram("0", 10);
+        (filled.join().unwrap(), not_filled, calm.join().unwrap())
     });
-    println!("{filled} and {not_filled} packets per datagram");
+    println!("{filled} and {not_filled} packets per datagram, {answers} answers");
     assert!(filled > 1.75 && filled > not_filled + 0.4);
+    // More than 0.8 if each packet that fills a gap is answered.
+    assert!(answers < 0.7);
 }
 
 #[test]

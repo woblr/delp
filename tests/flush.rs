@@ -12,7 +12,7 @@ use delp::config::{DecoderConfig, EncoderConfig};
 use delp::policy::defaults::{ConstantFeedbackPolicy, HybridFecRate, LossAwareFeedbackPolicy};
 use delp::policy::{AnyAckPolicy, FeedbackPolicy, NoCongestionControl};
 use delp::transport::{FecReceiver, FecSender, SinkSender};
-use delp::Encoder;
+use delp::{Encoder, EncoderOutput};
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
@@ -269,4 +269,62 @@ async fn feedback_delay_can_be_turned_off() {
         assert_eq!(tx.recv_feedback().await.unwrap() > 0, answered);
         receiving.abort();
     }
+}
+
+/// Without [`FecReceiver::calm_feedback_interval`], all of these are answered at
+/// once.
+#[tokio::test]
+async fn coded_packets_are_answered_together_while_nothing_is_missing() {
+    use Packet::*;
+    const INTERVAL: Duration = Duration::from_secs(2);
+    let (tx_sock, rx_sock) = (bind().await, bind().await);
+    let rx_addr = rx_sock.local_addr().unwrap();
+    let cfg = DecoderConfig::builder(SYM).build().unwrap();
+    // Leaves all feedback to the receiver.
+    let decoder = Decoder::new(cfg, ConstantFeedbackPolicy::new(1_000_000));
+    let mut rx = FecReceiver::new(decoder, rx_sock, tx_sock.local_addr().unwrap())
+        .calm_feedback_interval(INTERVAL);
+    let receiving = tokio::spawn(async move { while rx.recv_source().await.is_ok() {} });
+
+    let mut enc = encoder();
+    let mut buf = [0u8; 2048];
+    for (packets, at_once) in [
+        // Nothing has been reported yet.
+        (&[Source, Coded][..], true),
+        (&[Source, Coded], false),
+        // The sender may be waiting, and may go on like that.
+        (&[Source, Coded, Coded], true),
+        (&[Source, Coded], true),
+        (&[Source, Coded], false),
+        // One packet cannot repair two symbols.
+        (&[Lost, Lost, Source, Coded], true),
+    ] {
+        let start = Instant::now();
+        for packet in packets {
+            let raw = match packet {
+                Coded => enc.generate_coded().unwrap().unwrap(),
+                Source | Lost => {
+                    let id = enc.next_source_id();
+                    enc.submit_source(payload(id)).unwrap().remove(0)
+                }
+            };
+            let (EncoderOutput::Source(raw) | EncoderOutput::Coded(raw)) = raw;
+            if !matches!(packet, Lost) {
+                tx_sock.send_to(&raw, rx_addr).await.unwrap();
+            }
+        }
+        let answer = timeout(LIMIT, tx_sock.recv_from(&mut buf)).await;
+        answer.expect("no answer").unwrap();
+        let time = start.elapsed();
+        assert_eq!(time < INTERVAL / 2, at_once, "{packets:?}: {time:?}");
+    }
+    receiving.abort();
+}
+
+#[derive(Debug)]
+enum Packet {
+    Source,
+    Coded,
+    /// A source packet that does not arrive.
+    Lost,
 }
