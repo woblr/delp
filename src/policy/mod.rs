@@ -29,6 +29,9 @@ pub struct EncoderState<'a> {
     pub window_capacity: usize,
     pub next_source_id: SourceSymbolId,
     pub next_coded_id: CodedSymbolId,
+    /// Highest source ID the receiver is known to have, from the latest
+    /// feedback packet.  Anything sent after it may still be in flight.
+    pub receiver_high_id: SourceSymbolId,
     /// Loss rate from the latest feedback packet (0.0..=1.0).
     pub loss_rate: f64,
     /// Source IDs currently in the encoding window.

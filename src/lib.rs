@@ -129,5 +129,5 @@ pub use policy::{
 
 pub use policy::defaults::{
     AdaptiveFecRate, AllAckPolicy, AnyAckPolicy, ConstantFecRate, ConstantFeedbackPolicy,
-    ImmediateFeedbackPolicy, NoCongestionControl, QuorumAckPolicy,
+    HybridFecRate, ImmediateFeedbackPolicy, NoCongestionControl, QuorumAckPolicy,
 };

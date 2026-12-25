@@ -1,4 +1,4 @@
-use alloc::vec::Vec;
+use alloc::{collections::VecDeque, vec::Vec};
 
 use super::{
     CongestionControl, DecoderState, EncoderState, FecRateController, FeedbackPolicy,
@@ -210,6 +210,93 @@ impl FecRateController for AdaptiveFecRate {
     }
 }
 
+/// Proactive redundancy sized by the measured loss, plus repair on demand.
+///
+/// Every feedback packet says how many symbols the receiver is missing and how
+/// many equations it holds for them.  The difference is the number of coded
+/// packets it still needs, so exactly those are sent, on top of a proactive
+/// rate of `margin × loss` that avoids the round trip in the common case.
+///
+/// Repair needs the symbols to be in the window when feedback arrives: the
+/// window has to hold more than one round trip's worth of symbols.
+#[derive(Debug, Clone)]
+pub struct HybridFecRate {
+    margin: f64,
+    min_rate: f64,
+    max_rate: f64,
+    rate: f64,
+    acc: f64,
+    /// Repair packets still to be sent.
+    pending: usize,
+    /// Repair packets sent, as `(next source ID at the time, count)`, that the
+    /// receiver's feedback does not reflect yet.
+    in_flight: VecDeque<(SourceSymbolId, usize)>,
+}
+
+impl HybridFecRate {
+    /// Repair packets sent along with one source packet.  Spreading them out
+    /// keeps one loss burst from taking all of them.
+    const REPAIR_PER_SOURCE: usize = 2;
+
+    /// `margin` scales the measured loss rate to the proactive rate, which is
+    /// kept within `min_rate..=max_rate` coded packets per source packet.
+    /// Repair packets come on top.
+    ///
+    /// # Panics
+    /// If `min_rate` is greater than `max_rate`, or either is NaN.
+    pub fn new(margin: f64, min_rate: f64, max_rate: f64) -> Self {
+        assert!(min_rate <= max_rate, "min_rate must not exceed max_rate");
+        Self {
+            margin,
+            min_rate,
+            max_rate,
+            rate: min_rate,
+            acc: 0.0,
+            pending: 0,
+            in_flight: VecDeque::new(),
+        }
+    }
+}
+
+impl FecRateController for HybridFecRate {
+    fn coded_packets_to_generate(&mut self, state: EncoderState<'_>) -> usize {
+        self.acc += self.rate;
+        let proactive = self.acc as usize;
+        self.acc -= proactive as f64;
+
+        let repair = self.pending.min(Self::REPAIR_PER_SOURCE);
+        if repair > 0 {
+            self.pending -= repair;
+            self.in_flight.push_back((state.next_source_id, repair));
+        }
+        proactive + repair
+    }
+
+    fn on_feedback(
+        &mut self,
+        state: EncoderState<'_>,
+        loss_rate: f64,
+        nb_missing: u32,
+        nb_unused: u32,
+    ) {
+        self.rate = (loss_rate * self.margin).clamp(self.min_rate, self.max_rate);
+
+        while self
+            .in_flight
+            .front()
+            .is_some_and(|&(id, _)| id <= state.receiver_high_id)
+        {
+            self.in_flight.pop_front();
+        }
+        let in_flight: usize = self.in_flight.iter().map(|&(_, n)| n).sum();
+
+        // No more than the window can be repaired, whatever the peer claims.
+        let deficit = nb_missing.saturating_sub(nb_unused) as usize;
+        let deficit = deficit.min(state.window_size);
+        self.pending = deficit.saturating_sub(in_flight);
+    }
+}
+
 // ── FeedbackPolicy implementations ───────────────────────────────────────
 
 /// Emit one feedback packet every `period` received packets.
@@ -259,6 +346,7 @@ mod tests {
             window_capacity: 256,
             next_source_id: 10,
             next_coded_id: 3,
+            receiver_high_id: 0,
             loss_rate: 0.0,
             window_ids: &[],
         }
@@ -328,5 +416,49 @@ mod tests {
         assert!(to_remove.contains(&10)); // acked by both
         assert!(!to_remove.contains(&11)); // only receiver 1
         assert!(!to_remove.contains(&12)); // neither
+    }
+
+    fn drain(ctrl: &mut HybridFecRate, state: EncoderState<'_>) -> usize {
+        (0..100)
+            .map(|_| ctrl.coded_packets_to_generate(state))
+            .sum()
+    }
+
+    #[test]
+    fn hybrid_repairs_the_deficit_once() {
+        let mut ctrl = HybridFecRate::new(0.0, 0.0, 1.0);
+        let state = dummy_state();
+        ctrl.on_feedback(state, 0.1, 4, 1);
+        assert_eq!(ctrl.coded_packets_to_generate(state), 2);
+        assert_eq!(drain(&mut ctrl, state), 1);
+
+        // The receiver has not seen anything sent since: do not repeat.
+        ctrl.on_feedback(state, 0.1, 4, 1);
+        assert_eq!(drain(&mut ctrl, state), 0);
+
+        // It has now, and is still missing the same: the repair was lost.
+        let later = EncoderState {
+            receiver_high_id: 10,
+            ..state
+        };
+        ctrl.on_feedback(later, 0.1, 4, 1);
+        assert_eq!(drain(&mut ctrl, later), 3);
+    }
+
+    #[test]
+    fn hybrid_repair_is_bounded_by_the_window() {
+        let mut ctrl = HybridFecRate::new(0.0, 0.0, 1.0);
+        ctrl.on_feedback(dummy_state(), 0.0, u32::MAX, 0);
+        assert_eq!(drain(&mut ctrl, dummy_state()), 4);
+    }
+
+    #[test]
+    fn hybrid_proactive_rate_follows_loss_within_limits() {
+        let mut ctrl = HybridFecRate::new(2.0, 0.1, 0.5);
+        assert_eq!(drain(&mut ctrl, dummy_state()), 9); // 0.1, rounded down
+        for (loss, rate) in [(0.125, 0.25), (0.9, 0.5), (0.0, 0.1)] {
+            ctrl.on_feedback(dummy_state(), loss, 0, 0);
+            assert_eq!(ctrl.rate, rate);
+        }
     }
 }

@@ -72,6 +72,8 @@ where
     generation: u8,
     /// Loss rate from the latest feedback packet.
     loss_rate: f64,
+    /// Highest source ID covered by the latest feedback packet.
+    receiver_high_id: SourceSymbolId,
     ack_state: ReceiverAckState,
     window_policy: W,
     cc: C,
@@ -102,6 +104,7 @@ where
             coded_ids_used: 0,
             generation: 0,
             loss_rate: 0.0,
+            receiver_high_id: 0,
             ack_state: ReceiverAckState::default(),
             window_policy,
             cc,
@@ -158,6 +161,7 @@ where
             &self.window,
             &ids,
             self.next_coded_id,
+            self.receiver_high_id,
             self.loss_rate,
         );
         let n_coded = self.fec.coded_packets_to_generate(state);
@@ -418,8 +422,19 @@ where
         let nb_unused = pkt.nb_not_used_coded;
 
         self.loss_rate = loss;
+        self.receiver_high_id = pkt
+            .acked_ids()
+            .last()
+            .unwrap_or(pkt.first_src_id.saturating_sub(1));
         let ids = self.window.id_slice();
-        let state = make_state(&self.config, &self.window, &ids, self.next_coded_id, loss);
+        let state = make_state(
+            &self.config,
+            &self.window,
+            &ids,
+            self.next_coded_id,
+            self.receiver_high_id,
+            loss,
+        );
         self.fec.on_feedback(state, loss, nb_miss, nb_unused);
         if !pkt.cci.is_empty() {
             self.cc.process_cci(&pkt.cci);
@@ -509,6 +524,7 @@ fn make_state<'a>(
     window: &EncodingWindow,
     window_ids: &'a [SourceSymbolId],
     next_coded_id: u32,
+    receiver_high_id: SourceSymbolId,
     loss_rate: f64,
 ) -> EncoderState<'a> {
     EncoderState {
@@ -516,6 +532,7 @@ fn make_state<'a>(
         window_capacity: config.window_capacity,
         next_source_id: window.next_id,
         next_coded_id,
+        receiver_high_id,
         loss_rate,
         window_ids,
     }

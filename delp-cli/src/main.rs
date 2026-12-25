@@ -119,6 +119,13 @@ enum Command {
         /// FEC redundancy ratio numer:denom.
         #[arg(long, default_value = "1:4")]
         fec: String,
+        /// Adapt the redundancy to feedback instead of using --fec.  The value
+        /// scales the measured loss rate to the proactive redundancy.
+        #[arg(long, value_name = "MARGIN", conflicts_with = "fec")]
+        hybrid: Option<f64>,
+        /// Packets received per feedback packet sent.
+        #[arg(long, default_value = "16")]
+        feedback_every: u32,
         /// Average packet loss rate.
         #[arg(long, default_value = "0.05")]
         loss: f64,
@@ -223,6 +230,8 @@ async fn main() -> anyhow::Result<()> {
             runs,
             window,
             fec,
+            hybrid,
+            feedback_every,
             loss,
             burst,
             interval_ms,
@@ -235,7 +244,14 @@ async fn main() -> anyhow::Result<()> {
             let sc = sim::Scenario {
                 symbols,
                 window,
-                fec: parse_fec_ratio(&fec)?,
+                rate: match hybrid {
+                    Some(margin) => sim::Rate::Hybrid(margin),
+                    None => {
+                        let (n, d) = parse_fec_ratio(&fec)?;
+                        sim::Rate::Fixed(n, d)
+                    }
+                },
+                feedback_every,
                 loss,
                 burst: burst.unwrap_or_else(|| sim::independent_burst(loss)),
                 interval_us: us(interval_ms),

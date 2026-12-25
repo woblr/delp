@@ -11,17 +11,29 @@ use std::collections::BinaryHeap;
 use anyhow::ensure;
 use bytes::Bytes;
 
-use delp::codec::{DecoderEvent, DefaultDecoder, DefaultEncoder, EncoderOutput};
+use delp::codec::{DecoderEvent, DefaultDecoder, Encoder, EncoderOutput};
 use delp::config::{BackpressureMode, DecoderConfig, EncoderConfig, MatrixStrategy};
+use delp::policy::FecRateController;
 use delp::wire::DelpPacket;
+use delp::{AnyAckPolicy, ConstantFecRate, HybridFecRate, NoCongestionControl};
 
 const SYMBOL_SIZE: usize = 32;
+
+#[derive(Clone, Copy, Debug)]
+pub enum Rate {
+    /// Coded packets per source packets.
+    Fixed(usize, usize),
+    /// [`HybridFecRate`] with this margin.
+    Hybrid(f64),
+}
 
 #[derive(Clone, Debug)]
 pub struct Scenario {
     pub symbols: u32,
     pub window: usize,
-    pub fec: (usize, usize),
+    pub rate: Rate,
+    /// Packets the receiver takes in per feedback packet it sends.
+    pub feedback_every: u32,
     /// Average fraction of packets lost, in both directions.
     pub loss: f64,
     /// Mean number of consecutive packets lost.
@@ -144,6 +156,17 @@ pub fn independent_burst(loss: f64) -> f64 {
 }
 
 pub fn simulate(sc: &Scenario, strategy: MatrixStrategy) -> anyhow::Result<Report> {
+    match sc.rate {
+        Rate::Fixed(n, d) => simulate_with(sc, strategy, ConstantFecRate::new(n, d)),
+        Rate::Hybrid(margin) => simulate_with(sc, strategy, HybridFecRate::new(margin, 0.02, 1.0)),
+    }
+}
+
+fn simulate_with<F: FecRateController>(
+    sc: &Scenario,
+    strategy: MatrixStrategy,
+    rate: F,
+) -> anyhow::Result<Report> {
     ensure!((0.0..1.0).contains(&sc.loss), "--loss must be in 0.0..1.0");
     ensure!(
         sc.burst >= 1.0 && sc.loss / (1.0 - sc.loss) <= sc.burst,
@@ -152,15 +175,21 @@ pub fn simulate(sc: &Scenario, strategy: MatrixStrategy) -> anyhow::Result<Repor
         sc.loss
     );
 
-    let mut enc = DefaultEncoder::with_defaults(
+    let mut enc = Encoder::new(
         EncoderConfig::builder(SYMBOL_SIZE)
             .window_capacity(sc.window)
-            .fec_rate(sc.fec.0, sc.fec.1)
             .matrix_strategy(strategy)
             .backpressure(BackpressureMode::EvictOldest)
             .build()?,
+        AnyAckPolicy,
+        NoCongestionControl,
+        rate,
     );
-    let mut dec = DefaultDecoder::with_defaults(DecoderConfig::builder(SYMBOL_SIZE).build()?);
+    let mut dec = DefaultDecoder::with_defaults(
+        DecoderConfig::builder(SYMBOL_SIZE)
+            .feedback_every(sc.feedback_every)
+            .build()?,
+    );
     let mut forward = Channel::new(sc, sc.seed);
     let mut reverse = Channel::new(sc, !sc.seed);
 
@@ -250,11 +279,10 @@ pub fn simulate_many(sc: &Scenario, strategy: MatrixStrategy, runs: u64) -> anyh
 pub fn run(sc: &Scenario, strategies: &[crate::Strategy], runs: u64) -> anyhow::Result<()> {
     println!("delp sim");
     println!(
-        "  symbols={}×{runs} window={} fec={}:{} loss={:.1}% burst={:.2} interval={}ms delay={}ms jitter={}ms\n",
+        "  symbols={}×{runs} window={} rate={:?} loss={:.1}% burst={:.2} interval={}ms delay={}ms jitter={}ms\n",
         sc.symbols,
         sc.window,
-        sc.fec.0,
-        sc.fec.1,
+        sc.rate,
         sc.loss * 100.0,
         sc.burst,
         sc.interval_us as f64 / 1000.0,
@@ -286,7 +314,8 @@ mod tests {
         Scenario {
             symbols: 3000,
             window: 32,
-            fec: (1, 2),
+            rate: Rate::Fixed(1, 2),
+            feedback_every: 16,
             loss: 0.1,
             burst: 4.0,
             interval_us: 1000,
@@ -330,10 +359,33 @@ mod tests {
         assert_eq!(a.undelivered, b.undelivered);
     }
 
+    /// The hybrid controller must beat a fixed rate that costs more.
+    #[test]
+    fn hybrid_rate_beats_a_costlier_fixed_rate() {
+        let fixed = Scenario {
+            symbols: 10_000,
+            window: 128,
+            loss: 0.05,
+            burst: 5.0,
+            rate: Rate::Fixed(1, 7),
+            feedback_every: 4,
+            ..scenario()
+        };
+        let hybrid = Scenario {
+            rate: Rate::Hybrid(1.5),
+            ..fixed.clone()
+        };
+        let f = simulate_many(&fixed, MatrixStrategy::Vandermonde, 5).unwrap();
+        let h = simulate_many(&hybrid, MatrixStrategy::Vandermonde, 5).unwrap();
+        assert!(h.overhead() < f.overhead());
+        assert!(h.residual_loss() <= f.residual_loss());
+        assert!(h.latency_ms(0.99) < f.latency_ms(0.99) / 2.0);
+    }
+
     #[test]
     fn redundancy_reduces_residual_loss() {
         let none = Scenario {
-            fec: (0, 1),
+            rate: Rate::Fixed(0, 1),
             ..scenario()
         };
         let without = simulate(&none, MatrixStrategy::Vandermonde).unwrap();
