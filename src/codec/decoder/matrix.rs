@@ -345,7 +345,13 @@ impl DecodingMatrix {
         }
 
         if self.rows.len() >= self.max_rows {
-            self.rows.pop_first();
+            // Keep the equations for the oldest symbols: those hold up delivery
+            // and the encoder's window, and the newest are the easiest to get
+            // again.
+            match self.rows.last_key_value() {
+                Some((&newest, _)) if newest > pivot_id => self.rows.pop_last(),
+                _ => return Ok(()),
+            };
         }
         for existing in self.rows.values_mut() {
             let c = existing.coefs.get(pivot_id);

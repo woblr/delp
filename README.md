@@ -61,7 +61,7 @@ Most useful flags:
 | Flag | Effect |
 |---|---|
 | `--symbol-size N` | Bytes per FEC symbol (default 1024). |
-| `--window N` | Symbols in flight, at most 2040 (default 1024), or 128 with Cauchy. |
+| `--window N` | Symbols in flight, at most 2040, or 128 with Cauchy (default 128). There is no congestion control yet: a large window is fast on long links, but a transfer may not finish if the bottleneck cannot queue that much. |
 | `--fec N:D` | Fixed redundancy ratio, `1:1` = one coded packet per source packet (default: adapt to the loss). |
 | `--strategy {vandermonde,cauchy}` | Coefficient strategy. |
 | `--altc {none,recent,per-receiver}` | Adaptive subset coding (see below). |
