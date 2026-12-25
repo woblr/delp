@@ -4,7 +4,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 
 ## Next
 
-1. **Measure CI against `delp sim`.** Fail when residual loss in a few fixed scenarios gets worse.
+1. **Measure CI against `delp sim`.** Fail when residual loss in a few fixed scenarios gets worse. CI already sends a file through an emulated 10 Mbit/s bottleneck (`slow_link_is_not_flooded`).
 2. **Make `HybridFecRate` easy to pick in `SessionBuilder`.** The CLI uses it, but library users need `Encoder::new`, and `Decoder::new` for `LossAwareFeedbackPolicy`. Decide whether it should be the default, and size the proactive rate by burst length as well as loss.
 3. **Deadline-aware delivery.** `late_recovery` is on or off; real-time media wants "wait at most N ms".
 4. **Congestion control for library users.** `delp send` has it (`delp-cli/src/pace.rs`), but the `CongestionControl` trait has no notion of time, so the async transport cannot use it. It also has not been tested for fairness against TCP or other flows, or on a real network.
