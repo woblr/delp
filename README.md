@@ -100,6 +100,7 @@ Library:
 - `HybridFecRate`: redundancy sized by the measured loss, plus repair for what the receiver reports missing, with an allowance for repair packets that get lost too. Use it with a window that covers more than one round trip.
 - `LossAwareFeedbackPolicy`: feedback as soon as symbols go missing and often until they are recovered, rarely otherwise. `SessionBuilder::build_adaptive` sets up an async session with both.
 - `FecSender::flush`: repairs the end of a stream, which no further packets would, until the receiver has acknowledged everything or a time limit passes. Closing a `SinkSender` does the same.
+- `FecSender::pacing`: congestion control for the async transport. Measures the link's bandwidth and round-trip time and sends no faster than it can take. Off by default. `Pacer` does the same for applications with their own I/O.
 - Multi-receiver ACK tracking with cumulative + selective acknowledgment encoding.
 - Optional async UDP transport built on `tokio::net::UdpSocket`, with `Stream` and `Sink` impls.
 - Backpressure flow control — the encoder can return `WindowFull` to the caller instead of evicting unacknowledged symbols.
@@ -133,6 +134,7 @@ Encoding is dominated by the SIMD multiply-accumulate and scales with the window
 - A 1 200-packet Cauchy session that crosses the per-cycle boundary.
 - ALTC subset-coding integration tests.
 - The end of a stream over a link that loses packets both ways.
+- Async sessions over an emulated link that is slower than the sender.
 - File transfers with the real `delp` binary.
 
 Fuzz targets for the parsers, the decoder and the encoder live in `fuzz/` and need a nightly toolchain and [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz):

@@ -36,9 +36,9 @@ use delp::codec::encoder::{Encoder, EncoderOutput};
 use delp::config::{BackpressureMode, EncoderConfig, MAX_WINDOW};
 use delp::policy::defaults::{AnyAckPolicy, ConstantFecRate, HybridFecRate, NoCongestionControl};
 use delp::policy::{FecRateController, ReceiverId};
+use delp::transport::Pacer;
 use delp::wire::FeedbackPacket;
 
-use crate::pace::Pacer;
 use crate::{AltcMode, Strategy};
 
 pub struct Config {
@@ -425,7 +425,7 @@ async fn run_with<F: FecRateController>(cfg: Config, rate: F) -> anyhow::Result<
         loss_rate: cfg.loss_rate,
         rng: seed,
         sent_at: BTreeMap::new(),
-        pacer: Pacer::new(started),
+        pacer: Pacer::new(started, crate::recv::FEEDBACK_DELAY),
         settled: 0,
         first_missing: 0,
         last_send: started,

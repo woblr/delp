@@ -1,4 +1,4 @@
-//! Congestion control for `delp send`, after the ideas of BBR.
+//! Congestion control by pacing, after the ideas of BBR.
 //!
 //! Loss says little about congestion when the point of the code is to live with
 //! loss.  So this measures how fast packets arrive at the receiver and how
@@ -11,8 +11,6 @@
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
-
-use crate::recv::FEEDBACK_DELAY;
 
 /// How fast to probe for bandwidth at the start.
 const STARTUP_GAIN: f64 = 2.0;
@@ -47,7 +45,16 @@ enum Phase {
     },
 }
 
+/// Decides when the next packet may be sent.
+///
+/// [`FecSender::pacing`](super::FecSender::pacing) does all of this by itself.
+/// Use a `Pacer` directly when you drive an [`Encoder`](crate::Encoder) with
+/// your own I/O: send when [`next_send`](Self::next_send) has passed and fewer
+/// than [`max_in_flight`](Self::max_in_flight) packets are on their way, and
+/// report every packet sent and every feedback packet received.
 pub struct Pacer {
+    /// How long the receiver may hold back a report.
+    report_delay: Duration,
     phase: Phase,
     phase_since: Instant,
     /// `(time, packets delivered, packets due by then)`, the first at least a
@@ -67,8 +74,12 @@ pub struct Pacer {
 }
 
 impl Pacer {
-    pub fn new(now: Instant) -> Self {
+    /// `report_delay` is how long the receiver usually waits at most after a
+    /// packet before it sends feedback.  Queueing for less time than that goes
+    /// unnoticed.
+    pub fn new(now: Instant, report_delay: Duration) -> Self {
         Self {
+            report_delay,
             phase: Phase::Startup {
                 best: 0.0,
                 stalled: 0,
@@ -85,10 +96,11 @@ impl Pacer {
         }
     }
 
+    /// Shortest round trip in the last ten seconds.
     pub fn min_rtt(&self) -> Option<Duration> {
         self.min_rtt.map(|(_, rtt)| rtt)
     }
-    /// Includes time spent in queues.
+    /// Average round trip, including time spent in queues.
     pub fn smoothed_rtt(&self) -> Option<Duration> {
         self.smoothed_rtt
     }
@@ -124,6 +136,7 @@ impl Pacer {
         self.next_send
     }
 
+    /// A packet is being sent.
     pub fn on_send(&mut self, now: Instant) {
         let Some(bandwidth) = self.bandwidth() else {
             return;
@@ -133,7 +146,9 @@ impl Pacer {
         self.next_send = self.next_send.max(earliest) + gap;
     }
 
-    /// `delivered` counts all packets the receiver got so far, modulo 2³².
+    /// `delivered` counts all packets the receiver got so far, modulo 2³².  The
+    /// decoder puts it into the feedback as 4 big-endian bytes of CCI.
+    ///
     /// `rtt` is the age of the newest packet this feedback confirms, `due`
     /// the number of packets sent up to and including that one, and `sent` the
     /// number of all packets sent.
@@ -200,7 +215,7 @@ impl Pacer {
         // The receiver may hold back a report for a while, and does so more
         // often the slower the sender is.  Taking that for a queue would keep
         // the sender slow.
-        let slack = (FEEDBACK_DELAY + CATCH_UP).max(min_rtt / 8);
+        let slack = (self.report_delay + CATCH_UP).max(min_rtt / 8);
         self.recent_rtts
             .iter()
             .min()
@@ -271,7 +286,7 @@ mod tests {
         let t0 = Instant::now();
         let step = Duration::from_micros(100);
         let rtt = Duration::from_millis(rtt_ms);
-        let mut pacer = Pacer::new(t0);
+        let mut pacer = Pacer::new(t0, Duration::from_millis(5));
         let mut free_at = t0;
         let mut arrivals: VecDeque<(Instant, Instant, u64)> = VecDeque::new();
         let (mut sent, mut confirmed, mut received) = (0u64, 0u64, 0u32);

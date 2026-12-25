@@ -74,6 +74,12 @@ where
         }
     }
 
+    /// See [`FecSender::pacing`].
+    pub fn pacing(mut self, on: bool) -> Self {
+        self.sender = self.sender.pacing(on);
+        self
+    }
+
     // ── Split ─────────────────────────────────────────────────────────────
 
     /// Consume the session and return independent sender and receiver halves.

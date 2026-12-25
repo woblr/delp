@@ -5,7 +5,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 ## Next
 
 1. **Size the proactive rate by burst length as well as loss.** The receiver knows the burst lengths but feedback does not carry them, so this needs a place in the wire format or an estimate from the selective acknowledgments.
-2. **Congestion control for library users.** `delp send` has it (`delp-cli/src/pace.rs`), but the `CongestionControl` trait has no notion of time, so the async transport cannot use it. It also has not been tested for fairness against TCP or other flows, or on a real network.
+2. **Fairness of the pacing.** `delp send` and `FecSender::pacing` have only been tested alone on emulated links, not next to TCP or other flows, nor on a real network. That has to come before turning pacing on by default.
 3. **GF(2⁴) over long distances.** Its Vandermonde coefficients repeat every 15 IDs, so symbols that far apart cannot be told apart by packets that cover both. GF(2⁸) avoids this by choosing which symbols share a packet; with 15 per packet that costs too much. Seeded random coefficients may be the answer here.
 4. **Session handshake, variable-length payloads.** Both ends must be configured identically today.
 5. **Packet authentication**, using an established crate.
@@ -32,6 +32,16 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 
   Without a deadline there is nothing to gain in residual loss. `delp send` does without the allowance: at 30 % loss it cost 43 % more coded packets and made a 20 MB file no faster.
 - `SessionBuilder::build_adaptive`, for `HybridFecRate` and `LossAwareFeedbackPolicy` without assembling the encoder and decoder by hand. `build` keeps its constant rate: the adaptive one depends on the application processing feedback while it sends.
+- `FecSender::pacing`: the congestion control of `delp send` for the async transport. 3 s worth of 1000-byte symbols through a `SinkSender` with `HybridFecRate`; time, and packets dropped by the link's queue:
+
+  | Link, window | Without | With pacing |
+  |---|---|---|
+  | 1200 packets/s, 50 ms RTT, queue 64, window 128 | 3.4 s, 22 % | 3.2 s, 0 % |
+  | same, queue 16 | 5.4 s, 50 % | 3.6 s, 9 % |
+  | same, queue 16, 10 % loss each way | 9.1 s, 50 % | 4.2 s, 9 % |
+  | same, queue 64, window 1024 | stalls | 3.2 s, 2 % |
+  | 6000 packets/s, 50 ms RTT, queue 300, window 1024 | stalls | 3.4 s, 1 % |
+  | 250 packets/s, 50 ms RTT, queue 32, window 128 | 3.5 s, 71 % | 3.5 s, 9 % |
 - `FecSender::flush` repairs the end of a stream, and `FecReceiver` answers a coded packet within 10 ms even if the feedback policy stays silent. 1500 streams each with `build_adaptive`, one symbol per ms, over an emulated 25 ms one-way delay with the loss below in both directions (500 streams for "no repair"). "Loop" is `send_coded` every 20 ms until the window is empty, which was the only way before. Latency is from the last `send_source` to the delivery of the last symbol:
 
   | Loss, burst, symbols | Incomplete, no repair | p99, loop | p99, `flush` | Packets, loop | Packets, `flush` |
