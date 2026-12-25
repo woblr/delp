@@ -227,6 +227,9 @@ pub struct HybridFecRate {
     min_rate: f64,
     max_rate: f64,
     allowance: bool,
+    /// Coded packets per source packet at most, and how many of them may be sent
+    /// right now.
+    max_overhead: Option<(f64, f64)>,
     rate: f64,
     acc: f64,
     /// Repair packets still to be sent.
@@ -245,6 +248,9 @@ impl HybridFecRate {
     const MAX_REPAIR_PER_SOURCE: usize = 8;
     /// Repair packets sent at most for each one needed.
     const MAX_REPAIR_FACTOR: usize = 4;
+    /// Coded packets that [`Self::max_overhead`] lets through at once if few were
+    /// needed before.  Enough for a loss burst.
+    const OVERHEAD_BURST: f64 = 32.0;
 
     /// `margin` scales the measured loss rate to the proactive rate, which is
     /// kept within `min_rate..=max_rate` coded packets per source packet.
@@ -259,6 +265,7 @@ impl HybridFecRate {
             min_rate,
             max_rate,
             allowance: true,
+            max_overhead: None,
             rate: min_rate,
             acc: 0.0,
             pending: 0,
@@ -273,6 +280,23 @@ impl HybridFecRate {
     /// transfer: what is still missing is then repaired a round trip later.
     pub fn repair_allowance(mut self, on: bool) -> Self {
         self.allowance = on;
+        self
+    }
+
+    /// Send at most `limit` coded packets per source packet on average, repair
+    /// included (default: no limit).
+    ///
+    /// Losses caused by the sender itself, because a link is full, look like any
+    /// others.  Repairing them makes them worse, up to several times as many
+    /// packets as the data takes.  Set this unless something else keeps the sender
+    /// from exceeding the link's capacity, such as pacing.  Loss of a fraction `p`
+    /// takes more than `p / (1 - p)`.
+    ///
+    /// # Panics
+    /// If `limit` is negative or NaN.
+    pub fn max_overhead(mut self, limit: f64) -> Self {
+        assert!(limit >= 0.0, "the limit must not be negative");
+        self.max_overhead = Some((limit, Self::OVERHEAD_BURST));
         self
     }
 
@@ -302,17 +326,27 @@ impl Default for HybridFecRate {
 impl FecRateController for HybridFecRate {
     fn coded_packets_to_generate(&mut self, state: EncoderState<'_>) -> usize {
         self.acc += self.rate;
-        let proactive = self.acc as usize;
+        let mut proactive = self.acc as usize;
         self.acc -= proactive as f64;
+
+        let mut allowed = usize::MAX;
+        if let Some((limit, budget)) = &mut self.max_overhead {
+            *budget = (*budget + *limit).min(Self::OVERHEAD_BURST);
+            allowed = *budget as usize;
+        }
+        proactive = proactive.min(allowed);
 
         let share = self
             .pending
             .div_ceil(2)
             .clamp(Self::MIN_REPAIR_PER_SOURCE, Self::MAX_REPAIR_PER_SOURCE);
-        let repair = self.pending.min(share);
+        let repair = self.pending.min(share).min(allowed - proactive);
         if repair > 0 {
             self.pending -= repair;
             self.in_flight.push_back((state.next_source_id, repair));
+        }
+        if let Some((_, budget)) = &mut self.max_overhead {
+            *budget -= (proactive + repair) as f64;
         }
         proactive + repair
     }
@@ -598,6 +632,36 @@ mod tests {
             .map(|_| ctrl.coded_packets_to_generate(state))
             .collect();
         assert_eq!(sent, [8, 8, 7, 4, 2, 1, 0, 0]);
+    }
+
+    /// A burst is repaired at once, but not one after the other.
+    #[test]
+    fn hybrid_overhead_can_be_limited() {
+        let state = EncoderState {
+            window_size: 100,
+            ..dummy_state()
+        };
+        let mut sent = [0; 2];
+        for (sent, ctrl) in sent.iter_mut().zip([
+            HybridFecRate::new(1.25, 0.02, 1.0),
+            HybridFecRate::new(1.25, 0.02, 1.0).max_overhead(0.5),
+        ]) {
+            let mut ctrl = ctrl;
+            for i in 0..1000 {
+                let state = EncoderState {
+                    receiver_high_id: i,
+                    next_source_id: i,
+                    ..state
+                };
+                ctrl.on_feedback(state, 0.6, 20, 0);
+                *sent += ctrl.coded_packets_to_generate(state);
+                if i == 3 {
+                    assert!(*sent > 20, "{sent}");
+                }
+            }
+        }
+        assert!(sent[0] > 5000, "{sent:?}");
+        assert!((500..=532).contains(&sent[1]), "{sent:?}");
     }
 
     #[test]

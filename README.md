@@ -12,7 +12,7 @@ Links where retransmission is too expensive to wait out: real-time video and aud
 
 The library compiles, runs, and passes its full test suite (codec round trips, wire format, SIMD kernels, property tests, hostile-input tests, stress tests, async transport, long-session Cauchy, and CLI transfers). CI runs format, clippy with warnings denied, the tests on x86-64 and aarch64 Linux, `no_std` builds, builds on Rust 1.85 (the MSRV) and 1.90, `cargo audit`, a short run of each fuzz target, and a documentation build.
 
-By default packets are neither encrypted nor authenticated. A malformed datagram is dropped, but someone who can forge valid ones can inject data or make the receiver skip ahead. If that matters, give both ends of a session a shared key (`SessionBuilder::key`, feature `secure`) or run delp inside an authenticated channel. `delp send` and `delp recv` encrypt with `--key-file`. The code has not been audited by anyone other than the author. The public API is not yet stable; expect breaking changes.
+By default packets are neither encrypted nor authenticated. A malformed datagram is dropped, but someone who can forge valid ones can inject data or make the receiver skip ahead. If that matters, give both ends of a session a shared key (`SessionBuilder::key`, feature `secure`) or run delp inside an authenticated channel. `delp send` and `delp recv` encrypt with `--key-file`, and `delp tunnel` always does. The code has not been audited by anyone other than the author. The public API is not yet stable; expect breaking changes.
 
 ## Install
 
@@ -76,6 +76,16 @@ Most useful flags:
 | `--timeout-secs N` | Give up after N seconds without a sign of the receiver (default 10). |
 | `--key-file FILE` | Encrypt with the key in this file; `delp recv` needs it too. |
 
+**UDP tunnel.** Lets programs that know nothing of delp, such as games, calls or a VPN, use it over a lossy link. One end runs near the service, the other near the programs, which send to that end instead of to the service:
+
+    delp keygen delp.key      # then copy it to the other end over a channel you trust
+    delp tunnel serve --bind 0.0.0.0:9000 --forward 127.0.0.1:51820 --key-file delp.key
+    delp tunnel connect --listen 127.0.0.1:51820 --peer 192.0.2.1:9000 --key-file delp.key
+
+Datagrams keep their boundaries and arrive as soon as they are there, so not always in order. Several programs can use one tunnel; the service sees each at a port of its own. The serving end takes one other end at a time, from any address, as long as it has the key. Either end may be restarted: the other notices after `--timeout-secs` (default 10) and connects anew.
+
+A datagram of up to 1354 bytes takes one packet, longer ones several (`--symbol-size`, default 1360). Packets are usually up to 80 bytes longer than the symbols, so set the MTU of a VPN inside the tunnel accordingly. There is no congestion control: the programs have to take care of that, as they do without the tunnel. `--max-overhead` (default 0.5 repair packets per datagram) keeps the tunnel from flooding a full link with repair; raise it if the link loses more than a quarter of the packets even when it is not full.
+
 **Simulation.** Runs the codec over a simulated network with bursty loss (Gilbert-Elliott), delay and jitter, and reports residual loss, overhead and delivery latency. It uses virtual time and a seed, so results are reproducible.
 
     delp sim --loss 0.1 --burst 5 --fec 1:2 --window 64
@@ -112,10 +122,12 @@ Library:
 - Deadline-aware delivery: `DecoderConfig::max_wait` limits how long a symbol that has arrived is held back by a missing one, for real-time media with a fixed playout delay. `FecReceiver` keeps the time by itself; a `Decoder` used directly is told the time by the caller.
 - Unordered delivery: with `DecoderConfig::unordered` or `SessionBuilder::unordered`, each symbol or message is delivered as soon as it is there, so a lost one delays only itself. For datagrams, games and other data whose parts are useful on their own. The sender and the packets are the same as with ordered delivery, which is the default.
 - `HybridFecRate`: redundancy sized by the measured loss, plus repair for what the receiver reports missing, with an allowance for repair packets that get lost too. Use it with a window that covers more than one round trip.
+- `HybridFecRate::max_overhead` / `SessionBuilder::max_overhead`: a limit on that redundancy, for senders that may exceed what the link takes. Without one, and without pacing, they repair the losses that they cause and make them worse.
 - `LossAwareFeedbackPolicy`: feedback as soon as symbols go missing and often until they are recovered, rarely otherwise. `SessionBuilder::build_adaptive` sets up an async session with both.
 - `FecSender::flush`: repairs the end of a stream, which no further packets would, until the receiver has acknowledged everything or a time limit passes. Closing a `SinkSender` does the same.
 - `FecSender::pacing`: congestion control for the async transport. Measures the link's bandwidth and round-trip time and sends no faster than it can take. Off by default. `delp::pace::PacedPath` does the same for applications with their own I/O, also without the standard library. It is told the time as a `Duration`, as `Decoder` is.
 - `SessionBuilder::connect`: a handshake in which each end announces its symbol size, field and window, so that the two need not be configured alike. Repeated until both ends know that it worked. Not authenticated without a key.
+- `SessionBuilder::accept` (feature `secure`): the same for an end that does not know where the other one is, for example behind a NAT. Takes the first peer that has the key.
 - `SessionBuilder::key` (feature `secure`): encrypts and authenticates sessions set up with `connect`, using a 32-byte key both ends share. ChaCha20-Poly1305 with fresh keys for each session and direction (X25519 and HKDF-SHA256), and protection against repeated packets; 28 bytes per packet. The primitives come from the RustCrypto crates, the way they are combined is delp's own and has not been reviewed. Whoever gets the key can pose as either end from then on, but cannot decrypt sessions recorded earlier (forward secrecy).
 - `SecureSocket` (feature `secure`): the same protection for applications with their own protocol, as datagrams between two ends of which one may wait to be called.
 - `FecSender::send_message` / `FecReceiver::recv_message`: messages of any length (up to 16 MiB by default) on top of the fixed-size symbols, at a cost of two bytes per symbol plus padding, which `trim` keeps off the network. A symbol that is lost for good costs only the message it belongs to. `delp::message` offers the same without the transport.
@@ -209,7 +221,7 @@ Encoding is dominated by the SIMD multiply-accumulate and scales with the window
 - The session handshake: different parameters at either end, 40 % loss, strangers, and a peer that starts over.
 - Messages of any length over lossy sessions, with and without symbols that are lost for good.
 - Sessions with a key against someone in between who drops, damages, repeats, reflects and forges packets, or replays a recorded session.
-- File transfers with the real `delp` binary.
+- File transfers and tunnels with the real `delp` binary, over links that lose packets.
 - The JavaScript interface, in Node.js (`cd delp-js && ./build.sh && node --test`), including that the SIMD code computes the same as the portable code.
 - The C interface, from C programs built with AddressSanitizer (needs a C and a C++ compiler).
 

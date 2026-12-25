@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use delp::config::Field;
 use delp::policy::defaults::{HybridFecRate, LossAwareFeedbackPolicy};
 use delp::policy::{AnyAckPolicy, NoCongestionControl};
 use delp::transport::session::SessionBuilder;
@@ -262,6 +263,59 @@ async fn a_key_without_a_handshake_is_an_error() {
             matches!(error, Some(TransportError::Io(e)) if e.kind() == ErrorKind::InvalidInput)
         );
     }
+}
+
+/// One end does not know where the other is, and the two are configured
+/// differently.  The link loses packets from the first one on.
+#[tokio::test(flavor = "multi_thread")]
+async fn accepts_a_session_from_an_unknown_address() {
+    let mut runs = Vec::new();
+    for seed in 1..=8u64 {
+        runs.push(tokio::spawn(async move {
+            let (a, b) = (free_addr(), free_addr());
+            let mut rng = seed;
+            let (link, _) = between(a, b, move |from_a, raw, _| {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                match (rng >> 33) % 4 {
+                    0 => vec![],
+                    _ => vec![(!from_a, raw.to_vec())],
+                }
+            })
+            .await;
+            let caller = async {
+                let session = builder().key(KEY).trim(true).connect(a, link, LIMIT).await;
+                exchange(session.unwrap(), 100).await
+            };
+            let called = async {
+                let builder = SessionBuilder::new()
+                    .symbol_size(333)
+                    .window_capacity(64)
+                    .field(Field::Gf2_4);
+                let session = builder.key(KEY).accept(b, LIMIT).await.unwrap();
+                assert_eq!(session.sender().remote(), link);
+                exchange(session, 100).await
+            };
+            tokio::join!(caller, called);
+        }));
+    }
+    for run in runs {
+        run.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn accepts_nobody_without_the_key() {
+    // Anyone could connect.
+    let result = builder().accept(free_addr(), SHORT).await;
+    assert!(matches!(result, Err(TransportError::Io(e)) if e.kind() == ErrorKind::InvalidInput));
+
+    let (a, b) = (free_addr(), free_addr());
+    let (one, other) = tokio::join!(
+        builder().key([1; 32]).connect(a, b, SHORT),
+        builder().key(KEY).accept(b, SHORT)
+    );
+    assert_refused(one, "no handshake");
+    assert_refused(other, "another key");
 }
 
 /// One end does not know the other beforehand.

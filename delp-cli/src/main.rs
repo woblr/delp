@@ -13,6 +13,7 @@ mod demo;
 mod recv;
 mod send;
 mod sim;
+mod tunnel;
 mod wire;
 
 #[derive(Parser)]
@@ -21,7 +22,8 @@ mod wire;
 delp is a pure-Rust forward-error-correction library.  This CLI exposes:
 
   send / recv      file transfer over UDP with simulated packet loss
-  keygen           key to encrypt transfers with
+  tunnel           carry other programs' UDP datagrams over a lossy link
+  keygen           key to encrypt transfers and tunnels with
   sim              recovery and latency over a simulated lossy network
   bench            encoder + decoder throughput (MB/s)
   demo altc        live wire-size proof of Adaptive Loss-Targeted Coding
@@ -123,6 +125,11 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         key_file: Option<PathBuf>,
     },
+    /// Carry the UDP datagrams of other programs over a lossy link, encrypted.
+    Tunnel {
+        #[command(subcommand)]
+        end: TunnelCmd,
+    },
     /// Write a new random key for `--key-file` to a file.
     Keygen {
         /// Must not exist yet.
@@ -217,6 +224,68 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum TunnelCmd {
+    /// The end near the programs: takes their datagrams and calls the other end.
+    Connect {
+        /// Where programs send to instead of to the service.
+        #[arg(long)]
+        listen: SocketAddr,
+        /// Address of the end that runs `delp tunnel serve`.
+        #[arg(long)]
+        peer: SocketAddr,
+        #[command(flatten)]
+        options: TunnelOptions,
+    },
+    /// The end near the service: waits for the other end, one at a time.
+    Serve {
+        /// Where the other end connects to.
+        #[arg(long)]
+        bind: SocketAddr,
+        /// Address of the service.
+        #[arg(long)]
+        forward: SocketAddr,
+        #[command(flatten)]
+        options: TunnelOptions,
+    },
+}
+
+#[derive(clap::Args)]
+struct TunnelOptions {
+    /// The key that both ends share.  See `delp keygen`.
+    #[arg(long, value_name = "FILE")]
+    key_file: PathBuf,
+    /// Datagrams of up to 6 bytes less than this take one packet, longer ones
+    /// several.  Packets are usually up to 80 bytes longer than this.
+    #[arg(long, default_value = "1360")]
+    symbol_size: usize,
+    /// Packets that can still be repaired.  Should cover several round trips, and
+    /// the moments in which a busy machine does not run the tunnel.
+    #[arg(long, default_value = "1024")]
+    window: usize,
+    /// Repair packets per datagram at most, on average.  Keeps the tunnel from
+    /// making things worse on a link that is full.  Raise it if the link loses
+    /// more than a quarter of the packets even when it is not.
+    #[arg(long, value_name = "RATIO", default_value = "0.5")]
+    max_overhead: f64,
+    /// Connect anew after this many seconds without a sign of the other end.
+    #[arg(long, default_value = "10")]
+    timeout_secs: u64,
+}
+
+impl TunnelOptions {
+    fn with(self, role: tunnel::Role) -> anyhow::Result<tunnel::Config> {
+        Ok(tunnel::Config {
+            role,
+            key: wire::read_key(&self.key_file)?,
+            symbol_size: self.symbol_size,
+            window: self.window,
+            max_overhead: self.max_overhead,
+            silence: Duration::from_secs(self.timeout_secs),
+        })
+    }
+}
+
+#[derive(Subcommand)]
 enum DemoCmd {
     /// Compare wire size and matrix-row weight: full-window vs ALTC.
     Altc {
@@ -290,6 +359,21 @@ async fn main() -> anyhow::Result<()> {
         } => {
             let key = key_file.as_deref().map(wire::read_key).transpose()?;
             recv::run(bind, output, Duration::from_secs(timeout_secs), key).await
+        }
+        Command::Tunnel { end } => {
+            let cfg = match end {
+                TunnelCmd::Connect {
+                    listen,
+                    peer,
+                    options,
+                } => options.with(tunnel::Role::Connect { listen, peer })?,
+                TunnelCmd::Serve {
+                    bind,
+                    forward,
+                    options,
+                } => options.with(tunnel::Role::Serve { bind, forward })?,
+            };
+            tunnel::run(cfg).await
         }
         Command::Keygen { file } => wire::write_key(&file),
         Command::Bench {
