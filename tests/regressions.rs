@@ -376,6 +376,7 @@ fn feedback_on_demand() {
     let fb = delp::wire::FeedbackPacket::parse(&d.feedback()).unwrap();
     assert_eq!((fb.first_src_id, fb.nb_missing_src), (1, 1));
     assert_eq!(fb.acked_ids().collect::<Vec<_>>(), [2]);
+    assert_eq!(fb.cci, 2u32.to_be_bytes(), "packets received");
 }
 
 /// Vandermonde coefficients repeat every 255 IDs.  Symbols that far apart must

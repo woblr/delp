@@ -7,7 +7,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 1. **Measure CI against `delp sim`.** Fail when residual loss in a few fixed scenarios gets worse.
 2. **Make `HybridFecRate` easy to pick in `SessionBuilder`.** The CLI uses it, but library users need `Encoder::new`, and `Decoder::new` for `LossAwareFeedbackPolicy`. Decide whether it should be the default, and size the proactive rate by burst length as well as loss.
 3. **Deadline-aware delivery.** `late_recovery` is on or off; real-time media wants "wait at most N ms".
-4. **Congestion control and pacing.** Only `NoCongestionControl` exists. With `--window 1024`, `delp send` floods a 10 Mbit/s link with a 64-packet queue and hardly makes progress.
+4. **Congestion control for library users.** `delp send` has it (`delp-cli/src/pace.rs`), but the `CongestionControl` trait has no notion of time, so the async transport cannot use it. It also has not been tested for fairness against TCP or other flows, or on a real network.
 5. **GF(2⁴) over long distances.** Its Vandermonde coefficients repeat every 15 IDs, so symbols that far apart cannot be told apart by packets that cover both. GF(2⁸) avoids this by choosing which symbols share a packet; with 15 per packet that costs too much. Seeded random coefficients may be the answer here.
 6. **Session handshake, variable-length payloads.** Both ends must be configured identically today.
 7. **Packet authentication**, using an established crate.
@@ -21,6 +21,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 - `HybridFecRate` and `LossAwareFeedbackPolicy`. Over a million symbols with 10 % loss in bursts of 5 and a window of 128: 0.005 % residual loss and a p99 latency of 153 ms at 22 % overhead, against 0.35 % and 626 ms for a fixed 1:5 at 20 %.
 - Flow control and repair in `delp send`. A transfer completes at any loss rate as long as some packets get through both ways. A 5 MB file at 40 % loss used to fail every time.
 - Windows of up to 2040 symbols, with no change to the wire format. A 5 MB file over a 200 ms round trip with 2 % loss takes 1.4 s instead of 8.7 s with `--window 1024`.
+- Congestion control in `delp send`. On an emulated 10 Mbit/s link with a 16-packet queue, packets dropped by the queue went from 55 % to 14 %, and a 3 MB file takes 3.1 s instead of 4.8 s. On 50 Mbit/s with a 50 ms round trip, link use went from 32 % to 78 %.
 
 ## Tried or considered, not worth it for now
 

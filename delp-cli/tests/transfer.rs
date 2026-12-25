@@ -131,3 +131,15 @@ fn lossy_transfer_with_a_wide_window() {
     let args = ["--window", "2040", "--loss-rate", "0.2"];
     assert_transfers("wide", 4_000_000, &args);
 }
+
+/// Loss alone must not make the sender slow down until it stops.
+#[test]
+fn extreme_loss_does_not_stall() {
+    let start = std::time::Instant::now();
+    assert_transfers(
+        "extreme",
+        500_000,
+        &["--loss-rate", "0.7", "--window", "128"],
+    );
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}

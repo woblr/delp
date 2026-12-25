@@ -33,11 +33,12 @@ use tokio::net::UdpSocket;
 use tokio::time::{sleep, timeout};
 
 use delp::codec::encoder::{Encoder, EncoderOutput};
-use delp::config::{BackpressureMode, EncoderConfig};
+use delp::config::{BackpressureMode, EncoderConfig, MAX_WINDOW};
 use delp::policy::defaults::{AnyAckPolicy, ConstantFecRate, HybridFecRate, NoCongestionControl};
 use delp::policy::{FecRateController, ReceiverId};
 use delp::wire::FeedbackPacket;
 
+use crate::pace::Pacer;
 use crate::{AltcMode, Strategy};
 
 pub struct Config {
@@ -118,10 +119,15 @@ struct Sender<F: FecRateController> {
     loss_rate: f64,
     rng: u64,
 
-    /// When each source symbol not known to have arrived was sent.
-    sent_at: BTreeMap<u32, Instant>,
-    /// Shortest time from sending a symbol to hearing of it.
-    min_rtt: Option<Duration>,
+    pacer: Pacer,
+    /// When each source symbol not known to have arrived was sent, and how many
+    /// packets had been sent by then.
+    sent_at: BTreeMap<u32, (Instant, u64)>,
+    /// How many packets had been sent when the newest one that the receiver
+    /// reacted to was.  All later ones may be in flight.
+    settled: u64,
+    /// Lowest symbol the receiver is missing.
+    first_missing: u32,
     last_send: Instant,
     last_repair: Instant,
     /// Last time the receiver was heard of, and whether it ever was.
@@ -145,7 +151,18 @@ impl<F: FecRateController> Sender<F> {
     }
 
     async fn send(&mut self, pkt: EncoderOutput) -> anyhow::Result<()> {
+        // Timers are too coarse to wait for less than a millisecond.
+        while let Some(wait) = self
+            .pacer
+            .next_send()
+            .checked_duration_since(Instant::now())
+            .filter(|wait| wait.as_millis() >= 1)
+        {
+            sleep(wait).await;
+            self.drain_feedback();
+        }
         self.last_send = Instant::now();
+        self.pacer.on_send(self.last_send);
         let (raw, count) = match pkt {
             EncoderOutput::Source(b) => (b, &mut self.sent_src),
             EncoderOutput::Coded(b) => (b, &mut self.sent_cod),
@@ -160,12 +177,20 @@ impl<F: FecRateController> Sender<F> {
     }
 
     async fn send_source(&mut self, data: Bytes) -> anyhow::Result<()> {
-        self.sent_at
-            .insert(self.encoder.next_source_id(), Instant::now());
+        let id = self.encoder.next_source_id();
         for pkt in self.encoder.submit_source(data)? {
+            let is_source = matches!(pkt, EncoderOutput::Source(_));
             self.send(pkt).await?;
+            if is_source {
+                self.sent_at.insert(id, (self.last_send, self.sent()));
+            }
         }
         Ok(())
+    }
+
+    /// Packets sent so far.
+    fn sent(&self) -> u64 {
+        self.sent_src + self.sent_cod
     }
 
     async fn send_repair(&mut self, count: usize) -> anyhow::Result<()> {
@@ -190,15 +215,40 @@ impl<F: FecRateController> Sender<F> {
         let now = Instant::now();
         self.last_heard = now;
         self.heard = true;
+        self.first_missing = self.first_missing.max(fb.first_src_id);
+        let mut rtt = None;
         let high = fb.acked_ids().last().or(fb.first_src_id.checked_sub(1));
         if let Some(high) = high {
-            if let Some(&at) = self.sent_at.get(&high) {
-                let rtt = now - at;
-                self.min_rtt = Some(self.min_rtt.map_or(rtt, |m| m.min(rtt)));
+            if let Some(&(at, sent)) = self.sent_at.get(&high) {
+                rtt = Some(now - at);
+                self.settled = self.settled.max(sent);
             }
             self.sent_at.retain(|&id, _| id > high);
         }
+        // With everything acknowledged, nothing in flight matters any more, and
+        // there is nothing left that would make the receiver report again.
+        if self.encoder.window_size() == 0 || now - self.last_send >= self.round_trip() {
+            self.settled = self.sent();
+        }
+        if let Ok(delivered) = fb.cci.as_slice().try_into() {
+            let sent = self.sent();
+            self.pacer
+                .on_feedback(now, u32::from_be_bytes(delivered), rtt, self.settled, sent);
+        }
         Some(fb)
+    }
+
+    /// Time until the effect of sending something shows.
+    fn round_trip(&self) -> Duration {
+        self.pacer.smoothed_rtt().unwrap_or(INITIAL_WAIT)
+    }
+
+    fn may_send(&self) -> bool {
+        // The receiver cannot acknowledge symbols too far from the first one it
+        // is missing.
+        let reach = self.encoder.next_source_id() - self.first_missing;
+        (reach as usize) < MAX_WINDOW
+            && ((self.sent() - self.settled) as f64) < self.pacer.max_in_flight()
     }
 
     /// Handle all feedback that has already arrived.
@@ -209,11 +259,14 @@ impl<F: FecRateController> Sender<F> {
         }
     }
 
-    /// Wait, repairing losses, until the window holds at most `max` symbols.
+    /// Wait, repairing losses, until the window holds at most `max` symbols and
+    /// the link can take more.
     async fn wait_for_window(&mut self, max: usize) -> anyhow::Result<()> {
         let mut buf = [0u8; 2048];
         let mut timeouts = 0u32;
-        while self.encoder.window_size() > max {
+        // Whether the next feedback is the answer to a probe.
+        let mut probed = false;
+        while self.encoder.window_size() > max || (max > 0 && !self.may_send()) {
             ensure!(
                 self.last_heard.elapsed() < self.silence,
                 "the receiver at {} {}",
@@ -226,18 +279,22 @@ impl<F: FecRateController> Sender<F> {
             );
 
             // Room for the receiver's own delay before it reports.
-            let wait = self.min_rtt.map_or(INITIAL_WAIT, |rtt| {
+            let wait = self.pacer.smoothed_rtt().map_or(INITIAL_WAIT, |rtt| {
                 rtt * 2 + 4 * crate::recv::FEEDBACK_DELAY
             });
             let wait = (wait * 2u32.pow(timeouts.min(4))).min(MAX_WAIT);
             let Ok(received) = timeout(wait, self.socket.recv_from(&mut buf)).await else {
-                timeouts += 1;
+                // Whatever was in flight has arrived or is lost.
+                self.settled = self.sent();
                 if !self.heard {
                     // It may have missed all START frames.
                     self.socket.send_to(&self.start_frame, self.dest).await?;
                 }
-                // Makes the receiver report what it is missing.
-                self.send_repair(1).await?;
+                // Makes the receiver report what it is missing.  If it stays
+                // silent, the probes are probably getting lost.
+                self.send_repair(1 << timeouts.min(4)).await?;
+                probed = true;
+                timeouts += 1;
                 continue;
             };
             // Some systems report an ICMP error for an earlier datagram here.
@@ -250,20 +307,25 @@ impl<F: FecRateController> Sender<F> {
                 continue;
             };
             timeouts = 0;
+            let probed = std::mem::take(&mut probed);
 
-            let rtt = self.min_rtt.unwrap_or(INITIAL_WAIT);
+            let rtt = self.round_trip();
             let outstanding = self.encoder.window_size();
-            let needed = if self.last_send.elapsed() >= rtt {
+            let needed = if probed || self.last_send.elapsed() >= rtt {
                 // Nothing is in flight: what is not acknowledged is lost.
                 outstanding
-            } else if self.last_repair.elapsed() >= rtt {
+            } else if outstanding > max && self.last_repair.elapsed() >= rtt {
                 outstanding.min(fb.nb_missing_src as usize)
             } else {
                 0
             };
-            // More would be redundant: a packet covers 255 symbols at most.
+            // No more than the link takes in a round trip.
             let needed = needed.saturating_sub(fb.nb_not_used_coded as usize);
-            self.send_repair(needed.min(255)).await?;
+            // Repair gets lost like everything else.
+            let arrives = (1.0 - FeedbackPacket::decode_plr(fb.plr_raw)).max(0.25);
+            let needed = (needed as f64 / arrives).ceil() as usize;
+            let limit = self.pacer.max_in_flight() as usize;
+            self.send_repair(needed.min(limit)).await?;
         }
         Ok(())
     }
@@ -355,7 +417,9 @@ async fn run_with<F: FecRateController>(cfg: Config, rate: F) -> anyhow::Result<
         loss_rate: cfg.loss_rate,
         rng: seed,
         sent_at: BTreeMap::new(),
-        min_rtt: None,
+        pacer: Pacer::new(started),
+        settled: 0,
+        first_missing: 0,
         last_send: started,
         last_repair: started,
         last_heard: started,

@@ -52,7 +52,7 @@ Sender:
 
     delp send --file input.bin --dest 127.0.0.1:9000 --loss-rate 0.10
 
-The sender keeps every symbol until the receiver has acknowledged it, and repairs what is missing, so the transfer completes as long as some packets get through both ways. Redundancy adapts to the measured loss unless `--fec` sets a fixed ratio. Throughput is limited to `--window` symbols per round trip.
+The sender keeps every symbol until the receiver has acknowledged it, and repairs what is missing, so the transfer completes as long as some packets get through both ways. Redundancy adapts to the measured loss unless `--fec` sets a fixed ratio. The sender paces itself to the bandwidth it measures. It takes a growing round-trip time, not loss, as the sign of a full link. Throughput is limited to `--window` symbols per round trip.
 
 The sender drops a configurable fraction of source and coded packets before they hit the wire and announces the file's SHA-256 in a session-start frame. The receiver verifies the digest before writing the output, so a successful run is a byte-exact recovery, not a "looks fine" recovery.
 
@@ -61,7 +61,7 @@ Most useful flags:
 | Flag | Effect |
 |---|---|
 | `--symbol-size N` | Bytes per FEC symbol (default 1024). |
-| `--window N` | Symbols in flight, at most 2040, or 128 with Cauchy (default 128). There is no congestion control yet: a large window is fast on long links, but a transfer may not finish if the bottleneck cannot queue that much. |
+| `--window N` | Symbols in flight at most, up to 2040 (default 1024), or 128 with Cauchy. |
 | `--fec N:D` | Fixed redundancy ratio, `1:1` = one coded packet per source packet (default: adapt to the loss). |
 | `--strategy {vandermonde,cauchy}` | Coefficient strategy. |
 | `--altc {none,recent,per-receiver}` | Adaptive subset coding (see below). |
