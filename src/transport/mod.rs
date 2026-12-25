@@ -25,6 +25,7 @@
 //! See `examples/udp_fec.rs` for a complete working example.
 
 mod demux;
+mod handshake;
 mod pace;
 pub mod receiver;
 pub mod sender;

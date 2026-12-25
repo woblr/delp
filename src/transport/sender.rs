@@ -34,6 +34,7 @@ use crate::policy::{
 use crate::wire::feedback::FeedbackPacket;
 
 use super::demux::{self, Link};
+use super::handshake::Greeting;
 use super::pace::Pacer;
 use super::receiver::FEEDBACK_DELAY;
 use super::{TransportError, TransportResult};
@@ -64,6 +65,8 @@ where
     rx_buf: Vec<u8>,
     /// Connection to the receiver half when both share the socket.
     link: Option<Link>,
+    /// Present if the session began with a handshake.
+    greeting: Option<Greeting>,
     path: Path,
     /// Fires when pacing permits the next packet.
     pause: Option<Pin<Box<Sleep>>>,
@@ -286,6 +289,7 @@ where
             receiver_id,
             rx_buf: vec![0u8; 65536],
             link: None,
+            greeting: None,
             path: Path::new(),
             pause: None,
         }
@@ -313,6 +317,20 @@ where
     pub(super) fn with_link(mut self, link: Link) -> Self {
         self.link = Some(link);
         self
+    }
+
+    pub(super) fn with_greeting(mut self, greeting: Greeting) -> Self {
+        self.greeting = Some(greeting);
+        self
+    }
+
+    /// Pass datagrams on to the receiver half.
+    pub(super) fn hand_over(&self, datagrams: &[demux::Datagram]) {
+        if let Some(link) = &self.link {
+            for (raw, src) in datagrams {
+                link.forward(raw, *src);
+            }
+        }
     }
 
     // ── Source transmission ───────────────────────────────────────────────
@@ -548,6 +566,8 @@ where
         let raw = &self.rx_buf[..n];
         if demux::is_feedback(raw) {
             ingest_feedback(&mut self.encoder, &mut self.path, raw, src)
+        } else if Greeting::answer(self.greeting.as_ref(), raw, src, &self.socket) {
+            false
         } else {
             // Data for the receiver half, if there is one.
             if let Some(link) = &self.link {

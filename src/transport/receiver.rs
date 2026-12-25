@@ -27,6 +27,7 @@ use crate::policy::{FeedbackPolicy, SourceSymbolId};
 use crate::wire::DelpPacket;
 
 use super::demux::{self, Link};
+use super::handshake::Greeting;
 use super::{TransportError, TransportResult};
 
 /// Longest time from the arrival of a coded packet to the next feedback, unless
@@ -52,6 +53,8 @@ pub struct FecReceiver<P: FeedbackPolicy> {
     rx_buf: Vec<u8>,
     /// Connection to the sender half when both share the socket.
     link: Option<Link>,
+    /// Present if the session began with a handshake.
+    greeting: Option<Greeting>,
     /// Moment the decoder's clock counts from.
     epoch: Instant,
     /// See [`Self::feedback_delay`].
@@ -79,6 +82,7 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
             ready: VecDeque::new(),
             rx_buf: vec![0u8; 65536],
             link: None,
+            greeting: None,
             epoch: Instant::now(),
             feedback_delay: Some(FEEDBACK_DELAY),
             report_at: None,
@@ -90,6 +94,11 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
 
     pub(super) fn with_link(mut self, link: Link) -> Self {
         self.link = Some(link);
+        self
+    }
+
+    pub(super) fn with_greeting(mut self, greeting: Greeting) -> Self {
+        self.greeting = Some(greeting);
         self
     }
 
@@ -113,7 +122,7 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
     async fn process_one(&mut self) -> TransportResult<()> {
         let deadline = self.deadline();
         let feedback = tokio::select! {
-            (raw, _src) = demux::recv(&mut self.link) => self.ingest(&raw),
+            (raw, src) = demux::recv(&mut self.link) => self.ingest(&raw, src),
             res = self.socket.recv_from(&mut self.rx_buf) => {
                 let (n, src) = res?;
                 self.ingest_from_socket(n, src)
@@ -160,7 +169,7 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
             return Vec::new();
         }
         let buf = std::mem::take(&mut self.rx_buf);
-        let feedback = self.ingest(&buf[..n]);
+        let feedback = self.ingest(&buf[..n], src);
         self.rx_buf = buf;
         feedback
     }
@@ -170,7 +179,10 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
     ///
     /// Anyone can send to a UDP port, so a datagram the decoder rejects is
     /// counted and dropped; it must not end the session.
-    fn ingest(&mut self, raw: &[u8]) -> Vec<Vec<u8>> {
+    fn ingest(&mut self, raw: &[u8], src: SocketAddr) -> Vec<Vec<u8>> {
+        if Greeting::answer(self.greeting.as_ref(), raw, src, &self.socket) {
+            return Vec::new();
+        }
         self.decoder.set_time(self.epoch.elapsed());
         let mut coded = false;
         let events = match DelpPacket::parse(raw) {
@@ -303,8 +315,8 @@ impl<P: FeedbackPolicy + Unpin> futures_core::Stream for FecReceiver<P> {
                 return Poll::Ready(Some(Ok(sym)));
             }
 
-            let feedback = if let Poll::Ready((raw, _src)) = demux::poll_recv(&mut this.link, cx) {
-                this.ingest(&raw)
+            let feedback = if let Poll::Ready((raw, src)) = demux::poll_recv(&mut this.link, cx) {
+                this.ingest(&raw, src)
             } else {
                 let mut buf = ReadBuf::new(&mut this.rx_buf);
                 match this.socket.poll_recv_from(cx, &mut buf) {

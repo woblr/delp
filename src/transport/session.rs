@@ -29,6 +29,7 @@ use crate::config::{DecoderConfig, EncoderConfig};
 use crate::policy::{CongestionControl, FecRateController, FeedbackPolicy, WindowPolicy};
 
 use super::demux;
+use super::handshake::{shake_hands, Established};
 use super::{FecReceiver, FecSender, TransportResult};
 
 // ── DelpSession ───────────────────────────────────────────────────────────
@@ -72,6 +73,14 @@ where
             sender: FecSender::new(encoder, Arc::clone(&socket), remote).with_link(tx_link),
             receiver: FecReceiver::new(decoder, socket, remote).with_link(rx_link),
         }
+    }
+
+    /// Take over from a handshake.
+    fn established(mut self, by: Established) -> Self {
+        self.sender.hand_over(&by.early);
+        self.sender = self.sender.with_greeting(by.greeting);
+        self.receiver = self.receiver.with_greeting(by.greeting);
+        self
     }
 
     /// See [`FecSender::pacing`].
@@ -244,20 +253,67 @@ impl SessionBuilder {
     ) -> TransportResult<
         DelpSession<AnyAckPolicy, NoCongestionControl, HybridFecRate, LossAwareFeedbackPolicy>,
     > {
+        let (enc_cfg, dec_cfg) = self.configs(128, 32)?;
+        let (encoder, decoder) = self.adaptive(enc_cfg, dec_cfg);
+        let socket = UdpSocket::bind(bind_addr).await?;
+        Ok(DelpSession::new(encoder, decoder, socket, remote))
+    }
+
+    /// Like [`build_adaptive`](Self::build_adaptive), but exchange parameters
+    /// with the peer first, which has to call this too.
+    ///
+    /// The two ends need not be configured alike: what is set here applies to
+    /// what this end sends, and its decoder follows the symbol size, the field
+    /// and the window that the peer announces.  Only `feedback_every` and
+    /// `max_wait` apply to what it receives.
+    ///
+    /// The ends may start in any order.  Waits for the peer for at most `limit`,
+    /// then fails with [`ErrorKind::TimedOut`](std::io::ErrorKind::TimedOut).
+    /// The exchange is not authenticated: like the session itself, it trusts
+    /// whoever can send from the peer's address.
+    pub async fn connect(
+        self,
+        bind_addr: SocketAddr,
+        remote: SocketAddr,
+        limit: Duration,
+    ) -> TransportResult<
+        DelpSession<AnyAckPolicy, NoCongestionControl, HybridFecRate, LossAwareFeedbackPolicy>,
+    > {
+        let (enc_cfg, _) = self.configs(128, 32)?;
+        let socket = UdpSocket::bind(bind_addr).await?;
+        let established = shake_hands(&socket, remote, &enc_cfg, limit).await?;
+        let peer = &established.peer;
+        let mut dec_cfg = DecoderConfig::builder(usize::from(peer.symbol_size))
+            .field(peer.field)
+            .max_matrix_rows(usize::from(peer.window).max(512));
+        if let Some(limit) = self.max_wait {
+            dec_cfg = dec_cfg.max_wait(limit);
+        }
+        let (encoder, decoder) = self.adaptive(enc_cfg, dec_cfg.build()?);
+        Ok(DelpSession::new(encoder, decoder, socket, remote).established(established))
+    }
+
+    /// Encoder and decoder with the policies of [`Self::build_adaptive`].
+    #[allow(clippy::type_complexity)]
+    fn adaptive(
+        &self,
+        enc_cfg: EncoderConfig,
+        dec_cfg: DecoderConfig,
+    ) -> (
+        Encoder<AnyAckPolicy, NoCongestionControl, HybridFecRate>,
+        Decoder<LossAwareFeedbackPolicy>,
+    ) {
         let feedback = match self.feedback_every {
             Some(idle) => LossAwareFeedbackPolicy::new(idle.min(4), idle),
             None => LossAwareFeedbackPolicy::default(),
         };
-        let (enc_cfg, dec_cfg) = self.configs(128, 32)?;
         let encoder = Encoder::new(
             enc_cfg,
             AnyAckPolicy,
             NoCongestionControl,
             HybridFecRate::default(),
         );
-        let decoder = Decoder::new(dec_cfg, feedback);
-        let socket = UdpSocket::bind(bind_addr).await?;
-        Ok(DelpSession::new(encoder, decoder, socket, remote))
+        (encoder, Decoder::new(dec_cfg, feedback))
     }
 
     /// The configurations of both halves, given the defaults that depend on the

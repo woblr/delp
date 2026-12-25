@@ -2,10 +2,13 @@
 //! being serialised and parsed again.
 #![no_main]
 
-use delp::wire::{CodedPacket, DelpPacket, SourcePacket};
+use delp::wire::{CodedPacket, DelpPacket, HelloPacket, SourcePacket};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
+    if let Ok(p) = HelloPacket::parse(data) {
+        assert_eq!(HelloPacket::parse(&p.serialise()).unwrap(), p);
+    }
     match DelpPacket::parse(data) {
         Ok(DelpPacket::Source(p)) => {
             let raw = SourcePacket::serialise(p.source_symbol_id, p.payload, p.cci, p.tsi);

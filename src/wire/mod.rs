@@ -2,12 +2,14 @@ pub mod coded;
 pub mod common;
 pub mod ev;
 pub mod feedback;
+pub mod hello;
 pub mod source;
 
 pub use coded::CodedPacket;
 pub use common::{CciLength, CommonHeader, PacketType};
 pub use ev::EncodingVector;
 pub use feedback::FeedbackPacket;
+pub use hello::HelloPacket;
 pub use source::SourcePacket;
 
 use crate::error::{DelpError, Result};
