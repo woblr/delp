@@ -1,5 +1,10 @@
 use crate::error::{DelpError, Result};
 use crate::wire::ev::MAX_SOURCE_IDS;
+use crate::wire::FeedbackPacket;
+
+/// Largest encoding window: as many symbols as one feedback packet can
+/// acknowledge selectively.
+pub const MAX_WINDOW: usize = FeedbackPacket::MAX_SACK_BYTES * 8;
 
 /// Which Galois field to use for coefficient arithmetic.
 ///
@@ -20,7 +25,7 @@ pub enum Field {
 ///
 /// | Strategy    | MDS guarantee | Max window | Notes                        |
 /// |-------------|---------------|------------|------------------------------|
-/// | Vandermonde | none¹         | 255        | lower per-coef cost          |
+/// | Vandermonde | none¹         | 2040 (GF2⁸), 255 (GF2⁴) | lower per-coef cost |
 /// | Cauchy      | **proven**    | 128 (GF2⁸), 7 (GF2⁴) | every k×k submatrix full rank|
 ///
 /// ¹ Vandermonde can produce linearly-dependent rows when
@@ -151,7 +156,9 @@ impl EncoderConfigBuilder {
 
     /// Maximum source symbols in the encoding window (default: 128).
     ///
-    /// At most 255, the number of IDs an encoding vector can carry.
+    /// At most [`MAX_WINDOW`]; 255 with GF(2⁴), 128 with Cauchy.  To keep a link busy it has to
+    /// hold one round trip's worth of symbols.  A coded packet covers at most
+    /// 255 of them.
     pub fn window_capacity(mut self, n: usize) -> Self {
         self.window_capacity = n;
         self
@@ -195,7 +202,11 @@ impl EncoderConfigBuilder {
         if self.symbol_size == 0 || self.symbol_size > 65_535 {
             return Err(DelpError::InvalidSymbolSize(self.symbol_size));
         }
-        if self.window_capacity == 0 || self.window_capacity > MAX_SOURCE_IDS {
+        if self.window_capacity == 0 || self.window_capacity > MAX_WINDOW {
+            return Err(DelpError::InvalidWindowCapacity);
+        }
+        // Only GF(2⁸) packets are limited to a part of a larger window.
+        if self.field == Field::Gf2_4 && self.window_capacity > MAX_SOURCE_IDS {
             return Err(DelpError::InvalidWindowCapacity);
         }
         if self.fec_denom == 0 {
