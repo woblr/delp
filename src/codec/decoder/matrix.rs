@@ -1,4 +1,5 @@
-use alloc::{collections::BTreeMap, vec, vec::Vec};
+use alloc::collections::{btree_map, BTreeMap};
+use alloc::{vec, vec::Vec};
 
 use bytes::Bytes;
 use smallvec::SmallVec;
@@ -132,6 +133,52 @@ impl MatrixRow {
     }
 }
 
+// ── Lookup ────────────────────────────────────────────────────────────────
+
+/// Finds the symbols of a packet among the known ones.
+///
+/// Source IDs nearly always ascend in small steps, so walking along the map is
+/// much faster than searching it for each.  Any other order works too.
+struct Lookup<'a> {
+    known: &'a BTreeMap<SourceSymbolId, Bytes>,
+    rest: btree_map::Range<'a, SourceSymbolId, Bytes>,
+    /// The first entry at or above `last`.
+    next: Option<(&'a SourceSymbolId, &'a Bytes)>,
+    last: SourceSymbolId,
+}
+
+impl<'a> Lookup<'a> {
+    /// Search anew instead of walking further than this.
+    const MAX_STEP: u32 = 8;
+
+    fn new(known: &'a BTreeMap<SourceSymbolId, Bytes>) -> Self {
+        let mut rest = known.range(..);
+        let next = rest.next();
+        Self {
+            known,
+            rest,
+            next,
+            last: 0,
+        }
+    }
+
+    fn get(&mut self, id: SourceSymbolId) -> Option<&'a Bytes> {
+        // Also true when `id` is below `last`.
+        if id.wrapping_sub(self.last) > Self::MAX_STEP {
+            self.rest = self.known.range(id..);
+            self.next = self.rest.next();
+        }
+        self.last = id;
+        while let Some((&key, data)) = self.next {
+            if key >= id {
+                return (key == id).then_some(data);
+            }
+            self.next = self.rest.next();
+        }
+        None
+    }
+}
+
 // ── GF helpers ────────────────────────────────────────────────────────────
 
 #[inline]
@@ -224,13 +271,15 @@ impl DecodingMatrix {
         // The row spans the unknown symbols only.  With none left the packet
         // is redundant, which on a clean link is every coded packet, so skip
         // the payload work altogether.
-        let unknown = || {
-            ev.source_ids
-                .iter()
-                .copied()
-                .filter(|id| !known_sources.contains_key(id))
-        };
-        let (Some(min), Some(max)) = (unknown().min(), unknown().max()) else {
+        let mut lookup = Lookup::new(known_sources);
+        let mut span: Option<(SourceSymbolId, SourceSymbolId)> = None;
+        for &id in &ev.source_ids {
+            if lookup.get(id).is_none() {
+                let (min, max) = span.unwrap_or((id, id));
+                span = Some((min.min(id), max.max(id)));
+            }
+        }
+        let Some((min, max)) = span else {
             return Ok(Vec::new());
         };
         if max - min >= MAX_ID_SPAN {
@@ -246,7 +295,7 @@ impl DecodingMatrix {
         let mut known = Terms::new();
         for (i, &id) in ev.source_ids.iter().enumerate() {
             let c = ev.coefficient(i);
-            match known_sources.get(&id) {
+            match lookup.get(id) {
                 Some(data) => known.push((data, c)),
                 None => row.coefs.coefs[(id - min) as usize] ^= c,
             }
@@ -428,6 +477,30 @@ mod tests {
             }
         }
         payload
+    }
+
+    #[test]
+    fn lookup_finds_what_the_map_does() {
+        let known: BTreeMap<u32, Bytes> = (0..200u32)
+            .filter(|id| id % 7 != 3 && !(50..90).contains(id))
+            .chain([u32::MAX - 1, u32::MAX])
+            .map(|id| (id, Bytes::copy_from_slice(&id.to_le_bytes())))
+            .collect();
+        let ascending = 0..210;
+        let sparse = (0..210).step_by(9);
+        let descending = (0..210).rev();
+        let mixed = (0..500u32).map(|i| i.wrapping_mul(0x9E37_79B9) >> 24);
+        let edges = [5, 5, 3, 3, 4, 0, u32::MAX, u32::MAX - 1, 0, u32::MAX - 9, 1];
+        let mut lookup = Lookup::new(&known);
+        for id in ascending
+            .chain(sparse)
+            .chain(descending)
+            .chain(mixed)
+            .chain(edges)
+        {
+            assert_eq!(lookup.get(id), known.get(&id), "id={id}");
+        }
+        assert_eq!(Lookup::new(&BTreeMap::new()).get(0), None);
     }
 
     #[test]

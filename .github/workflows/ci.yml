@@ -149,16 +149,14 @@ jobs:
           grep -m1 flags /proc/cpuinfo | tr ' ' '\n' | grep -xE "avx2|gfni|avx512f|ssse3" | tr '\n' ' '
       - run: |
           git worktree add ../base origin/main
-          A="-D warnings -C llvm-args=-align-all-nofallthru-blocks=6"
-          (cd ../base && cargo build --release --locked -p delp-cli --target-dir ../tb && RUSTFLAGS="$A" cargo build --release --locked -p delp-cli --target-dir ../ab) &
+          (cd ../base && cargo build --release --locked -p delp-cli --target-dir ../tb) &
           cargo build --release --locked -p delp-cli --target-dir ../tn
-          RUSTFLAGS="$A" cargo build --release --locked -p delp-cli --target-dir ../an
           wait
       - run: |
           cat > ../m.py <<'P'
           import subprocess,re
           cases=[(8,1024,0,20000),(64,1024,0,10000),(64,1024,.1,10000),(64,1024,.3,10000),(256,1024,.1,4000),(64,64,0,20000)]
-          V=("tb","tn","ab","an")
+          V=("tb","tn")
           for w,ss,l,n in cases:
               best={v:[0,0] for v in V}
               for _ in range(15):
