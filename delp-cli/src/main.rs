@@ -126,6 +126,10 @@ enum Command {
         /// Packets received per feedback packet sent.
         #[arg(long, default_value = "16")]
         feedback_every: u32,
+        /// Send feedback when symbols go missing and then every N packets until
+        /// none are; --feedback-every applies the rest of the time.
+        #[arg(long, value_name = "N")]
+        feedback_busy: Option<u32>,
         /// Average packet loss rate.
         #[arg(long, default_value = "0.05")]
         loss: f64,
@@ -232,6 +236,7 @@ async fn main() -> anyhow::Result<()> {
             fec,
             hybrid,
             feedback_every,
+            feedback_busy,
             loss,
             burst,
             interval_ms,
@@ -252,6 +257,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                 },
                 feedback_every,
+                feedback_busy,
                 loss,
                 burst: burst.unwrap_or_else(|| sim::independent_burst(loss)),
                 interval_us: us(interval_ms),

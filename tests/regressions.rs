@@ -338,3 +338,29 @@ fn hopeless_symbols_are_given_up_at_once() {
     }
     assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [2, 3]);
 }
+
+/// A receiver that has everything must not report a missing symbol: the sender
+/// would keep repairing a loss that never happened.
+#[test]
+fn nothing_is_missing_when_everything_was_delivered() {
+    let cfg = DecoderConfig::builder(16).feedback_every(1);
+    let (mut e, mut d) = (enc(8), DefaultDecoder::with_defaults(cfg.build().unwrap()));
+    // Symbol 1 arrives late, so that one is missing for a while.
+    let pkts: Vec<_> = (0..4).map(|i| src(&mut e, i)).collect();
+    let mut missing = vec![];
+    for i in [0, 2, 1, 3] {
+        let delp::wire::DelpPacket::Source(p) = delp::wire::DelpPacket::parse(&pkts[i]).unwrap()
+        else {
+            unreachable!()
+        };
+        for ev in d.handle_source(&p).unwrap() {
+            if let DecoderEvent::SendFeedback(raw) = ev {
+                match delp::wire::DelpPacket::parse(&raw).unwrap() {
+                    delp::wire::DelpPacket::Feedback(f) => missing.push(f.nb_missing_src),
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+    assert_eq!(missing, [0, 1, 0, 0]);
+}

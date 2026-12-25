@@ -316,10 +316,9 @@ impl<P: FeedbackPolicy> Decoder<P> {
 
     fn count_missing(&self) -> u32 {
         let next = self.buffer.next_delivery_id;
-        let high = self.buffer.highest_id().unwrap_or(next);
-        if high < next {
-            return 0;
-        }
+        let Some(high) = self.buffer.highest_id().filter(|&high| high >= next) else {
+            return 0; // nothing is waiting for an earlier symbol
+        };
         let span = high - next + 1;
         let buffered = self.buffer.ids_from(next).count() as u32;
         span.saturating_sub(buffered)

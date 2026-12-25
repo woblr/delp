@@ -325,6 +325,56 @@ impl FeedbackPolicy for ConstantFeedbackPolicy {
     }
 }
 
+/// Emit feedback as soon as more symbols go missing, then every `busy_period`
+/// packets until none are, and every `idle_period` packets otherwise.
+///
+/// This tells the encoder about losses early, and repeats it in case the
+/// report itself is lost, without the cost of frequent feedback on a link that
+/// is working well.
+#[derive(Debug, Clone)]
+pub struct LossAwareFeedbackPolicy {
+    busy_period: u32,
+    idle_period: u32,
+    counter: u32,
+    /// Symbols missing as of the last packet.
+    missing: u32,
+}
+
+impl LossAwareFeedbackPolicy {
+    /// # Panics
+    /// If either period is 0.
+    pub fn new(busy_period: u32, idle_period: u32) -> Self {
+        assert!(
+            busy_period > 0 && idle_period > 0,
+            "feedback periods must be ≥ 1"
+        );
+        Self {
+            busy_period,
+            idle_period,
+            counter: 0,
+            missing: 0,
+        }
+    }
+}
+
+impl FeedbackPolicy for LossAwareFeedbackPolicy {
+    fn should_send_feedback(&mut self, state: DecoderState) -> bool {
+        let more_missing = state.nb_missing_src > self.missing;
+        self.missing = state.nb_missing_src;
+        self.counter += 1;
+        let period = if self.missing > 0 {
+            self.busy_period
+        } else {
+            self.idle_period
+        };
+        let send = more_missing || self.counter >= period;
+        if send {
+            self.counter = 0;
+        }
+        send
+    }
+}
+
 /// Emit feedback immediately after every received packet.  Maximises
 /// encoder responsiveness at the cost of reverse-path overhead.
 #[derive(Debug, Default, Clone)]
@@ -460,5 +510,25 @@ mod tests {
             ctrl.on_feedback(dummy_state(), loss, 0, 0);
             assert_eq!(ctrl.rate, rate);
         }
+    }
+
+    #[test]
+    fn loss_aware_feedback_follows_missing_symbols() {
+        let mut policy = LossAwareFeedbackPolicy::new(2, 5);
+        let sent: Vec<bool> = [0, 0, 0, 0, 0, 0, 1, 1, 1, 3, 2, 2, 0, 0, 0]
+            .into_iter()
+            .map(|nb_missing_src| {
+                policy.should_send_feedback(DecoderState {
+                    next_delivery_id: 0,
+                    packets_received: 0,
+                    loss_rate: 0.0,
+                    nb_missing_src,
+                    nb_not_used_coded: 0,
+                })
+            })
+            .collect();
+        let at: Vec<usize> = (0..sent.len()).filter(|&i| sent[i]).collect();
+        // Idle period, new gap, busy period, bigger gap, busy period.
+        assert_eq!(at, [4, 6, 8, 9, 11]);
     }
 }
