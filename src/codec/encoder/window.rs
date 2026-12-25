@@ -115,6 +115,12 @@ impl EncodingWindow {
         }
     }
 
+    /// The symbols with this ID or a higher one, in ascending order.
+    pub(crate) fn iter_from(&self, id: SourceSymbolId) -> impl Iterator<Item = &WindowSymbol> {
+        self.symbols
+            .range(self.symbols.partition_point(|s| s.id < id)..)
+    }
+
     /// Return the payload for a specific source ID, if it is still in the window.
     ///
     /// O(1) if the window is contiguous (index by offset from front ID);
@@ -184,6 +190,20 @@ mod tests {
         w.evict_oldest();
         assert!(w.is_contiguous);
         assert_eq!(w.first_id(), Some(1));
+    }
+
+    #[test]
+    fn iter_from_skips_older_symbols_and_gaps() {
+        let mut w = EncodingWindow::new(8);
+        for i in 0..8u8 {
+            w.push(make_bytes(i));
+        }
+        w.remove_ids(&[0, 3, 5]);
+        let ids = |from| w.iter_from(from).map(|s| s.id).collect::<Vec<_>>();
+        assert_eq!(ids(0), [1, 2, 4, 6, 7]);
+        assert_eq!(ids(3), [4, 6, 7]);
+        assert_eq!(ids(4), [4, 6, 7]);
+        assert!(ids(8).is_empty());
     }
 
     #[test]

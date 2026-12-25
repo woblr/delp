@@ -7,7 +7,7 @@
 //! HTML report: target/criterion/
 
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use delp::gf::simd::ops::{mul_acc_gf2_4, mul_acc_gf2_8, mul_scale_gf2_8};
+use delp::gf::simd::ops::{mul_acc_gf2_4, mul_acc_gf2_8, mul_acc_many_gf2_8, mul_scale_gf2_8};
 use delp::gf::simd::{mul_acc_gf2_4_reference, mul_acc_gf2_8_reference, mul_scale_gf2_8_reference};
 
 // ── GF(2^8) mul-accumulate ────────────────────────────────────────────────
@@ -24,6 +24,33 @@ fn bench_mul_acc_gf2_8(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("scalar", size), &size, |b, _| {
             b.iter(|| {
                 mul_acc_gf2_8_reference(black_box(&mut dst), black_box(&src), black_box(0x7F))
+            });
+        });
+    }
+    group.finish();
+}
+
+// ── GF(2^8) sum over many symbols, 1200 bytes each ────────────────────────
+
+fn bench_mul_acc_many_gf2_8(c: &mut Criterion) {
+    let mut group = c.benchmark_group("mul_acc_many_gf2_8");
+    for n in [7usize, 8, 9, 16, 64, 254] {
+        let data = vec![vec![0xABu8; 1200]; n];
+        let sources: Vec<(&[u8], u8)> = data
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (&d[..], (i % 255) as u8 + 1))
+            .collect();
+        let mut dst = vec![0u8; 1200];
+        group.throughput(Throughput::Bytes(1200 * n as u64));
+        group.bench_with_input(BenchmarkId::new("together", n), &n, |b, _| {
+            b.iter(|| mul_acc_many_gf2_8(black_box(&mut dst), black_box(&sources)));
+        });
+        group.bench_with_input(BenchmarkId::new("one by one", n), &n, |b, _| {
+            b.iter(|| {
+                for &(src, coef) in black_box(&sources) {
+                    mul_acc_gf2_8(black_box(&mut dst), src, coef);
+                }
             });
         });
     }
@@ -89,6 +116,7 @@ fn bench_coef_sweep_gf2_8(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_mul_acc_gf2_8,
+    bench_mul_acc_many_gf2_8,
     bench_mul_scale_gf2_8,
     bench_mul_acc_gf2_4,
     bench_coef_sweep_gf2_8,

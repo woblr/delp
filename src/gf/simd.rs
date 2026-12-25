@@ -25,8 +25,16 @@
 /// SSSE3 `pshufb` / AVX2 `vpshufb` perform 16/32 parallel table lookups
 /// in a single instruction — the key to high throughput.
 ///
+/// **Sums over many symbols on NEON — carry-less multiplication:**
+///
+/// `pmull` multiplies bytes as polynomials.  The 16-bit products are summed
+/// over all symbols as they are and reduced modulo the field polynomial only
+/// once, at the end.  See `mul_acc_many_gf2_8`.
+///
 /// All 256 nibble table pairs per field are computed at compile time (8 KB
 /// each), eliminating per-call table construction.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+use super::tables::GF2_8_POLY;
 use super::tables::{GF2_4_EXP, GF2_4_LOG, GF2_4_ORDER, GF2_8_EXP, GF2_8_LOG};
 
 // ═══════════════════════════════════════════════════════════════
@@ -103,27 +111,6 @@ pub(crate) fn gf2_8_tbl() -> &'static [NibbleTables; 256] {
 #[inline]
 pub(crate) fn gf2_4_tbl() -> &'static [NibbleTables; 256] {
     &GF2_4_TBL
-}
-
-/// Low-level accumulate using a pre-resolved dispatch and pre-fetched table.
-///
-/// Call this in tight loops where the caller holds the table ref and dispatch
-/// value for the entire loop — avoids repeating the dispatch lookup on
-/// every iteration.
-///
-/// # Safety
-/// Caller must ensure dst.len() == src.len().
-#[inline]
-pub(crate) fn mul_acc_raw(dst: &mut [u8], src: &[u8], t: &NibbleTables, dispatch: Dispatch) {
-    match dispatch {
-        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        Dispatch::Avx2 => unsafe { avx2_mul_acc(dst, src, t) },
-        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        Dispatch::Ssse3 => unsafe { ssse3_mul_acc(dst, src, t) },
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        Dispatch::Neon => unsafe { neon_mul_acc(dst, src, t) },
-        Dispatch::Scalar => scalar_mul_acc(dst, src, t),
-    }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -211,6 +198,40 @@ pub fn mul_acc_gf2_8(dst: &mut [u8], src: &[u8], coef: u8) {
     }
 }
 
+/// `dst[i] ^= Σ coef * src[i]` over GF(2^8), for all `(src, coef)` in `sources`.
+///
+/// Same result as [`mul_acc_gf2_8`] for one source after the other, but faster
+/// on aarch64 when there are several.
+///
+/// # Panics
+/// Panics if a source is not as long as `dst`.
+pub fn mul_acc_many_gf2_8(dst: &mut [u8], sources: &[(&[u8], u8)]) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    let sources = if dst.len() >= 16 && dispatch() == Dispatch::Neon {
+        let mut rest = sources;
+        while rest.len() >= NEON_MIN_SOURCES {
+            let (group, after) = rest.split_at(rest.len().min(NEON_MAX_SOURCES));
+            assert!(group.iter().all(|(src, _)| src.len() == dst.len()));
+            // SAFETY: the CPU has the features, `dst` has at least 16 bytes
+            // and all sources are as long as `dst`.
+            unsafe {
+                if has_eor3() {
+                    neon_eor3_mul_acc_many(dst, group);
+                } else {
+                    neon_mul_acc_many(dst, group);
+                }
+            }
+            rest = after;
+        }
+        rest
+    } else {
+        sources
+    };
+    for &(src, coef) in sources {
+        mul_acc_gf2_8(dst, src, coef);
+    }
+}
+
 /// `buf[i] = coef * buf[i]` over GF(2^8), in-place.
 #[inline]
 pub fn mul_scale_gf2_8(buf: &mut [u8], coef: u8) {
@@ -287,7 +308,9 @@ pub fn mul_scale_gf2_4(buf: &mut [u8], coef: u8) {
 
 /// Re-export module for canonical import path.
 pub mod ops {
-    pub use super::{mul_acc_gf2_4, mul_acc_gf2_8, mul_scale_gf2_4, mul_scale_gf2_8};
+    pub use super::{
+        mul_acc_gf2_4, mul_acc_gf2_8, mul_acc_many_gf2_8, mul_scale_gf2_4, mul_scale_gf2_8,
+    };
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -512,6 +535,146 @@ unsafe fn neon_mul_acc(dst: &mut [u8], src: &[u8], t: &NibbleTables) {
     }
 }
 
+/// With fewer sources the table lookups are faster.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+const NEON_MIN_SOURCES: usize = 8;
+
+/// Sources read side by side in one pass.  More than this gains little, and
+/// every source is a separate stream for the CPU to prefetch.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+const NEON_MAX_SOURCES: usize = 32;
+
+/// Whether the CPU can XOR three vectors in one instruction.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+fn has_eor3() -> bool {
+    #[cfg(feature = "std")]
+    return std::arch::is_aarch64_feature_detected!("sha3");
+    #[cfg(not(feature = "std"))]
+    return cfg!(target_feature = "sha3");
+}
+
+/// Defines a function for `dst ^= Σ coef * src` over GF(2^8).
+///
+/// The products of two bytes as polynomials have at most 15 bits and are added
+/// with XOR, so any number of them can be summed before the reduction.  That
+/// leaves two multiplications and two XORs per source and 16 bytes, or one with
+/// `eor3`, and `dst` is loaded and stored only once.
+///
+/// A macro, because a function with other target features could not be inlined.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+macro_rules! neon_mul_acc_many {
+    ($name:ident, $features:literal, |$a:ident, $b:ident, $c:ident| $xor3:expr) => {
+        /// # Safety
+        /// The CPU must have the target features, `dst` must have at least 16
+        /// bytes, and all sources must be as long as `dst`.
+        #[target_feature(enable = $features)]
+        unsafe fn $name(dst: &mut [u8], sources: &[(&[u8], u8)]) {
+            use core::arch::aarch64::*;
+
+            /// The 16 products of `src` and `coef`, not reduced.
+            #[inline]
+            #[target_feature(enable = "neon")]
+            unsafe fn products(src: *const u8, coef: poly8x16_t) -> (uint8x16_t, uint8x16_t) {
+                let s = vreinterpretq_p8_u8(vld1q_u8(src));
+                (
+                    vreinterpretq_u8_p16(vmull_p8(vget_low_p8(s), vget_low_p8(coef))),
+                    vreinterpretq_u8_p16(vmull_high_p8(s, coef)),
+                )
+            }
+
+            // Not a closure: those only have the target features of the function
+            // around them since Rust 1.86.
+            #[inline]
+            #[target_feature(enable = $features)]
+            unsafe fn xor3($a: uint8x16_t, $b: uint8x16_t, $c: uint8x16_t) -> uint8x16_t {
+                $xor3
+            }
+
+            /// The sum for `16 * N` bytes from `off` on, reduced.
+            #[inline]
+            #[target_feature(enable = $features)]
+            unsafe fn sum<const N: usize>(sources: &[(&[u8], u8)], off: usize) -> [uint8x16_t; N] {
+                let mut lo = [vdupq_n_u8(0); N];
+                let mut hi = [vdupq_n_u8(0); N];
+                let mut pairs = sources.chunks_exact(2);
+                for pair in &mut pairs {
+                    let (a, coef_a) = (pair[0].0.as_ptr().add(off), vdupq_n_p8(pair[0].1));
+                    let (b, coef_b) = (pair[1].0.as_ptr().add(off), vdupq_n_p8(pair[1].1));
+                    for i in 0..N {
+                        let (a_lo, a_hi) = products(a.add(16 * i), coef_a);
+                        let (b_lo, b_hi) = products(b.add(16 * i), coef_b);
+                        lo[i] = xor3(lo[i], a_lo, b_lo);
+                        hi[i] = xor3(hi[i], a_hi, b_hi);
+                    }
+                }
+                for (src, coef) in pairs.remainder() {
+                    let coef = vdupq_n_p8(*coef);
+                    for i in 0..N {
+                        let (p_lo, p_hi) = products(src.as_ptr().add(off + 16 * i), coef);
+                        lo[i] = veorq_u8(lo[i], p_lo);
+                        hi[i] = veorq_u8(hi[i], p_hi);
+                    }
+                }
+
+                // The upper byte `h` of each sum stands for `h * x^8`, and
+                // `x^8` is `GF2_8_POLY` without its leading term, which leaves
+                // one multiplication in the field.
+                let t = &GF2_8_TBL[(GF2_8_POLY & 0xFF) as usize];
+                let lo_tbl = vld1q_u8(t.lo.as_ptr());
+                let hi_tbl = vld1q_u8(t.hi.as_ptr());
+                let mut out = [vdupq_n_u8(0); N];
+                for i in 0..N {
+                    let upper = vuzp2q_u8(lo[i], hi[i]);
+                    out[i] = xor3(
+                        vuzp1q_u8(lo[i], hi[i]),
+                        vqtbl1q_u8(lo_tbl, vandq_u8(upper, vdupq_n_u8(0x0F))),
+                        vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(upper)),
+                    );
+                }
+                out
+            }
+
+            let len = dst.len();
+            let dp = dst.as_mut_ptr();
+            let mut off = 0;
+            while len - off >= 64 {
+                let s = sum::<4>(sources, off);
+                for (i, &s) in s.iter().enumerate() {
+                    let d = dp.add(off + 16 * i);
+                    vst1q_u8(d, veorq_u8(vld1q_u8(d), s));
+                }
+                off += 64;
+            }
+            while len - off >= 16 {
+                let [s] = sum::<1>(sources, off);
+                let d = dp.add(off);
+                vst1q_u8(d, veorq_u8(vld1q_u8(d), s));
+                off += 16;
+            }
+            if off < len {
+                // The last 16 bytes, the first `done` of which are finished.
+                const INDEX: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+                let done = 16 - (len - off);
+                let [s] = sum::<1>(sources, len - 16);
+                let todo = vcgeq_u8(vld1q_u8(INDEX.as_ptr()), vdupq_n_u8(done as u8));
+                let d = dp.add(len - 16);
+                vst1q_u8(d, veorq_u8(vld1q_u8(d), vandq_u8(s, todo)));
+            }
+        }
+    };
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+neon_mul_acc_many!(neon_mul_acc_many, "neon", |a, b, c| veorq_u8(
+    veorq_u8(a, b),
+    c
+));
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+neon_mul_acc_many!(neon_eor3_mul_acc_many, "neon,sha3", |a, b, c| veor3q_u8(
+    a, b, c
+));
+
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 unsafe fn neon_mul_scale(dst: &mut [u8], t: &NibbleTables) {
@@ -661,6 +824,85 @@ mod tests {
             mul_acc_gf2_8_reference(&mut b, &src[..len], 0xAB);
             assert_eq!(a, b, "len={len}");
         }
+    }
+
+    #[test]
+    fn many_sources_match_one_after_the_other() {
+        // Around the block sizes and the limit on sources per pass, with a
+        // `dst` that is not empty and coefficients that include 0, 1 and 255.
+        for len in (0..=80).chain([127, 128, 129, 1200, 1400]) {
+            for n in [0, 1, 2, 3, 31, 32, 33, 70] {
+                let data: Vec<Vec<u8>> = (0..n)
+                    .map(|k| (0..len).map(|i| (i * 31 + k * 87 + i * k) as u8).collect())
+                    .collect();
+                let sources: Vec<(&[u8], u8)> = data
+                    .iter()
+                    .enumerate()
+                    .map(|(k, d)| (&d[..], (k * 255) as u8 ^ (k / 3) as u8))
+                    .collect();
+                let mut got = payload(len);
+                let mut want = got.clone();
+                mul_acc_many_gf2_8(&mut got, &sources);
+                for (src, coef) in &sources {
+                    mul_acc_gf2_8_reference(&mut want, src, *coef);
+                }
+                assert_eq!(got, want, "len={len} sources={n}");
+            }
+        }
+    }
+
+    /// The dispatched kernel is the one with `eor3` where the CPU has it, so
+    /// the other one needs a test of its own.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[test]
+    fn neon_kernels_agree() {
+        for len in (16..=150).chain([1200, 1400]) {
+            for n in [1, 2, 7, 8, 32] {
+                let data: Vec<Vec<u8>> = (0..n)
+                    .map(|k| (0..len).map(|i| (i * 29 + k * 91) as u8).collect())
+                    .collect();
+                let sources: Vec<(&[u8], u8)> = data
+                    .iter()
+                    .enumerate()
+                    .map(|(k, d)| (&d[..], (k * 53 + 7) as u8))
+                    .collect();
+                let mut want = payload(len);
+                for (src, coef) in &sources {
+                    mul_acc_gf2_8_reference(&mut want, src, *coef);
+                }
+                let mut got = payload(len);
+                unsafe { super::neon_mul_acc_many(&mut got, &sources) };
+                assert_eq!(got, want, "len={len} sources={n}");
+                if super::has_eor3() {
+                    let mut got = payload(len);
+                    unsafe { super::neon_eor3_mul_acc_many(&mut got, &sources) };
+                    assert_eq!(got, want, "eor3, len={len} sources={n}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn many_sources_every_product() {
+        let src: Vec<u8> = (0..=255).collect();
+        let zero = [0u8; 256];
+        for coef in 0u8..=255 {
+            let mut got = vec![0u8; 256];
+            let mut want = vec![0u8; 256];
+            let mut sources = [(&zero[..], 1); 9];
+            sources[(coef % 9) as usize] = (&src, coef);
+            mul_acc_many_gf2_8(&mut got, &sources);
+            mul_acc_gf2_8_reference(&mut want, &src, coef);
+            assert_eq!(got, want, "coef={coef}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion")]
+    fn many_sources_of_different_length_panic() {
+        let mut sources = [(&[0u8; 32][..], 1); 9];
+        sources[5].0 = &[0; 16];
+        mul_acc_many_gf2_8(&mut [0; 32], &sources);
     }
 
     #[test]

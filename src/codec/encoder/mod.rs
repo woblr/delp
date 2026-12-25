@@ -9,7 +9,7 @@ use tracing::{debug, trace};
 use crate::config::MatrixStrategy;
 use crate::config::{BackpressureMode, EncoderConfig, Field};
 use crate::error::{DelpError, Result};
-use crate::gf::simd::{dispatch, gf2_4_tbl, gf2_8_tbl, mul_acc_raw};
+use crate::gf::simd::ops::{mul_acc_gf2_4, mul_acc_many_gf2_8};
 use crate::policy::{
     CongestionControl, EncoderState, FecRateController, ReceiverAckState, ReceiverId,
     SourceSymbolId, WindowPolicy,
@@ -493,36 +493,24 @@ where
         cover: &[SourceSymbolId],
         coefs: &[u8],
     ) -> Vec<u8> {
-        let sz = self.config.symbol_size;
-        let disp = dispatch();
-        self.scratch.fill(0);
+        // Both are in ascending order, so one walk over the window finds all.
+        let mut symbols = self.window.iter_from(cover[0]);
+        let sources = cover.iter().zip(coefs).map(|(&id, &coef)| {
+            let symbol = symbols
+                .find(|s| s.id == id)
+                .expect("cover_id must be in window");
+            (&symbol.data[..], coef)
+        });
 
+        self.scratch.fill(0);
         match self.config.field {
             Field::Gf2_8 => {
-                let tbl = gf2_8_tbl();
-                for (&id, &coef) in cover.iter().zip(coefs.iter()) {
-                    if coef == 0 {
-                        continue;
-                    }
-                    let data = self.window.get(id).expect("cover_id must be in window");
-                    debug_assert_eq!(data.len(), sz);
-                    mul_acc_raw(&mut self.scratch, data, &tbl[coef as usize], disp);
-                }
+                let sources: SmallVec<[(&[u8], u8); 64]> = sources.collect();
+                mul_acc_many_gf2_8(&mut self.scratch, &sources);
             }
             Field::Gf2_4 => {
-                let tbl = gf2_4_tbl();
-                for (&id, &coef) in cover.iter().zip(coefs.iter()) {
-                    let c = coef & 0x0F;
-                    if c == 0 {
-                        continue;
-                    }
-                    let data = self.window.get(id).expect("cover_id must be in window");
-                    debug_assert_eq!(data.len(), sz);
-                    // Broadcast the 4-bit scalar across both nibbles so the
-                    // SIMD split-nibble table multiplies high *and* low halves
-                    // of every payload byte by `c`.
-                    let packed = (c << 4) | c;
-                    mul_acc_raw(&mut self.scratch, data, &tbl[packed as usize], disp);
+                for (data, coef) in sources {
+                    mul_acc_gf2_4(&mut self.scratch, data, coef);
                 }
             }
         }

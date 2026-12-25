@@ -10,7 +10,7 @@ Links where retransmission is too expensive to wait out: real-time video and aud
 
 ## Status
 
-The library compiles, runs, and passes its full test suite (codec round trips, wire format, SIMD kernels, property tests, hostile-input tests, stress tests, async transport, long-session Cauchy, and CLI transfers). CI runs format, clippy with warnings denied, the tests on x86-64 and aarch64 Linux, `no_std` builds, builds on Rust 1.82 (the MSRV), 1.85 and 1.90, `cargo audit`, a short run of each fuzz target, and a documentation build.
+The library compiles, runs, and passes its full test suite (codec round trips, wire format, SIMD kernels, property tests, hostile-input tests, stress tests, async transport, long-session Cauchy, and CLI transfers). CI runs format, clippy with warnings denied, the tests on x86-64 and aarch64 Linux, `no_std` builds, builds on Rust 1.85 (the MSRV) and 1.90, `cargo audit`, a short run of each fuzz target, and a documentation build.
 
 By default packets are neither encrypted nor authenticated. A malformed datagram is dropped, but someone who can forge valid ones can inject data or make the receiver skip ahead. If that matters, give both ends of a session a shared key (`SessionBuilder::key`, feature `secure`) or run delp inside an authenticated channel. `delp send` and `delp recv` encrypt with `--key-file`. The code has not been audited by anyone other than the author. The public API is not yet stable; expect breaking changes.
 
