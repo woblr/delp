@@ -25,6 +25,7 @@
 //! See `examples/udp_fec.rs` for a complete working example.
 
 mod channel;
+mod contact;
 mod demux;
 mod handshake;
 #[cfg(feature = "secure")]
@@ -38,6 +39,7 @@ pub mod sender;
 pub mod session;
 
 pub use crate::pace::Pacer;
+pub use contact::Contact;
 #[cfg(feature = "secure")]
 pub use listener::Listener;
 pub use receiver::FecReceiver;

@@ -218,6 +218,38 @@ fn either_end_may_be_restarted() {
     ask(&socket, b"three", LIMIT).expect("no answer after the other's restart");
 }
 
+/// The timeout would be over long after the test has given up.
+#[test]
+fn does_not_wait_for_the_timeout_to_connect_anew() {
+    let key = keygen("tunnel_anew.key");
+    let patience = ["--timeout-secs", "300"];
+    let (near, far) = (free_addr(), free_addr());
+    let service = service();
+    let serving = || {
+        let args = [&["serve"][..], &patience].concat();
+        tunnel(&args, [("--bind", far), ("--forward", service)], &key)
+    };
+    let (link, forget) = nat(far);
+    let first = serving();
+    let _connect = tunnel(
+        &[&["connect"][..], &patience].concat(),
+        [("--listen", near), ("--peer", link)],
+        &key,
+    );
+    let socket = program(near);
+    let port = ask(&socket, b"one", LIMIT).expect("no answer");
+
+    // The serving end does not know the new address.
+    forget.store(true, Ordering::Relaxed);
+    let same = ask(&socket, b"two", LIMIT).expect("no answer after a change of address");
+    assert!(!forget.load(Ordering::Relaxed));
+    assert_eq!(port, same, "the service should not notice");
+
+    drop(first);
+    let _second = serving();
+    ask(&socket, b"three", LIMIT).expect("no answer after a restart");
+}
+
 #[test]
 fn needs_the_same_key() {
     let (near, far) = (free_addr(), free_addr());

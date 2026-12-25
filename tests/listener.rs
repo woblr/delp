@@ -123,6 +123,40 @@ async fn lossy_link(dest: SocketAddr, seed: u64) -> SocketAddr {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tells_when_the_other_end_does_not_answer_any_more() {
+    let (mut listener, addr) = listen().await;
+    let session = call(free_addr(), addr).await;
+    let server = tokio::spawn(echo(accept(&mut listener).await));
+    let (mut tx, mut rx) = session.split();
+    let contact = tx.contact();
+    let reader = tokio::spawn(async move { while rx.recv_message().await.is_ok() {} });
+
+    tx.send_message(b"are you there?").await.unwrap();
+    assert!(tx.flush(LIMIT).await.unwrap());
+    assert!(contact.quiet() < LIMIT);
+    // Only what the other end answers counts as unanswered.
+    let start = Instant::now();
+    while contact.unanswered().is_some() {
+        assert!(start.elapsed() < LIMIT);
+        sleep(Duration::from_millis(1)).await;
+    }
+
+    server.abort();
+    let _ = server.await;
+    tx.send_message(b"and now?").await.unwrap();
+    assert!(!tx.flush(SHORT).await.unwrap());
+    let time = contact.unanswered().expect("nobody can have answered");
+    assert!(time <= contact.quiet() && contact.quiet() >= SHORT);
+    // Not even what anyone else sends to this end.
+    let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let to = tx.socket().local_addr().unwrap();
+    stranger.send_to(&[0x10, 0, 3, 4, 0, 0], to).await.unwrap();
+    sleep(SHORT).await;
+    assert!(contact.unanswered() > Some(time));
+    reader.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn serves_many_peers_over_lossy_links() {
     let (mut listener, addr) = listen().await;
     let server = tokio::spawn(async move {

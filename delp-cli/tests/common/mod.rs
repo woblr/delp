@@ -1,10 +1,11 @@
 //! Real `delp tunnel` processes, links between them, and programs that use them.
 #![allow(dead_code)] // Not every test program uses all of it.
 
+use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -125,6 +126,44 @@ pub fn counting_link(dest: SocketAddr, percent: u64) -> (SocketAddr, Arc<AtomicU
         }
     });
     (addr, count)
+}
+
+/// A link to `dest` through a NAT, with a socket of its own for each address that
+/// sends to it.  Once told to forget them, it goes on with other ones, but what
+/// comes to the old ones still gets through.
+pub fn nat(dest: SocketAddr) -> (SocketAddr, Arc<AtomicBool>) {
+    let forget = Arc::new(AtomicBool::new(false));
+    let told = forget.clone();
+    let inside = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let addr = inside.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0; 65_536];
+        let mut outside = HashMap::new();
+        loop {
+            let Ok((n, from)) = inside.recv_from(&mut buf) else {
+                continue;
+            };
+            if told.swap(false, Ordering::Relaxed) {
+                outside.clear();
+            }
+            let socket = outside.entry(from).or_insert_with(|| {
+                let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+                let (back, inside) = (socket.clone(), inside.clone());
+                std::thread::spawn(move || {
+                    let mut buf = [0; 65_536];
+                    loop {
+                        // Fails on some systems if nobody listens at `dest`.
+                        if let Ok((n, _)) = back.recv_from(&mut buf) {
+                            let _ = inside.send_to(&buf[..n], from);
+                        }
+                    }
+                });
+                socket
+            });
+            let _ = socket.send_to(&buf[..n], dest);
+        }
+    });
+    (addr, forget)
 }
 
 /// Answers each datagram with the port it came from, followed by the datagram.

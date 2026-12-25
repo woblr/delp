@@ -35,7 +35,9 @@ use delp::config::BackpressureMode;
 use delp::policy::defaults::{HybridFecRate, LossAwareFeedbackPolicy};
 use delp::policy::{AnyAckPolicy, NoCongestionControl};
 use delp::transport::session::SessionBuilder;
-use delp::transport::{DelpSession, FecReceiver, FecSender, TransportError, TransportResult};
+use delp::transport::{
+    Contact, DelpSession, FecReceiver, FecSender, TransportError, TransportResult,
+};
 
 type Session =
     DelpSession<AnyAckPolicy, NoCongestionControl, HybridFecRate, LossAwareFeedbackPolicy>;
@@ -64,6 +66,12 @@ const MAX_OUTLETS: usize = 4096;
 /// How long to try before saying what is wrong and starting over.
 const ATTEMPT: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(1);
+/// Without an answer for this long, the connecting end tries to begin a new
+/// session while the old one goes on.
+const NO_ANSWER: Duration = Duration::from_secs(1);
+/// After this long without an answer, ask for one, this often.
+const ASK_AFTER: Duration = Duration::from_millis(500);
+const ASK_EVERY: Duration = Duration::from_millis(250);
 
 pub struct Config {
     pub role: Role,
@@ -127,17 +135,30 @@ async fn connect(cfg: &Config, listen: SocketAddr, peer: SocketAddr) -> anyhow::
 
     // What went wrong last, not to repeat it.
     let mut complaint = String::new();
+    // Begun because the last session did not seem to work any more.
+    let mut replacement = None;
     loop {
-        let session = tokio::select! {
-            session = builder(cfg).connect(any_addr(peer), peer, ATTEMPT) => session,
-            // Would be out of date by the time there is a session.
-            () = async { while outgoing.recv().await.is_some() {} } => unreachable!(),
+        let session = match replacement.take() {
+            Some(session) => Ok(session),
+            None => tokio::select! {
+                session = builder(cfg).connect(any_addr(peer), peer, ATTEMPT) => session,
+                // Would be out of date by the time there is a session.
+                () = async { while outgoing.recv().await.is_some() {} } => unreachable!(),
+            },
         };
         let error = match session {
             Ok(session) => {
                 println!("connected to {peer}");
                 complaint.clear();
-                carry(session, &mut local, &mut outgoing, cfg).await
+                let contact = session.sender().contact();
+                tokio::select! {
+                    error = carry(session, &mut local, &mut outgoing, cfg) => error,
+                    session = replace(contact, cfg, peer) => {
+                        eprintln!("no answer from the old session, beginning a new one");
+                        replacement = Some(session);
+                        continue;
+                    }
+                }
             }
             Err(TransportError::Io(e)) if is_permanent(e.kind()) => {
                 return Err(e).context("opening the tunnel's socket")
@@ -150,6 +171,38 @@ async fn connect(cfg: &Config, listen: SocketAddr, peer: SocketAddr) -> anyhow::
             complaint = error;
         }
         sleep(RETRY.min(cfg.silence)).await;
+    }
+}
+
+/// Whether a session gets no answers, for whatever reason: the other end has been
+/// restarted, this one has another address now, or a NAT has forgotten it.
+fn is_cut_off(contact: &Contact) -> bool {
+    contact.unanswered().is_some_and(|time| time >= NO_ANSWER)
+}
+
+/// Wait until a session does not work any more but a new one does.  If the link
+/// was interrupted, whichever hears from the other end first goes on.
+async fn replace(contact: Contact, cfg: &Config, peer: SocketAddr) -> Session {
+    const CHECK: Duration = Duration::from_millis(20);
+    loop {
+        while !is_cut_off(&contact) {
+            sleep(CHECK).await;
+        }
+        let answered = async {
+            while is_cut_off(&contact) {
+                sleep(CHECK).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = answered => {}
+            // From another port, which the other end and any NAT take for new.
+            session = builder(cfg).connect(any_addr(peer), peer, ATTEMPT) => match session {
+                Ok(session) => return session,
+                // The old session ends as well if this goes on.
+                Err(_) => sleep(RETRY).await,
+            },
+        }
     }
 }
 
@@ -189,7 +242,12 @@ async fn serve(cfg: Config, bind: SocketAddr, forward: SocketAddr) -> anyhow::Re
             let remote = session.sender().remote();
             println!("connected to {remote}");
             let (tx, mut outgoing) = mpsc::channel(QUEUE);
-            let mut local = Local::Exit(Exit::new(outlets, remote.ip(), tx));
+            let mut local = Local::Exit(Exit::new(
+                outlets,
+                remote.ip(),
+                session.sender().contact(),
+                tx,
+            ));
             let error = carry(session, &mut local, &mut outgoing, &cfg).await;
             eprintln!("not connected to {remote} any more: {error}");
         });
@@ -257,6 +315,8 @@ async fn send(
     keepalive: Duration,
 ) -> TransportResult<Never> {
     let mut message = Vec::new();
+    let contact = tx.contact();
+    let mut asked = Instant::now();
     loop {
         let next = tokio::select! {
             biased;
@@ -272,6 +332,11 @@ async fn send(
             message.extend_from_slice(&datagram);
         }
         tx.send_message(&message).await?;
+        // The other end reports by itself only once in a while if nothing is lost.
+        if contact.since_answer() >= ASK_AFTER && asked.elapsed() >= ASK_EVERY {
+            tx.send_coded().await?;
+            asked = Instant::now();
+        }
     }
 }
 
@@ -450,6 +515,7 @@ struct Owner {
     /// Distinguishes the sessions of this process.
     session: u64,
     ip: IpAddr,
+    contact: Contact,
     /// Closed once the session has ended.
     outgoing: mpsc::Sender<Item>,
 }
@@ -476,11 +542,12 @@ impl Drop for Outlet {
 }
 
 impl Exit {
-    fn new(outlets: Outlets, ip: IpAddr, outgoing: mpsc::Sender<Item>) -> Self {
+    fn new(outlets: Outlets, ip: IpAddr, contact: Contact, outgoing: mpsc::Sender<Item>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let owner = Owner {
             session: NEXT.fetch_add(1, Ordering::Relaxed),
             ip,
+            contact,
             outgoing,
         };
         Self { outlets, owner }
@@ -510,7 +577,11 @@ impl Outlets {
             // same ones when it has connected anew.
             let before = open.flows.iter().find_map(|(&key, (outlet, _))| {
                 let owned = outlet.owner.lock().unwrap();
-                let left = owned.outgoing.is_closed() || owned.ip == owner.ip;
+                let left = owned.outgoing.is_closed()
+                    || owned.ip == owner.ip
+                    // Its address may have changed.  It tries for longer than this
+                    // before it connects anew.
+                    || owned.contact.quiet() >= NO_ANSWER / 2;
                 (key.1 == flow && left).then_some(key)
             });
             let outlet = match before.and_then(|key| open.flows.remove(&key)) {
@@ -614,6 +685,8 @@ impl<K: Copy + Eq + Hash, T> Table<K, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use delp::codec::encoder::Encoder;
+    use delp::config::EncoderConfig;
 
     #[tokio::test(start_paused = true)]
     async fn gaps_are_filled_within_the_allowance() {
@@ -636,6 +709,34 @@ mod tests {
                 "{sent} packets of {len}"
             );
         }
+    }
+
+    /// The session from the old address has not ended yet.
+    #[tokio::test(start_paused = true)]
+    async fn a_flow_stays_with_an_end_whose_address_changes() {
+        let outlets = Outlets::new("127.0.0.1:9".parse().unwrap());
+        let (outgoing, _open) = mpsc::channel(1);
+        // The port of flow 7 of an end that has just connected and is never heard
+        // from again.
+        let port = |ip: &'static str| {
+            let (outlets, outgoing) = (outlets.clone(), outgoing.clone());
+            async move {
+                let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                let to = socket.local_addr().unwrap();
+                let config = EncoderConfig::builder(100).build().unwrap();
+                let rate = HybridFecRate::default();
+                let encoder = Encoder::new(config, AnyAckPolicy, NoCongestionControl, rate);
+                let contact = Sender::new(encoder, socket, to).contact();
+                let exit = Exit::new(outlets, ip.parse().unwrap(), contact, outgoing);
+                let socket = exit.outlets.get(7, &exit.owner).unwrap();
+                socket.local_addr().unwrap().port()
+            }
+        };
+        let first = port("192.0.2.1").await;
+        tokio::time::advance(NO_ANSWER).await;
+        assert_eq!(port("192.0.2.2").await, first);
+        // Another end that happens to use the same number while this one is there.
+        assert_ne!(port("192.0.2.3").await, first);
     }
 
     #[tokio::test(start_paused = true)]

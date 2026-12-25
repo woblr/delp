@@ -12,6 +12,8 @@ use std::task::{Context, Poll};
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 
+use super::contact::Contact;
+use super::demux::is_feedback;
 use super::handshake::Greeting;
 #[cfg(feature = "secure")]
 use super::secure::SessionKeys;
@@ -19,6 +21,8 @@ use super::secure::SessionKeys;
 #[derive(Clone)]
 pub(super) struct Channel {
     pub(super) socket: Arc<UdpSocket>,
+    /// Shared by all clones.
+    pub(super) contact: Contact,
     /// Present if the session began with a handshake.
     pub(super) greeting: Option<Arc<Greeting>>,
     /// Present if the two ends share a key.
@@ -34,6 +38,7 @@ impl Channel {
     pub(super) fn new(socket: Arc<UdpSocket>) -> Self {
         Self {
             socket,
+            contact: Contact::new(),
             greeting: None,
             #[cfg(feature = "secure")]
             keys: None,
@@ -112,8 +117,11 @@ impl Channel {
         }
         #[cfg(feature = "secure")]
         if let Some(keys) = &self.keys {
-            return keys.open(raw);
+            let packet = keys.open(raw)?;
+            self.contact.on_heard(is_feedback(packet));
+            return Some(packet);
         }
+        self.contact.on_heard(is_feedback(raw));
         Some(raw)
     }
 
