@@ -184,6 +184,14 @@ enum Command {
         /// none are; --feedback-every applies the rest of the time.
         #[arg(long, value_name = "N")]
         feedback_busy: Option<u32>,
+        /// Send repair as soon as feedback asks for it, not along with the next
+        /// symbol.
+        #[arg(long)]
+        repair_at_once: bool,
+        /// Also send a coded packet when no symbol has followed the last one for
+        /// this many milliseconds, once 0.5 % loss was measured.
+        #[arg(long, value_name = "MS")]
+        fill_gaps_ms: Option<f64>,
         /// Average packet loss rate.
         #[arg(long, default_value = "0.05")]
         loss: f64,
@@ -267,6 +275,11 @@ struct TunnelOptions {
     /// more than a quarter of the packets even when it is not.
     #[arg(long, value_name = "RATIO", default_value = "0.5")]
     max_overhead: f64,
+    /// Kilobits per second at most for extra repair packets while datagrams are
+    /// more than 8 ms apart, once the link loses some.  Without them, the loss of
+    /// a datagram is only noticed when a later one arrives.
+    #[arg(long, value_name = "KBPS", default_value = "128")]
+    gap_kbps: u32,
     /// Connect anew after this many seconds without a sign of the other end.
     #[arg(long, default_value = "10")]
     timeout_secs: u64,
@@ -280,6 +293,7 @@ impl TunnelOptions {
             symbol_size: self.symbol_size,
             window: self.window,
             max_overhead: self.max_overhead,
+            gap_kbps: self.gap_kbps,
             silence: Duration::from_secs(self.timeout_secs),
         })
     }
@@ -395,6 +409,8 @@ async fn main() -> anyhow::Result<()> {
             hybrid,
             feedback_every,
             feedback_busy,
+            repair_at_once,
+            fill_gaps_ms,
             loss,
             burst,
             interval_ms,
@@ -426,6 +442,8 @@ async fn main() -> anyhow::Result<()> {
                 },
                 feedback_every,
                 feedback_busy,
+                repair_at_once,
+                fill_gaps_us: fill_gaps_ms.map(us),
                 loss,
                 burst: burst.unwrap_or_else(|| sim::independent_burst(loss)),
                 interval_us: us(interval_ms),

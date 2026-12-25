@@ -183,6 +183,32 @@ where
         Ok(out)
     }
 
+    /// The coded packets that the [`FecRateController`] wants to send without
+    /// waiting for the next source symbol.
+    ///
+    /// Call this after [`handle_feedback`](Self::handle_feedback).  Otherwise the
+    /// repair goes along with the next source symbol, which is late if those are
+    /// far apart.
+    pub fn generate_repair(&mut self) -> Result<Vec<EncoderOutput>> {
+        let mut out = Vec::new();
+        if self.window.is_empty() {
+            return Ok(out);
+        }
+        let ids = self.window.id_slice();
+        let state = make_state(
+            &self.config,
+            &self.window,
+            &ids,
+            self.next_coded_id,
+            self.receiver_high_id,
+            self.loss_rate,
+        );
+        for _ in 0..self.fec.repair_packets_to_generate(state) {
+            out.extend(self.generate_coded()?);
+        }
+        Ok(out)
+    }
+
     /// Per-generation coded-ID cycle length for the active strategy/field.
     ///
     /// Each generation cycles through this many distinct coded IDs before

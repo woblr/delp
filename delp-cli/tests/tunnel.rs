@@ -3,14 +3,29 @@
 use std::collections::HashSet;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_delp");
 /// Only reached if something hangs, also on a busy machine.
 const LIMIT: Duration = Duration::from_secs(30);
+
+/// Held while a process is started and while [`free_addr`] tries out a port.  On
+/// macOS a new process may inherit a socket that another thread is opening at
+/// that moment, and the port would stay taken for as long as the process runs.
+static STARTING: Mutex<()> = Mutex::new(());
+
+fn spawn(command: &mut Command) -> Child {
+    let _guard = STARTING.lock().unwrap();
+    command.spawn().unwrap()
+}
+
+fn output(command: &mut Command) -> Output {
+    let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    spawn(command).wait_with_output().unwrap()
+}
 
 /// Ends the process with the test.
 struct Tunnel(Child);
@@ -29,7 +44,7 @@ fn tunnel(args: &[&str], addrs: [(&str, SocketAddr); 2], key: &str) -> Tunnel {
     for (flag, addr) in addrs {
         command.arg(flag).arg(addr.to_string());
     }
-    Tunnel(command.stdout(Stdio::null()).spawn().unwrap())
+    Tunnel(spawn(command.stdout(Stdio::null())))
 }
 
 fn connect(listen: SocketAddr, peer: SocketAddr, key: &str) -> Tunnel {
@@ -43,7 +58,7 @@ fn serve(bind: SocketAddr, forward: SocketAddr, key: &str) -> Tunnel {
 fn keygen(name: &str) -> String {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_file(&path);
-    let out = Command::new(BIN).arg("keygen").arg(&path).output().unwrap();
+    let out = output(Command::new(BIN).arg("keygen").arg(&path));
     assert!(out.status.success(), "{out:?}");
     path.into_os_string().into_string().unwrap()
 }
@@ -56,6 +71,7 @@ fn free_addr() -> SocketAddr {
     loop {
         let port = 10_000 + (offset + NEXT.fetch_add(1, Ordering::Relaxed)) % 9_000;
         let addr = SocketAddr::from(([127, 0, 0, 1], port as u16));
+        let _guard = STARTING.lock().unwrap();
         if UdpSocket::bind(addr).is_ok() {
             return addr;
         }
@@ -273,6 +289,49 @@ fn does_not_flood_the_link_with_repair() {
     assert!((N..N * 17 / 10).contains(&sent), "{sent} packets for {N}");
 }
 
+/// The next datagram comes before the tunnel takes this for a pause.
+#[test]
+fn fills_gaps_between_datagrams() {
+    let key = keygen("tunnel_gaps.key");
+    let key = key.as_str();
+    let packets_per_datagram = |kbps: &str| {
+        let (near, far) = (free_addr(), free_addr());
+        let service = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let _serve = serve(far, service.local_addr().unwrap(), key);
+        let (link, packets) = counting_link(far, 10);
+        let _connect = tunnel(
+            &["connect", "--gap-kbps", kbps],
+            [("--listen", near), ("--peer", link)],
+            key,
+        );
+        // Only the first question is answered, as the answers would have to be
+        // acknowledged with more packets.
+        std::thread::spawn(move || {
+            let mut buf = [0; 2000];
+            let (n, from) = service.recv_from(&mut buf[2..]).unwrap();
+            service.send_to(&buf[..n + 2], from).unwrap();
+            while service.recv(&mut buf).is_ok() {}
+        });
+        let socket = program(near);
+        ask(&socket, b"hello", LIMIT).expect("no answer");
+
+        const N: u32 = 200;
+        let before = packets.load(Ordering::Relaxed);
+        for _ in 0..N {
+            socket.send(&[1; 100]).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        f64::from(packets.load(Ordering::Relaxed) - before) / f64::from(N)
+    };
+    let (filled, not_filled) = std::thread::scope(|s| {
+        let filled = s.spawn(|| packets_per_datagram("128"));
+        let not_filled = packets_per_datagram("0");
+        (filled.join().unwrap(), not_filled)
+    });
+    println!("{filled} and {not_filled} packets per datagram");
+    assert!(filled > 1.75 && filled > not_filled + 0.4);
+}
+
 #[test]
 fn either_end_may_be_restarted() {
     let key = keygen("tunnel_restart.key");
@@ -310,11 +369,8 @@ fn says_what_is_wrong() {
     let held = UdpSocket::bind("127.0.0.1:0").unwrap();
     let taken = held.local_addr().unwrap().to_string();
     let run = |args: &[&str]| {
-        Command::new(BIN)
-            .args(["tunnel", "serve", "--forward", "127.0.0.1:9"])
-            .args(args)
-            .output()
-            .unwrap()
+        let forward = ["tunnel", "serve", "--forward", "127.0.0.1:9"];
+        output(Command::new(BIN).args(forward).args(args))
     };
     let bind = ["--bind", &taken, "--key-file", &key];
     let cases: [(&[&str], &str); 5] = [

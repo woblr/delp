@@ -86,6 +86,8 @@ Datagrams keep their boundaries and arrive as soon as they are there, so not alw
 
 A datagram of up to 1354 bytes takes one packet, longer ones several (`--symbol-size`, default 1360). Packets are usually up to 80 bytes longer than the symbols, so set the MTU of a VPN inside the tunnel accordingly. There is no congestion control: the programs have to take care of that, as they do without the tunnel. `--max-overhead` (default 0.5 repair packets per datagram) keeps the tunnel from flooding a full link with repair; raise it if the link loses more than a quarter of the packets even when it is not full.
 
+While datagrams are more than 8 ms apart, as those of games and calls are, and the link loses at least 0.5 %, a repair packet follows each of them. Otherwise a loss would only be noticed when a later datagram arrives. At 60 datagrams of 100 bytes per second this takes about twice the bandwidth, and at 10 % loss in bursts of 3 packets the datagrams lost or later than 100 ms went from 10.5 % to 2.6 % (emulated link, 25 ms one-way delay). `--gap-kbps` limits these packets (default 128 kbit/s; 0 turns them off).
+
 **Simulation.** Runs the codec over a simulated network with bursty loss (Gilbert-Elliott), delay and jitter, and reports residual loss, overhead and delivery latency. It uses virtual time and a seed, so results are reproducible.
 
     delp sim --loss 0.1 --burst 5 --fec 1:2 --window 64
@@ -93,6 +95,8 @@ A datagram of up to 1354 bytes takes one packet, longer ones several (`--symbol-
     delp sim --loss 0.1 --burst 5 --fec 1:4 --window 128 --max-wait-ms 125 --playout-ms 150
 
 `--unordered` delivers each symbol as soon as it is there instead of in order.
+
+`--interval-ms` sets the time between symbols. For symbols that are far apart, `--repair-at-once` sends repair when feedback asks for it instead of with the next symbol, and `--fill-gaps-ms 8` sends a coded packet once no symbol has followed for 8 ms; `delp tunnel` does both.
 
 `--field gf16` simulates GF(2⁴) instead of GF(2⁸).
 
@@ -125,6 +129,7 @@ Library:
 - `HybridFecRate::max_overhead` / `SessionBuilder::max_overhead`: a limit on that redundancy, for senders that may exceed what the link takes. Without one, and without pacing, they repair the losses that they cause and make them worse.
 - `LossAwareFeedbackPolicy`: feedback as soon as symbols go missing and often until they are recovered, rarely otherwise. `SessionBuilder::build_adaptive` sets up an async session with both.
 - `FecSender::flush`: repairs the end of a stream, which no further packets would, until the receiver has acknowledged everything or a time limit passes. Closing a `SinkSender` does the same.
+- `FecSender::answer_feedback`: sends repair as soon as the receiver asks for it, while the application waits for the next symbol to send. Otherwise repair goes along with that symbol. `Encoder::generate_repair` is the same without the transport.
 - `FecSender::pacing`: congestion control for the async transport. Measures the link's bandwidth and round-trip time and sends no faster than it can take. Off by default. `delp::pace::PacedPath` does the same for applications with their own I/O, also without the standard library. It is told the time as a `Duration`, as `Decoder` is.
 - `SessionBuilder::connect`: a handshake in which each end announces its symbol size, field and window, so that the two need not be configured alike. Repeated until both ends know that it worked. Not authenticated without a key.
 - `SessionBuilder::accept` (feature `secure`): the same for an end that does not know where the other one is, for example behind a NAT. Takes the first peer that has the key.
