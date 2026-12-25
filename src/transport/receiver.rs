@@ -14,6 +14,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{ready, Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::io::ReadBuf;
@@ -28,6 +29,10 @@ use crate::wire::DelpPacket;
 use super::demux::{self, Link};
 use super::{TransportError, TransportResult};
 
+/// Longest time from the arrival of a coded packet to the next feedback, unless
+/// [`FecReceiver::feedback_delay`] sets another.
+pub(super) const FEEDBACK_DELAY: Duration = Duration::from_millis(10);
+
 // ── FecReceiver ───────────────────────────────────────────────────────────
 
 /// Async FEC receiver wrapping a [`Decoder`] over a UDP socket.
@@ -35,7 +40,8 @@ use super::{TransportError, TransportResult};
 /// # Generic parameters
 ///
 /// - `P` — [`FeedbackPolicy`]: controls when window-update packets are sent
-///   back to the encoder.
+///   back to the encoder.  A coded packet is answered within
+///   [`feedback_delay`](Self::feedback_delay) even if the policy stays silent.
 pub struct FecReceiver<P: FeedbackPolicy> {
     decoder: Decoder<P>,
     socket: Arc<UdpSocket>,
@@ -48,7 +54,11 @@ pub struct FecReceiver<P: FeedbackPolicy> {
     link: Option<Link>,
     /// Moment the decoder's clock counts from.
     epoch: Instant,
-    /// Fires at the decoder's next deadline; used by the `Stream` impl.
+    /// See [`Self::feedback_delay`].
+    feedback_delay: Option<Duration>,
+    /// When to report on a coded packet that no feedback has followed yet.
+    report_at: Option<Instant>,
+    /// Fires at the next deadline; used by the `Stream` impl.
     timer: Option<Pin<Box<Sleep>>>,
     symbols_lost: u64,
     datagrams_rejected: u64,
@@ -70,6 +80,8 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
             rx_buf: vec![0u8; 65536],
             link: None,
             epoch: Instant::now(),
+            feedback_delay: Some(FEEDBACK_DELAY),
+            report_at: None,
             timer: None,
             symbols_lost: 0,
             datagrams_rejected: 0,
@@ -81,9 +93,20 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
         self
     }
 
+    /// Longest time from the arrival of a coded packet to the next feedback
+    /// (default: 10 ms).  `None` leaves feedback to the [`FeedbackPolicy`].
+    ///
+    /// The policy only runs when a packet arrives, so it cannot report on the
+    /// last ones of a stream.  [`FecSender::flush`](super::FecSender::flush)
+    /// relies on this answer.
+    pub fn feedback_delay(mut self, delay: Option<Duration>) -> Self {
+        self.feedback_delay = delay;
+        self
+    }
+
     // ── Receiving ─────────────────────────────────────────────────────────
 
-    /// Wait for and process one UDP datagram, or the decoder's next deadline.
+    /// Wait for and process one UDP datagram, or the next deadline.
     ///
     /// Recovered symbols end up in `ready`; feedback packets are sent back to
     /// `encoder_addr`.
@@ -96,7 +119,7 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
                 self.ingest_from_socket(n, src)
             }
             () = async { sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
-                self.expire()
+                self.on_deadline()
             }
         };
         for fb in feedback {
@@ -106,15 +129,25 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
         Ok(())
     }
 
-    /// When the decoder wants to give up on missing symbols, if at all.
+    /// When the decoder wants to give up on missing symbols or a report is due,
+    /// if at all.
     fn deadline(&self) -> Option<Instant> {
         // One too far away to represent will not be reached either.
-        self.epoch.checked_add(self.decoder.next_deadline()?)
+        let expiry = self
+            .decoder
+            .next_deadline()
+            .and_then(|at| self.epoch.checked_add(at));
+        [expiry, self.report_at].into_iter().flatten().min()
     }
 
-    fn expire(&mut self) -> Vec<Vec<u8>> {
+    fn on_deadline(&mut self) -> Vec<Vec<u8>> {
         let events = self.decoder.handle_timeout(self.epoch.elapsed());
-        self.queue(events)
+        let mut feedback = self.queue(events);
+        if self.report_at.is_some_and(|at| at <= Instant::now()) {
+            self.report_at = None;
+            feedback.push(self.decoder.feedback());
+        }
+        feedback
     }
 
     /// Process the first `n` bytes of `rx_buf`.
@@ -139,14 +172,28 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
     /// counted and dropped; it must not end the session.
     fn ingest(&mut self, raw: &[u8]) -> Vec<Vec<u8>> {
         self.decoder.set_time(self.epoch.elapsed());
+        let mut coded = false;
         let events = match DelpPacket::parse(raw) {
             Ok(DelpPacket::Source(p)) => self.decoder.handle_source(&p),
-            Ok(DelpPacket::Coded(p)) => self.decoder.handle_coded(&p),
+            Ok(DelpPacket::Coded(p)) => {
+                coded = true;
+                self.decoder.handle_coded(&p)
+            }
             Ok(DelpPacket::Feedback(_)) => return Vec::new(),
             Err(e) => Err(e),
         };
         match events {
-            Ok(events) => self.queue(events),
+            Ok(events) => {
+                let feedback = self.queue(events);
+                if !feedback.is_empty() {
+                    self.report_at = None;
+                } else if coded && self.report_at.is_none() {
+                    self.report_at = self
+                        .feedback_delay
+                        .and_then(|delay| Instant::now().checked_add(delay));
+                }
+                feedback
+            }
             Err(error) => {
                 debug!(%error, "rejected datagram");
                 self.datagrams_rejected += 1;
@@ -226,7 +273,7 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
 }
 
 impl<P: FeedbackPolicy> FecReceiver<P> {
-    /// Ready once the decoder's next deadline has passed.
+    /// Ready once the next deadline has passed.
     fn poll_deadline(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         let Some(at) = self.deadline() else {
             return Poll::Pending;
@@ -263,7 +310,7 @@ impl<P: FeedbackPolicy + Unpin> futures_core::Stream for FecReceiver<P> {
                 match this.socket.poll_recv_from(cx, &mut buf) {
                     Poll::Pending => {
                         ready!(this.poll_deadline(cx));
-                        this.expire()
+                        this.on_deadline()
                     }
                     Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(TransportError::Io(e)))),
                     Poll::Ready(Ok(src)) => {

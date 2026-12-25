@@ -7,9 +7,13 @@
 //! Feedback packets arriving from the remote decoder are drained via
 //! [`FecSender::recv_feedback`].  Call it periodically (e.g. in a `select!`
 //! branch) to keep the encoder's window and rate controller up to date.
+//!
+//! Redundancy is only sent along with source symbols, so nothing repairs the
+//! last ones of a stream.  Call [`FecSender::flush`] when there is nothing more
+//! to send for now.
 
 use std::collections::VecDeque;
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -19,14 +23,18 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
-use tokio::time::{sleep, timeout, Sleep};
+use tokio::time::{sleep, sleep_until, timeout, Instant, Sleep};
 
 use crate::codec::encoder::{Encoder, EncoderOutput};
 use crate::config::BackpressureMode;
-use crate::policy::{CongestionControl, FecRateController, ReceiverId, WindowPolicy};
+use crate::policy::defaults::HybridFecRate;
+use crate::policy::{
+    CongestionControl, FecRateController, ReceiverId, SourceSymbolId, WindowPolicy,
+};
 use crate::wire::feedback::FeedbackPacket;
 
 use super::demux::{self, Link};
+use super::receiver::FEEDBACK_DELAY;
 use super::{TransportError, TransportResult};
 
 // ── FecSender ────────────────────────────────────────────────────────────
@@ -55,6 +63,132 @@ where
     rx_buf: Vec<u8>,
     /// Connection to the receiver half when both share the socket.
     link: Option<Link>,
+    path: Path,
+}
+
+/// What [`FecSender::flush`] needs to know about the way to the receiver.
+struct Path {
+    /// Source symbols not acknowledged yet, and when they were sent.
+    sent_at: VecDeque<(SourceSymbolId, Instant)>,
+    /// When the latest coded packets were sent.
+    coded_at: VecDeque<Instant>,
+    /// Shortest time from sending a symbol to its acknowledgment.  Not an
+    /// average: a symbol that was lost and recovered later takes far longer.
+    min_rtt: Option<Duration>,
+    /// When the latest packet was sent.
+    last_send: Instant,
+    /// Equations the receiver holds for symbols it is missing.
+    unused: usize,
+}
+
+impl Path {
+    /// Packets of a kind timed at most.  Without feedback nothing else removes
+    /// them.
+    const MAX_TIMED: usize = 1024;
+
+    fn new() -> Self {
+        Self {
+            sent_at: VecDeque::new(),
+            coded_at: VecDeque::new(),
+            min_rtt: None,
+            last_send: Instant::now(),
+            unused: 0,
+        }
+    }
+
+    fn on_source(&mut self, id: SourceSymbolId) {
+        if self.sent_at.len() >= Self::MAX_TIMED {
+            self.sent_at.pop_front();
+        }
+        self.last_send = Instant::now();
+        self.sent_at.push_back((id, self.last_send));
+    }
+
+    fn on_coded(&mut self) {
+        if self.coded_at.len() >= Self::MAX_TIMED {
+            self.coded_at.pop_front();
+        }
+        self.last_send = Instant::now();
+        self.coded_at.push_back(self.last_send);
+    }
+
+    fn on_feedback(&mut self, fp: &FeedbackPacket) {
+        self.unused = fp.nb_not_used_coded as usize;
+        // The newest symbol received is the one that was in flight last.
+        let Some(high) = fp.acked_ids().last().or(fp.first_src_id.checked_sub(1)) else {
+            return;
+        };
+        while let Some(&(id, at)) = self.sent_at.front().filter(|&&(id, _)| id <= high) {
+            self.sent_at.pop_front();
+            if id == high {
+                let rtt = at.elapsed();
+                self.min_rtt = Some(self.min_rtt.map_or(rtt, |min| min.min(rtt)));
+            }
+        }
+    }
+
+    /// Coded packets the receiver still needs, as of the feedback that has just
+    /// arrived, beyond those on their way.  `window` symbols are not
+    /// acknowledged.
+    fn needed(&mut self, window: usize, loss: f64) -> usize {
+        // What was sent since then cannot be reflected in the feedback.
+        let Some(seen) = self.min_rtt.and_then(|rtt| Instant::now().checked_sub(rtt)) else {
+            return 0;
+        };
+        while self.coded_at.front().is_some_and(|&at| at <= seen) {
+            self.coded_at.pop_front();
+        }
+        let sources = self.sent_at.iter().filter(|&&(_, at)| at > seen).count();
+        let missing = window.saturating_sub(sources + self.unused);
+        HybridFecRate::repair_size(missing, loss).saturating_sub(self.coded_at.len())
+    }
+
+    /// How long an answer takes to arrive.
+    fn answer_time(&self) -> Duration {
+        self.min_rtt
+            .map_or(INITIAL_WAIT, |rtt| rtt * 3 / 2 + 2 * FEEDBACK_DELAY)
+    }
+}
+
+/// Wait for an answer while the round-trip time is unknown.
+const INITIAL_WAIT: Duration = Duration::from_millis(100);
+/// Longest time between coded packets while flushing.
+const MAX_WAIT: Duration = Duration::from_secs(1);
+/// Repair packets sent at most in response to one feedback packet.
+const MAX_REPAIR: usize = 64;
+
+/// Progress of a [`FecSender::flush`].
+struct Flush {
+    give_up: Option<Instant>,
+    /// Coded packets to send as soon as congestion control permits.
+    owed: usize,
+    /// Encoded, but not accepted by the socket yet.
+    packet: Option<Vec<u8>>,
+    /// When to start sending at intervals if nothing seems to be missing.
+    patient_until: Instant,
+    /// Shortest time between coded packets that nobody asked for.
+    interval: Duration,
+    last_heard: Instant,
+    timer: Pin<Box<Sleep>>,
+}
+
+impl Flush {
+    fn new(limit: Duration, path: &Path) -> Self {
+        let now = Instant::now();
+        Self {
+            // One too far away to represent will not be reached either.
+            give_up: now.checked_add(limit),
+            // Repairs a single loss at once, and asks for an answer.
+            owed: 1,
+            packet: None,
+            patient_until: now + path.answer_time(),
+            // Fixed now, while symbols that arrive directly still time the
+            // path.  What a flush repairs only looks like a long round trip.
+            interval: PROBE_INTERVAL.max(path.min_rtt.unwrap_or_default() / 4),
+            last_heard: now,
+            timer: Box::pin(sleep_until(now)),
+        }
+    }
 }
 
 /// How often a blocked congestion controller is asked again while no feedback
@@ -82,6 +216,7 @@ where
             receiver_id,
             rx_buf: vec![0u8; 65536],
             link: None,
+            path: Path::new(),
         }
     }
 
@@ -113,15 +248,23 @@ where
                 res?;
             }
         }
-        let packets = self.encoder.submit_source(data)?;
-        for pkt in packets {
-            let raw = match pkt {
-                EncoderOutput::Source(b) => b,
-                EncoderOutput::Coded(b) => b,
-            };
+        for raw in self.encode(data)? {
             self.socket.send_to(&raw, self.remote).await?;
         }
         Ok(())
+    }
+
+    /// The packets to send for one source symbol, which is taken as sent now.
+    fn encode(&mut self, data: Bytes) -> TransportResult<impl Iterator<Item = Vec<u8>>> {
+        let id = self.encoder.next_source_id();
+        let packets = self.encoder.submit_source(data)?;
+        self.path.on_source(id);
+        for _ in 1..packets.len() {
+            self.path.on_coded();
+        }
+        Ok(packets.into_iter().map(|pkt| match pkt {
+            EncoderOutput::Source(b) | EncoderOutput::Coded(b) => b,
+        }))
     }
 
     /// Attempt to generate and send one additional coded packet.
@@ -129,6 +272,7 @@ where
     /// Returns `Ok(true)` if a coded packet was sent, `Ok(false)` if the
     /// window is empty, and `Err` on exhaustion or socket failure.
     pub async fn send_coded(&mut self) -> TransportResult<bool> {
+        self.path.on_coded();
         match self.encoder.generate_coded()? {
             None => Ok(false),
             Some(EncoderOutput::Coded(raw)) => {
@@ -139,6 +283,89 @@ where
                 self.socket.send_to(&raw, self.remote).await?;
                 Ok(true)
             }
+        }
+    }
+
+    /// Repair what has been sent so far until the receiver has acknowledged all
+    /// of it, for at most `limit`.
+    ///
+    /// Call this at the end of a stream or before a pause: the
+    /// [`FecRateController`] only adds redundancy to source symbols that are
+    /// being sent, so without it the last ones stay lost if they get lost.
+    /// Sends one coded packet at once and others at intervals, as either they or
+    /// the answers may get lost, plus as many as the receiver turns out to need.
+    ///
+    /// Returns `true` once the encoder's window is empty.  The receiver also
+    /// acknowledges symbols it has given up on, and symbols evicted by
+    /// [`BackpressureMode::EvictOldest`] are no longer waited for.  Returns
+    /// `false` if `limit` passes first; the symbols stay in the window.
+    ///
+    /// The receiver only answers while its application is receiving: it has to
+    /// go on for a moment after the last symbol.
+    ///
+    /// Can be cancelled at any time, for example in a `select!` that also waits
+    /// for more data to send.
+    pub async fn flush(&mut self, limit: Duration) -> TransportResult<bool> {
+        let mut flush = Flush::new(limit, &self.path);
+        poll_fn(|cx| self.poll_flush_with(&mut flush, cx)).await
+    }
+
+    fn poll_flush_with(
+        &mut self,
+        flush: &mut Flush,
+        cx: &mut Context<'_>,
+    ) -> Poll<TransportResult<bool>> {
+        loop {
+            while let Poll::Ready(res) = self.poll_feedback(cx) {
+                res?;
+                flush.last_heard = Instant::now();
+                let window = self.encoder.window_size();
+                let needed = self.path.needed(window, self.encoder.loss_rate());
+                flush.owed = needed.min(MAX_REPAIR);
+            }
+            if self.encoder.window_size() == 0 {
+                return Poll::Ready(Ok(true));
+            }
+            let now = Instant::now();
+            if flush.give_up.is_some_and(|at| at <= now) {
+                return Poll::Ready(Ok(false));
+            }
+
+            if flush.packet.is_none() && flush.owed > 0 && self.encoder.can_send() {
+                flush.owed -= 1;
+                if let Some(EncoderOutput::Coded(raw)) = self.encoder.generate_coded()? {
+                    flush.packet = Some(raw);
+                }
+            }
+            if let Some(raw) = &flush.packet {
+                if let Poll::Ready(res) = self.socket.poll_send_to(cx, raw, self.remote) {
+                    res?;
+                    flush.packet = None;
+                    self.path.on_coded();
+                    continue;
+                }
+            }
+
+            let wake = if flush.owed > 0 {
+                now + CC_RETRY
+            } else {
+                let silence = now - flush.last_heard;
+                // Ever more rarely if the receiver seems to be gone.
+                let interval = flush.interval.max(silence / 32).min(MAX_WAIT);
+                let mut at = self.path.last_send + interval;
+                if self.encoder.loss_rate() == 0.0 {
+                    // Probably nothing is missing.
+                    at = at.max(flush.patient_until);
+                }
+                if at <= now && flush.packet.is_none() {
+                    flush.owed = 1;
+                    continue;
+                }
+                at.max(now + CC_RETRY)
+            };
+            let wake = flush.give_up.map_or(wake, |at| at.min(wake));
+            flush.timer.as_mut().reset(wake);
+            ready!(flush.timer.as_mut().poll(cx));
         }
     }
 
@@ -204,7 +431,7 @@ where
     fn ingest_from_socket(&mut self, n: usize, src: SocketAddr) -> bool {
         let raw = &self.rx_buf[..n];
         if demux::is_feedback(raw) {
-            ingest_feedback(&mut self.encoder, raw, src)
+            ingest_feedback(&mut self.encoder, &mut self.path, raw, src)
         } else {
             // Data for the receiver half, if there is one.
             if let Some(link) = &self.link {
@@ -215,7 +442,7 @@ where
     }
 
     fn ingest(&mut self, raw: &[u8], src: SocketAddr) -> bool {
-        ingest_feedback(&mut self.encoder, raw, src)
+        ingest_feedback(&mut self.encoder, &mut self.path, raw, src)
     }
 
     // ── Accessors ─────────────────────────────────────────────────────────
@@ -252,6 +479,10 @@ where
 /// and backpressure is [`BackpressureMode::Reject`], it is not ready until the
 /// receiver has acknowledged something; meanwhile it keeps sending coded
 /// packets so that a lost tail or lost feedback cannot stall it.
+///
+/// Closing the sink repairs the end of the stream as [`FecSender::flush`] does,
+/// for at most [`close_timeout`](Self::close_timeout).  Flushing it only hands
+/// the packets to the socket.
 pub struct SinkSender<W, C, F>
 where
     W: WindowPolicy,
@@ -262,6 +493,9 @@ where
     pending: VecDeque<Vec<u8>>,
     /// Running while blocked; sends another coded packet when it fires.
     probe: Option<Pin<Box<Sleep>>>,
+    close_timeout: Duration,
+    /// Present while closing.
+    closing: Option<Flush>,
 }
 
 /// Interval between coded packets while the sink waits for feedback.
@@ -278,7 +512,17 @@ where
             inner: FecSender::new(encoder, socket, remote),
             pending: VecDeque::new(),
             probe: None,
+            close_timeout: Duration::from_secs(1),
+            closing: None,
         }
+    }
+
+    /// How long closing waits for the receiver to acknowledge everything
+    /// (default: 1 s).  It succeeds either way; if symbols are left in the
+    /// window of `inner().encoder()`, they were not acknowledged in time.
+    pub fn close_timeout(mut self, limit: Duration) -> Self {
+        self.close_timeout = limit;
+        self
     }
 
     pub fn inner(&self) -> &FecSender<W, C, F> {
@@ -301,6 +545,7 @@ where
         while let Some(pkt) = self.pending.front() {
             ready!(self.inner.socket.poll_send_to(cx, pkt, self.inner.remote))?;
             self.pending.pop_front();
+            self.inner.path.last_send = Instant::now();
         }
         Poll::Ready(Ok(()))
     }
@@ -351,14 +596,8 @@ where
     }
 
     fn start_send(mut self: Pin<&mut Self>, data: Bytes) -> Result<(), Self::Error> {
-        let packets = self.inner.encoder.submit_source(data)?;
-        for pkt in packets {
-            let raw = match pkt {
-                EncoderOutput::Source(b) => b,
-                EncoderOutput::Coded(b) => b,
-            };
-            self.pending.push_back(raw);
-        }
+        let packets = self.inner.encode(data)?;
+        self.pending.extend(packets);
         Ok(())
     }
 
@@ -367,7 +606,14 @@ where
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.poll_flush(cx)
+        let this = self.get_mut();
+        ready!(this.poll_drain(cx))?;
+        let limit = this.close_timeout;
+        let path = &this.inner.path;
+        let closing = this.closing.get_or_insert_with(|| Flush::new(limit, path));
+        ready!(this.inner.poll_flush_with(closing, cx))?;
+        this.closing = None;
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -375,7 +621,12 @@ where
 
 /// Feed one feedback datagram to the encoder.  Returns `false` if it is
 /// malformed; those are dropped, as anyone can send to a UDP port.
-fn ingest_feedback<W, C, F>(encoder: &mut Encoder<W, C, F>, raw: &[u8], src: SocketAddr) -> bool
+fn ingest_feedback<W, C, F>(
+    encoder: &mut Encoder<W, C, F>,
+    path: &mut Path,
+    raw: &[u8],
+    src: SocketAddr,
+) -> bool
 where
     W: WindowPolicy,
     C: CongestionControl,
@@ -384,6 +635,7 @@ where
     match FeedbackPacket::parse(raw) {
         Ok(fp) => {
             encoder.handle_feedback(addr_to_receiver_id(src), &fp);
+            path.on_feedback(&fp);
             true
         }
         Err(_) => false,

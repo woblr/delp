@@ -123,10 +123,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  sent source symbol {i}");
             sleep(Duration::from_millis(5)).await;
         }
-        // Give the receiver time to drain and send feedback.
-        sleep(Duration::from_millis(500)).await;
-        let fb = sender.recv_feedback().await.unwrap();
-        println!("\nSender received {fb} feedback packet(s)");
+        // Nothing follows the last symbols that would repair them.
+        let complete = sender.flush(Duration::from_secs(5)).await.unwrap();
+        println!("\nEverything acknowledged: {complete}");
     });
 
     // ── Receiver task ─────────────────────────────────────────────────────
@@ -143,6 +142,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             assert_eq!(id as usize, expected_id, "out-of-order delivery");
         }
         println!("\nAll {N_SYMBOLS} symbols delivered in order.");
+        // Stay around for a moment to acknowledge the last ones.
+        let _ = tokio::time::timeout(Duration::from_millis(500), receiver.recv_source()).await;
     });
 
     // ── Run ───────────────────────────────────────────────────────────────
