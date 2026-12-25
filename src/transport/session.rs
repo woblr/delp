@@ -110,14 +110,17 @@ where
 
 use crate::config::{BackpressureMode, Field, MatrixStrategy};
 use crate::policy::defaults::{
-    AnyAckPolicy, ConstantFecRate, ConstantFeedbackPolicy, NoCongestionControl,
+    AnyAckPolicy, ConstantFecRate, ConstantFeedbackPolicy, HybridFecRate, LossAwareFeedbackPolicy,
+    NoCongestionControl,
 };
 use crate::{DefaultDecoder, DefaultEncoder};
 
 /// Builder for the most common session configuration.
 ///
-/// Uses default policies (AnyAck, no congestion control, constant FEC rate,
-/// periodic feedback) and binds a new UDP socket for you.
+/// Binds a new UDP socket for you and uses default policies: AnyAck, no
+/// congestion control, and either a constant FEC rate with periodic feedback
+/// ([`build`](Self::build)) or redundancy that follows the measured loss
+/// ([`build_adaptive`](Self::build_adaptive)).
 ///
 /// ```rust,ignore
 /// let session = SessionBuilder::new()
@@ -129,13 +132,13 @@ use crate::{DefaultDecoder, DefaultEncoder};
 /// ```
 pub struct SessionBuilder {
     symbol_size: usize,
-    window_capacity: usize,
+    window_capacity: Option<usize>,
     fec_numer: usize,
     fec_denom: usize,
     field: Field,
     strategy: MatrixStrategy,
     backpressure: BackpressureMode,
-    feedback_every: u32,
+    feedback_every: Option<u32>,
     max_wait: Option<Duration>,
 }
 
@@ -143,13 +146,13 @@ impl Default for SessionBuilder {
     fn default() -> Self {
         Self {
             symbol_size: 1024,
-            window_capacity: 32,
+            window_capacity: None,
             fec_numer: 1,
             fec_denom: 4,
             field: Field::Gf2_8,
             strategy: MatrixStrategy::Vandermonde,
             backpressure: BackpressureMode::Reject,
-            feedback_every: 8,
+            feedback_every: None,
             max_wait: None,
         }
     }
@@ -164,10 +167,14 @@ impl SessionBuilder {
         self.symbol_size = v;
         self
     }
+    /// Symbols the encoder keeps for repair (default: 32, or 128 with
+    /// [`Self::build_adaptive`]).
     pub fn window_capacity(mut self, v: usize) -> Self {
-        self.window_capacity = v;
+        self.window_capacity = Some(v);
         self
     }
+    /// Coded packets per source packets (default: 1 per 4).  Not used by
+    /// [`Self::build_adaptive`].
     pub fn fec_rate(mut self, numer: usize, denom: usize) -> Self {
         self.fec_numer = numer;
         self.fec_denom = denom;
@@ -186,9 +193,10 @@ impl SessionBuilder {
         self.backpressure = mode;
         self
     }
-    /// Send feedback after this many received packets (default: 8).
+    /// Send feedback after this many received packets (default: 8, or 32 with
+    /// [`Self::build_adaptive`], where it only applies while nothing is missing).
     pub fn feedback_every(mut self, n: u32) -> Self {
-        self.feedback_every = n;
+        self.feedback_every = Some(n);
         self
     }
 
@@ -200,7 +208,7 @@ impl SessionBuilder {
         self
     }
 
-    /// Bind, connect and return a ready-to-use default session.
+    /// Bind and return a ready-to-use session with a constant FEC rate.
     pub async fn build(
         self,
         bind_addr: SocketAddr,
@@ -208,8 +216,53 @@ impl SessionBuilder {
     ) -> TransportResult<
         DelpSession<AnyAckPolicy, NoCongestionControl, ConstantFecRate, ConstantFeedbackPolicy>,
     > {
+        let (enc_cfg, dec_cfg) = self.configs(32, 8)?;
+        let encoder = DefaultEncoder::with_defaults(enc_cfg);
+        let decoder = DefaultDecoder::with_defaults(dec_cfg);
+        let socket = UdpSocket::bind(bind_addr).await?;
+        Ok(DelpSession::new(encoder, decoder, socket, remote))
+    }
+
+    /// Bind and return a session whose redundancy follows the loss the peer
+    /// reports, plus repair of what it is missing: [`HybridFecRate`] and
+    /// [`LossAwareFeedbackPolicy`] with their default settings.
+    ///
+    /// Costs little on a clean link and recovers more than a constant rate on a
+    /// lossy one, but it depends on feedback.  Use it on both ends, call
+    /// [`FecSender::recv_feedback`] regularly while sending, and make the window
+    /// hold more than one round trip's worth of symbols.
+    pub async fn build_adaptive(
+        self,
+        bind_addr: SocketAddr,
+        remote: SocketAddr,
+    ) -> TransportResult<
+        DelpSession<AnyAckPolicy, NoCongestionControl, HybridFecRate, LossAwareFeedbackPolicy>,
+    > {
+        let feedback = match self.feedback_every {
+            Some(idle) => LossAwareFeedbackPolicy::new(idle.min(4), idle),
+            None => LossAwareFeedbackPolicy::default(),
+        };
+        let (enc_cfg, dec_cfg) = self.configs(128, 32)?;
+        let encoder = Encoder::new(
+            enc_cfg,
+            AnyAckPolicy,
+            NoCongestionControl,
+            HybridFecRate::default(),
+        );
+        let decoder = Decoder::new(dec_cfg, feedback);
+        let socket = UdpSocket::bind(bind_addr).await?;
+        Ok(DelpSession::new(encoder, decoder, socket, remote))
+    }
+
+    /// The configurations of both halves, given the defaults that depend on the
+    /// policies.
+    fn configs(
+        &self,
+        window: usize,
+        feedback_every: u32,
+    ) -> TransportResult<(EncoderConfig, DecoderConfig)> {
         let enc_cfg = EncoderConfig::builder(self.symbol_size)
-            .window_capacity(self.window_capacity)
+            .window_capacity(self.window_capacity.unwrap_or(window))
             .fec_rate(self.fec_numer, self.fec_denom)
             .field(self.field)
             .matrix_strategy(self.strategy)
@@ -218,17 +271,10 @@ impl SessionBuilder {
 
         let mut dec_cfg = DecoderConfig::builder(self.symbol_size)
             .field(self.field)
-            .feedback_every(self.feedback_every);
+            .feedback_every(self.feedback_every.unwrap_or(feedback_every));
         if let Some(limit) = self.max_wait {
             dec_cfg = dec_cfg.max_wait(limit);
         }
-        let dec_cfg = dec_cfg.build()?;
-
-        let encoder = DefaultEncoder::with_defaults(enc_cfg);
-        let decoder = DefaultDecoder::with_defaults(dec_cfg);
-
-        let socket = UdpSocket::bind(bind_addr).await?;
-
-        Ok(DelpSession::new(encoder, decoder, socket, remote))
+        Ok((enc_cfg, dec_cfg.build()?))
     }
 }

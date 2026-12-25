@@ -97,8 +97,8 @@ Library:
 - Pluggable strategy traits for window eviction, congestion control, FEC rate, and feedback scheduling.
 - Late recovery: a symbol that has left the sender's window is given up only when the equations already received can no longer yield it. `DecoderConfig::late_recovery` turns this off for applications that prefer a gap over a delay.
 - Deadline-aware delivery: `DecoderConfig::max_wait` limits how long a symbol that has arrived is held back by a missing one, for real-time media with a fixed playout delay. `FecReceiver` keeps the time by itself; a `Decoder` used directly is told the time by the caller.
-- `HybridFecRate`: redundancy sized by the measured loss, plus exactly as many repair packets as the receiver reports missing. Use it with a window that covers more than one round trip.
-- `LossAwareFeedbackPolicy`: feedback as soon as symbols go missing and often until they are recovered, rarely otherwise.
+- `HybridFecRate`: redundancy sized by the measured loss, plus repair for what the receiver reports missing, with an allowance for repair packets that get lost too. Use it with a window that covers more than one round trip.
+- `LossAwareFeedbackPolicy`: feedback as soon as symbols go missing and often until they are recovered, rarely otherwise. `SessionBuilder::build_adaptive` sets up an async session with both.
 - Multi-receiver ACK tracking with cumulative + selective acknowledgment encoding.
 - Optional async UDP transport built on `tokio::net::UdpSocket`, with `Stream` and `Sink` impls.
 - Backpressure flow control — the encoder can return `WindowFull` to the caller instead of evicting unacknowledged symbols.

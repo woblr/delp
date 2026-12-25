@@ -334,7 +334,15 @@ impl<F: FecRateController> Sender<F> {
 pub async fn run(cfg: Config) -> anyhow::Result<()> {
     match cfg.fec {
         Some((n, d)) => run_with(cfg, ConstantFecRate::new(n, d)).await,
-        None => run_with(cfg, HybridFecRate::new(1.5, 0.02, 1.0)).await,
+        // The file is complete when the last symbol is: one more round trip for
+        // a few symbols costs less than extra repair packets for all.
+        None => {
+            run_with(
+                cfg,
+                HybridFecRate::new(1.5, 0.02, 1.0).repair_allowance(false),
+            )
+            .await
+        }
     }
 }
 

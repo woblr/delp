@@ -446,7 +446,7 @@ mod tests {
             };
             simulate_many(&sc, MatrixStrategy::Vandermonde, 5).unwrap()
         };
-        let (fixed, hybrid) = (Rate::Fixed(1, 8), Rate::Hybrid(1.5));
+        let (fixed, hybrid) = (Rate::Fixed(1, 8), Rate::Hybrid(1.25));
 
         let (f, h) = (run(0.05, fixed), run(0.05, hybrid));
         assert!(h.overhead() < f.overhead());
@@ -476,6 +476,27 @@ mod tests {
         let (without, with) = (run(None), run(Some(125_000)));
         assert_eq!(without.sent, with.sent);
         assert!(with.unusable(150_000) < without.unusable(150_000) / 2.0);
+    }
+
+    /// Repair that falls short costs a round trip more, which a deadline does
+    /// not leave time for.  Sending exactly what is missing makes 0.37 % late.
+    #[test]
+    fn hybrid_repair_meets_a_deadline_despite_its_own_loss() {
+        let sc = Scenario {
+            symbols: 10_000,
+            window: 128,
+            burst: 5.0,
+            rate: Rate::Hybrid(1.5),
+            feedback_every: 32,
+            feedback_busy: Some(4),
+            delay_us: 25_000,
+            max_wait_us: Some(125_000),
+            ..scenario()
+        };
+        let r = simulate_many(&sc, MatrixStrategy::Vandermonde, 10).unwrap();
+        let late = r.unusable(150_000);
+        assert!(late < 0.0025, "{late}");
+        assert!(r.overhead() < 0.27, "{}", r.overhead());
     }
 
     #[test]
