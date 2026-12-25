@@ -1,5 +1,5 @@
 // delp for JavaScript: the C interface (../delp-capi/include/delp.h), compiled to
-// WebAssembly by build.sh.  Documented in delp.d.ts.
+// WebAssembly by build.sh.  Documented in delp.d.mts.
 
 const ERRORS = {
   [-1]: "INVALID_ARGUMENT",

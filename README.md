@@ -171,7 +171,7 @@ function answer() {
 channel.onmessage = ({ data }) => { decoder.receive(data, performance.now()); answer(); };
 ```
 
-[delp.d.ts](delp-js/delp.d.ts) documents the interface. `delp.wasm` needs an engine with SIMD instructions; `delp-scalar.wasm` runs on others too, but encodes several times slower. Each has about 230 kB.
+[delp.d.mts](delp-js/delp.d.mts) documents the interface. `delp.wasm` needs an engine with SIMD instructions; `delp-scalar.wasm` runs on others too, but encodes several times slower. Each has about 230 kB.
 
 ## Performance
 

@@ -6,7 +6,7 @@
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
-    ".": { "types": "./delp.d.ts", "default": "./delp.mjs" },
+    ".": { "types": "./delp.d.mts", "default": "./delp.mjs" },
     "./delp.wasm": "./delp.wasm",
     "./delp-scalar.wasm": "./delp-scalar.wasm"
   },

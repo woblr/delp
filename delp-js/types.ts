@@ -1,5 +1,5 @@
 // Checked by CI with the TypeScript compiler, not run: uses everything that
-// delp.d.ts declares.
+// delp.d.mts declares.
 
 import { DelpError, load } from "./delp.mjs";
 import type { Decoder, DecoderOptions, Delp, Encoder, EncoderOptions } from "./delp.mjs";
