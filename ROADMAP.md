@@ -7,7 +7,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 1. **Pacing on shared links.** Up to four paced flows share the links in the tests evenly. On 960 random links (500–10 000 packets/s, 8–200 ms RTT, queues from 12 packets to 4 round trips, 1–8 flows, simulated) more than 20 % of the packets are dropped in 0 of 160 cases with one flow, 7 with two, 13 with three and 81 with eight: with several flows a queue that never empties hides what the round trip would be without it. Next to a modelled TCP flow a paced one gets only 1–12 % of a link with a long queue. Real networks and real TCP are untested. All of that has to come before turning pacing on by default.
 2. **An independent review of the encryption.** The primitives are established ones, the handshake around them is delp's own. An established protocol such as Noise would replace it, but it needs the two ends to agree on who starts.
 3. **AVX-512, and GF(2⁴) sums on aarch64.** The GFNI kernel uses 32-byte vectors; 64-byte ones need Rust 1.89 for the target feature. On aarch64 GF(2⁴) still goes through the symbols one by one. CI has no guaranteed GFNI: some of its x86-64 runners have it and some do not, and the kernel is only tested on those that do.
-4. **WebAssembly bindings.**
+4. **JavaScript in real browsers.** `delp-js` is only tested in Node.js, over a simulated link. Missing are a run in browsers over WebRTC or WebTransport, where timers are coarser than pacing would like, and a package on npm. Rust's own tests do not run on WebAssembly either; a test compares the SIMD code with the portable one instead.
 
 ## Done
 
@@ -124,6 +124,17 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | 64, 0 %, 64 bytes | 71 → 87 | 40 → 123 | 49 → 58 | 36 → 88 | 26 → 67 |
 
   Another program was using the M1 at the time. A single symbol keeps the old AVX2 kernel, which is 13 % faster for that.
+- JavaScript interface (`delp-js`): the C interface compiled to WebAssembly, with no dependencies in the module. `Pacer` and `PacedPath` take the time as a `Duration` instead of an `Instant`, which cannot be had there, so pacing also works without the standard library now; what the simulations in their tests print is exactly the same as before. A kernel for WebAssembly's SIMD instructions makes the codec faster than the portable code. Node.js 22 on an Apple M1, `node bench.mjs`, best of 5 interleaved runs, one coded packet per symbol, MB/s without and with it:
+
+  | Window, symbol size, loss | Encode | Decode |
+  |---|---|---|
+  | 8, 1024, 0 % | 141 → 475 | 548 → 560 |
+  | 64, 1024, 0 % | 22 → 204 | 462 → 495 |
+  | 64, 1024, 10 % | 22 → 211 | 154 → 401 |
+  | 64, 1024, 30 % | 22 → 209 | 66 → 290 |
+  | 64, 64, 0 % | 14 → 32 | 36 → 37 |
+
+  Three later runs, with other programs using the machine, were slower overall, but encoding with a window of 64 and 1024-byte symbols always gained about a factor of 9.
 
 ## Tried or considered, not worth it for now
 

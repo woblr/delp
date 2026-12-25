@@ -9,7 +9,12 @@
 /// | AVX2   | vpshufb         | 32         | AVX2 (x86_64)      |
 /// | SSSE3  | pshufb          | 16         | SSSE3 (x86_64)     |
 /// | NEON   | vqtbl1q_u8      | 16         | NEON (aarch64)     |
+/// | WASM   | i8x16.swizzle   | 16         | simd128 (wasm)     |
 /// | Scalar | nibble table    | 1          | always (fallback)  |
+///
+/// WebAssembly has no run-time detection: a module with instructions that the
+/// engine does not know fails to load.  `simd128` has to be enabled when
+/// compiling.
 ///
 /// The SIMD kernels are left out on soft-float targets such as
 /// `x86_64-unknown-none`, which have no vector registers to use.
@@ -175,6 +180,8 @@ pub(crate) enum Dispatch {
     Ssse3,
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     Neon,
+    #[cfg(all(target_family = "wasm", target_feature = "simd128"))]
+    Simd128,
     Scalar,
 }
 
@@ -199,6 +206,12 @@ pub(crate) fn dispatch() -> Dispatch {
         {
             if std::arch::is_aarch64_feature_detected!("neon") {
                 return Dispatch::Neon;
+            }
+        }
+        #[cfg(all(target_family = "wasm", target_feature = "simd128"))]
+        {
+            if cfg!(target_feature = "simd128") {
+                return Dispatch::Simd128;
             }
         }
         Dispatch::Scalar
@@ -228,6 +241,12 @@ pub(crate) fn dispatch() -> Dispatch {
             return Dispatch::Neon;
         }
     }
+    #[cfg(all(target_family = "wasm", target_feature = "simd128"))]
+    {
+        if cfg!(target_feature = "simd128") {
+            return Dispatch::Simd128;
+        }
+    }
     Dispatch::Scalar
 }
 
@@ -254,6 +273,8 @@ pub fn mul_acc_gf2_8(dst: &mut [u8], src: &[u8], coef: u8) {
         Dispatch::Ssse3 => unsafe { ssse3_mul_acc(dst, src, t) },
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         Dispatch::Neon => unsafe { neon_mul_acc(dst, src, t) },
+        #[cfg(all(target_family = "wasm", target_feature = "simd128"))]
+        Dispatch::Simd128 => wasm_mul_acc_many(dst, &[(src, coef)], &GF2_8_TBL),
         Dispatch::Scalar => scalar_mul_acc(dst, src, t),
     }
 }
@@ -261,7 +282,7 @@ pub fn mul_acc_gf2_8(dst: &mut [u8], src: &[u8], coef: u8) {
 /// `dst[i] ^= Σ coef * src[i]` over GF(2^8), for all `(src, coef)` in `sources`.
 ///
 /// Same result as [`mul_acc_gf2_8`] for one source after the other, but faster
-/// on x86-64 with AVX2 and on aarch64 when there are several.
+/// on x86-64 with AVX2, on aarch64 and on WebAssembly when there are several.
 ///
 /// # Panics
 /// Panics if a source is not as long as `dst`.
@@ -269,6 +290,10 @@ pub fn mul_acc_many_gf2_8(dst: &mut [u8], sources: &[(&[u8], u8)]) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if x86_mul_acc_many(dst, sources, &GF2_8_TBL, &GF2_8_MATRICES) {
         return;
+    }
+    #[cfg(all(target_family = "wasm", target_feature = "simd128"))]
+    if dispatch() == Dispatch::Simd128 {
+        return wasm_mul_acc_many(dst, sources, &GF2_8_TBL);
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     // Little-endian only, as the order of the lanes is not tested on others.
@@ -301,7 +326,7 @@ pub fn mul_acc_many_gf2_8(dst: &mut [u8], sources: &[(&[u8], u8)]) {
 /// `dst[i] ^= Σ coef * src[i]` over GF(2^4), for all `(src, coef)` in `sources`.
 ///
 /// Same result as [`mul_acc_gf2_4`] for one source after the other, but faster
-/// on x86-64 with AVX2 when there are several.
+/// on x86-64 with AVX2 and on WebAssembly when there are several.
 ///
 /// # Panics
 /// Panics if a source is not as long as `dst`.
@@ -309,6 +334,10 @@ pub fn mul_acc_many_gf2_4(dst: &mut [u8], sources: &[(&[u8], u8)]) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if x86_mul_acc_many(dst, sources, &GF2_4_TBL, &GF2_4_MATRICES) {
         return;
+    }
+    #[cfg(all(target_family = "wasm", target_feature = "simd128"))]
+    if dispatch() == Dispatch::Simd128 {
+        return wasm_mul_acc_many(dst, sources, &GF2_4_TBL);
     }
     for &(src, coef) in sources {
         mul_acc_gf2_4(dst, src, coef);
@@ -333,6 +362,8 @@ pub fn mul_scale_gf2_8(buf: &mut [u8], coef: u8) {
         Dispatch::Ssse3 => unsafe { ssse3_mul_scale(buf, t) },
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         Dispatch::Neon => unsafe { neon_mul_scale(buf, t) },
+        #[cfg(all(target_family = "wasm", target_feature = "simd128"))]
+        Dispatch::Simd128 => wasm_mul_scale(buf, t),
         Dispatch::Scalar => scalar_mul_scale(buf, t),
     }
 }
@@ -361,6 +392,8 @@ pub fn mul_acc_gf2_4(dst: &mut [u8], src: &[u8], coef: u8) {
         Dispatch::Ssse3 => unsafe { ssse3_mul_acc(dst, src, t) },
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         Dispatch::Neon => unsafe { neon_mul_acc(dst, src, t) },
+        #[cfg(all(target_family = "wasm", target_feature = "simd128"))]
+        Dispatch::Simd128 => wasm_mul_acc_many(dst, &[(src, c)], &GF2_4_TBL),
         Dispatch::Scalar => scalar_mul_acc(dst, src, t),
     }
 }
@@ -385,6 +418,8 @@ pub fn mul_scale_gf2_4(buf: &mut [u8], coef: u8) {
         Dispatch::Ssse3 => unsafe { ssse3_mul_scale(buf, t) },
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         Dispatch::Neon => unsafe { neon_mul_scale(buf, t) },
+        #[cfg(all(target_family = "wasm", target_feature = "simd128"))]
+        Dispatch::Simd128 => wasm_mul_scale(buf, t),
         Dispatch::Scalar => scalar_mul_scale(buf, t),
     }
 }
@@ -752,6 +787,98 @@ x86_mul_acc_many!(
         product
     }
 );
+
+// ═══════════════════════════════════════════════════════════════
+// WebAssembly kernels — 16 bytes/iter via i8x16.swizzle
+// ═══════════════════════════════════════════════════════════════
+
+#[cfg(all(target_family = "wasm", target_feature = "simd128"))]
+#[inline]
+fn wasm_load(bytes: &[u8]) -> core::arch::wasm32::v128 {
+    let bytes = &bytes[..16];
+    // SAFETY: reads 16 bytes, at any alignment.
+    unsafe { core::arch::wasm32::v128_load(bytes.as_ptr().cast()) }
+}
+
+#[cfg(all(target_family = "wasm", target_feature = "simd128"))]
+#[inline]
+fn wasm_store(bytes: &mut [u8], v: core::arch::wasm32::v128) {
+    let bytes = &mut bytes[..16];
+    // SAFETY: writes 16 bytes, at any alignment.
+    unsafe { core::arch::wasm32::v128_store(bytes.as_mut_ptr().cast(), v) }
+}
+
+/// Multiply 16 bytes by the coefficient that the tables `lo` and `hi` are for.
+#[cfg(all(target_family = "wasm", target_feature = "simd128"))]
+#[inline]
+fn wasm_product(
+    s: core::arch::wasm32::v128,
+    (lo, hi): (core::arch::wasm32::v128, core::arch::wasm32::v128),
+) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::*;
+    v128_xor(
+        u8x16_swizzle(lo, v128_and(s, u8x16_splat(0x0F))),
+        u8x16_swizzle(hi, u8x16_shr(s, 4)),
+    )
+}
+
+/// `dst ^= Σ coef * src`, loading and storing `dst` only once.  Entry `coef` of
+/// `tables` multiplies by `coef`.
+#[cfg(all(target_family = "wasm", target_feature = "simd128"))]
+fn wasm_mul_acc_many(dst: &mut [u8], sources: &[(&[u8], u8)], tables: &[NibbleTables; 256]) {
+    use core::arch::wasm32::*;
+
+    /// Add the sum of the products to `N` vectors from `off` on.
+    #[inline]
+    fn add<const N: usize>(
+        dst: &mut [u8],
+        sources: &[(&[u8], u8)],
+        tables: &[NibbleTables; 256],
+        off: usize,
+    ) {
+        let dst = &mut dst[off..off + 16 * N];
+        let mut sum: [v128; N] = core::array::from_fn(|i| wasm_load(&dst[16 * i..]));
+        for (src, coef) in sources {
+            let t = &tables[*coef as usize];
+            let factor = (wasm_load(&t.lo), wasm_load(&t.hi));
+            let src = &src[off..off + 16 * N];
+            for (sum, s) in sum.iter_mut().zip(src.chunks_exact(16)) {
+                *sum = v128_xor(*sum, wasm_product(wasm_load(s), factor));
+            }
+        }
+        for (dst, sum) in dst.chunks_exact_mut(16).zip(sum) {
+            wasm_store(dst, sum);
+        }
+    }
+
+    assert!(sources.iter().all(|(src, _)| src.len() == dst.len()));
+    let len = dst.len();
+    let mut off = 0;
+    while len - off >= 64 {
+        add::<4>(dst, sources, tables, off);
+        off += 64;
+    }
+    while len - off >= 16 {
+        add::<1>(dst, sources, tables, off);
+        off += 16;
+    }
+    if off < len {
+        for (src, coef) in sources {
+            scalar_mul_acc(&mut dst[off..], &src[off..], &tables[*coef as usize]);
+        }
+    }
+}
+
+#[cfg(all(target_family = "wasm", target_feature = "simd128"))]
+fn wasm_mul_scale(dst: &mut [u8], t: &NibbleTables) {
+    let factor = (wasm_load(&t.lo), wasm_load(&t.hi));
+    let mut chunks = dst.chunks_exact_mut(16);
+    for chunk in &mut chunks {
+        let product = wasm_product(wasm_load(chunk), factor);
+        wasm_store(chunk, product);
+    }
+    scalar_mul_scale(chunks.into_remainder(), t);
+}
 
 // ═══════════════════════════════════════════════════════════════
 // aarch64 NEON kernel — 16 bytes/iter via vqtbl1q_u8

@@ -1,0 +1,258 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { test } from "node:test";
+
+import { DelpError, load } from "../delp.mjs";
+
+const file = (name) => readFile(new URL(`../${name}`, import.meta.url));
+const simd = await load(file("delp.wasm"));
+const scalar = await load(file("delp-scalar.wasm"));
+
+function generator(seed) {
+  let x = seed;
+  return () => {
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    return (x >>> 0) / 2 ** 32;
+  };
+}
+
+const bytes = (random, length) => Uint8Array.from({ length }, () => random() * 256);
+
+function* drain(poll) {
+  for (let item; (item = poll()) !== null; ) {
+    yield item;
+  }
+}
+
+const code = (code) => (error) => error instanceof DelpError && error.code === code;
+
+/** Send `messages` over a link in virtual time, one every `every` ms.  Its queue
+ * holds `queue` packets and lets `rate` of them through per ms.  Returns what
+ * arrives, how long it takes and the fraction of packets the queue dropped. */
+function transfer(messages, encoderOptions, decoderOptions, { every, loss, rate, queue }) {
+  const { Encoder, Decoder } = simd;
+  const encoder = new Encoder(encoderOptions);
+  const decoder = new Decoder(decoderOptions);
+  const random = generator(7);
+  // Not 0, as with any real clock.
+  const start = 1e9;
+  const [forward, back, received] = [[], [], []];
+  let [sent, dropped, next, freeAt, repairAt] = [0, 0, 0, start, start];
+  let now = start;
+  for (; received.length < messages.length; now += 0.5) {
+    assert(now - start < 60_000, `stuck after ${received.length} messages`);
+    while (back[0]?.at <= now) {
+      encoder.feedback(back.shift().packet, now);
+    }
+    if (next < messages.length && now >= start + next * every) {
+      try {
+        encoder.sendMessage(messages[next]);
+        next++;
+      } catch (error) {
+        if (error.code !== "WINDOW_FULL") throw error;
+      }
+    }
+    if (now >= repairAt && next === messages.length) {
+      encoder.repair();
+      repairAt = now + 20;
+    }
+    for (const packet of drain(() => encoder.pollPacket(now))) {
+      sent++;
+      freeAt = Math.max(freeAt, now);
+      if ((freeAt - now) * rate >= queue) {
+        dropped++;
+        continue;
+      }
+      freeAt += 1 / rate;
+      if (random() >= loss) {
+        forward.push({ at: freeAt + 25, packet });
+      }
+    }
+    while (forward[0]?.at <= now) {
+      decoder.receive(forward.shift().packet, now);
+    }
+    if (decoder.nextTimeout() !== null && decoder.nextTimeout() <= now) {
+      decoder.timeout(now);
+    }
+    for (const packet of drain(() => decoder.pollFeedback())) {
+      if (random() >= loss) {
+        back.push({ at: now + 25, packet });
+      }
+    }
+    received.push(...drain(() => decoder.pollMessage()));
+  }
+  assert.equal(decoder.symbolsLost, 0);
+  encoder.free();
+  decoder.free();
+  return { received, took: now - start, dropped: dropped / sent };
+}
+
+test("messages arrive over a lossy link", () => {
+  const random = generator(1);
+  const messages = Array.from({ length: 500 }, () => bytes(random, Math.floor(random() * 3000)));
+  for (const options of [{}, { fieldBits: 4 }, { strategy: "cauchy" }, { fec: [1, 2] }]) {
+    const link = { every: 2, loss: 0.1, rate: 20, queue: 1000 };
+    const { received } = transfer(messages, options, { fieldBits: options.fieldBits }, link);
+    assert.deepEqual(received, messages);
+  }
+});
+
+test("pacing does not flood a slow link", () => {
+  const random = generator(2);
+  const messages = Array.from({ length: 3000 }, () => bytes(random, 100));
+  const link = { every: 0, loss: 0, rate: 1.2, queue: 16 };
+  const run = (pacing) => transfer(messages, { symbolSize: 128, pacing }, { symbolSize: 128 }, link);
+  const [without, paced] = [run(false), run(true)];
+  assert(without.dropped > 0.3, `${without.dropped}`);
+  assert(paced.dropped < 0.15, `${paced.dropped}`);
+  // At least 2500 ms.
+  assert(paced.took < 3200, `${paced.took}`);
+  assert.deepEqual(paced.received, messages);
+});
+
+// The portable code is tested against a reference in Rust.  The kernels for
+// WebAssembly are not, as those tests do not run there.
+test("SIMD computes the same as portable code", () => {
+  const random = generator(3);
+  const sizes = [...Array(70).keys()].map((i) => i + 1).concat(128, 1000, 1200, 1455);
+  for (const symbolSize of sizes) {
+    for (const fieldBits of [8, 4]) {
+      for (const strategy of ["vandermonde", "cauchy"]) {
+        // Cauchy coefficients for GF(2^4) allow no more.
+        const window = 1 + Math.floor(random() * 7);
+        const options = { symbolSize, fieldBits, strategy, window, fec: [1, 1], evictOldest: true };
+        const encoders = [new simd.Encoder(options), new scalar.Encoder(options)];
+        const decoders = [simd, scalar].map((delp) => new delp.Decoder({ symbolSize, fieldBits }));
+        const symbols = Array.from({ length: 40 }, () => bytes(random, symbolSize));
+        const delivered = [[], []];
+        for (const symbol of symbols) {
+          const [packets, expected] = encoders.map((encoder) => {
+            encoder.sendSymbol(symbol);
+            return [...drain(() => encoder.pollPacket(0))];
+          });
+          assert.deepEqual(packets, expected, `${JSON.stringify(options)}`);
+          for (const packet of packets) {
+            if (random() < 0.25) continue;
+            decoders.forEach((decoder, i) => {
+              decoder.receive(packet, 0);
+              delivered[i].push(...drain(() => decoder.pollSymbol()));
+            });
+          }
+        }
+        assert.deepEqual(delivered[0], delivered[1]);
+        for (const { id, data } of delivered[0]) {
+          assert.deepEqual(data, symbols[id]);
+        }
+        [...encoders, ...decoders].forEach((it) => it.free());
+      }
+    }
+  }
+});
+
+test("memory may grow and is released", () => {
+  const random = generator(4);
+  const message = bytes(random, 20_000_000);
+  const options = { symbolSize: 16_385, window: 1300, maxMessageLength: message.length };
+  const encoder = new simd.Encoder(options);
+  const decoder = new simd.Decoder(options);
+  encoder.sendMessage(message);
+  for (const packet of drain(() => encoder.pollPacket(0))) {
+    decoder.receive(packet, 0);
+  }
+  const received = decoder.pollMessage();
+  assert.equal(Buffer.compare(received, message), 0);
+  encoder.free();
+  decoder.free();
+  // 6 GB if nothing was released, more than there can be.
+  for (let i = 0; i < 300; i++) {
+    const encoder = new simd.Encoder(options);
+    encoder.sendMessage(message);
+    encoder.free();
+  }
+});
+
+test("deadlines", () => {
+  const encoder = new simd.Encoder({ symbolSize: 4, fec: [0, 1] });
+  const decoder = new simd.Decoder({ symbolSize: 4, maxWait: 100.5 });
+  const packets = [1, 2, 3].map((i) => {
+    encoder.sendSymbol(Uint8Array.of(i, i, i, i));
+    return encoder.pollPacket(0);
+  });
+  assert.equal(encoder.nextSend(), null);
+  decoder.receive(packets[0], 1000);
+  decoder.receive(packets[2], 1001);
+  assert.equal(decoder.pollSymbol().id, 0);
+  assert.equal(decoder.pollSymbol(), null);
+  assert.equal(decoder.nextTimeout(), 1101.5);
+  decoder.timeout(1101.4);
+  assert.equal(decoder.pollSymbol(), null);
+  decoder.timeout(1101.5);
+  assert.deepEqual(decoder.pollSymbol(), { id: 2, data: Uint8Array.of(3, 3, 3, 3) });
+  assert.equal(decoder.symbolsLost, 1);
+});
+
+test("acknowledgments empty the window", () => {
+  const encoder = new simd.Encoder({ window: 2 });
+  const decoder = new simd.Decoder();
+  encoder.sendMessage(new ArrayBuffer(5));
+  encoder.sendMessage(new DataView(new ArrayBuffer(9), 2, 3));
+  assert.throws(() => encoder.sendMessage(new Uint8Array(1)), code("WINDOW_FULL"));
+  assert.equal(encoder.unacknowledged, 2);
+  encoder.repair();
+  for (const packet of drain(() => encoder.pollPacket(0))) {
+    decoder.receive(packet, 0);
+  }
+  assert.deepEqual([...drain(() => decoder.pollMessage())].map((m) => m.length), [5, 3]);
+  // A repair packet is answered within 10 ms.
+  assert.equal(decoder.nextTimeout(), 10);
+  decoder.timeout(10);
+  const feedback = [...drain(() => decoder.pollFeedback())];
+  assert(feedback.length > 0);
+  feedback.forEach((packet) => encoder.feedback(packet, 10));
+  assert.equal(encoder.unacknowledged, 0);
+  assert.equal(encoder.lossRate, 0);
+});
+
+test("wrong arguments", () => {
+  const { Encoder, Decoder } = simd;
+  assert.throws(() => new Encoder({ symbolSize: 0 }), code("INVALID_ARGUMENT"));
+  assert.throws(() => new Encoder({ fieldBits: 5 }), code("INVALID_ARGUMENT"));
+  assert.throws(() => new Encoder({ strategy: "cauchy", window: 129 }), code("INVALID_ARGUMENT"));
+  for (const options of [
+    { symbolSize: -1 },
+    { symbolSize: 1.5 },
+    { window: "8" },
+    { window: 2 ** 32 },
+    { strategy: "toString" },
+    { fec: [1, 0] },
+  ]) {
+    assert.throws(() => new Encoder(options), RangeError);
+  }
+  assert.throws(() => new Decoder({ maxWait: -1 }), RangeError);
+
+  const large = new Encoder({ symbolSize: 16_386 });
+  assert.throws(() => large.sendMessage(new Uint8Array(1)), code("SIZE"));
+
+  const encoder = new Encoder({ symbolSize: 10, window: 4 });
+  assert.throws(() => encoder.sendSymbol(new Uint8Array(9)), code("SIZE"));
+  assert.throws(() => encoder.sendMessage(new Uint8Array(33)), code("SIZE"));
+  assert.throws(() => encoder.sendMessage("text"), TypeError);
+  assert.throws(() => encoder.feedback(new Uint8Array(50), 0), code("PACKET"));
+  assert.throws(() => encoder.pollPacket(), RangeError);
+  assert.throws(() => encoder.pollPacket(NaN), RangeError);
+  const decoder = new Decoder({ symbolSize: 10 });
+  assert.throws(() => decoder.receive(new Uint8Array(0), 0), code("PACKET"));
+
+  // None of that has done any harm.
+  encoder.sendMessage(new Uint8Array(32));
+  for (const packet of drain(() => encoder.pollPacket(0))) {
+    decoder.receive(packet, 0);
+  }
+  assert.equal(decoder.pollMessage().length, 32);
+
+  encoder.free();
+  encoder.free();
+  assert.throws(() => encoder.repair(), /free/);
+});

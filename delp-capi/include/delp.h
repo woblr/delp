@@ -58,7 +58,8 @@ enum { DELP_VANDERMONDE = 0, DELP_CAUCHY = 1 };
 typedef struct delp_config {
     /* Bytes per symbol, 1 to 65535 (default: 1024).  Must be the same at both
      * ends.  Packets are up to about 40 bytes larger with DELP_VANDERMONDE and
-     * a window of up to 255 symbols whose IDs have no gaps, otherwise more. */
+     * a window of up to 255 symbols whose IDs have no gaps, otherwise more.
+     * Messages need 3 to 16385. */
     size_t symbol_size;
     /* 8 or 4 (default: 8).  Must be the same at both ends. */
     int field_bits;

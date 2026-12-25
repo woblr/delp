@@ -49,3 +49,11 @@ harness = false
 [[bench]]
 name    = "codec_bench"
 harness = false
+
+# For delp-js, where size matters too.
+[profile.wasm]
+inherits      = "release"
+lto           = true
+codegen-units = 1
+panic         = "abort"
+strip         = true

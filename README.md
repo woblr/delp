@@ -101,7 +101,7 @@ Runs a Cauchy session through 1 200 coded packets — well past the per-cycle li
 Library:
 
 - GF(2⁴) and GF(2⁸) finite-field arithmetic with compile-time log/exp tables (no `OnceLock` initialisation cost).
-- SIMD multiply-accumulate kernels for the hot path: GFNI with AVX2 (32 B per instruction), AVX2 (64 B/iter, 2× unrolled), SSSE3 (16 B/iter), aarch64 NEON (16 B/iter via `vqtbl1q_u8`), scalar fallback. On x86-64 with AVX2, sums over several symbols load and store the result only once. On aarch64, sums over eight or more symbols in GF(2⁸) use carry-less multiplication and are reduced only once. Runtime dispatch.
+- SIMD multiply-accumulate kernels for the hot path: GFNI with AVX2 (32 B per instruction), AVX2 (64 B/iter, 2× unrolled), SSSE3 (16 B/iter), aarch64 NEON (16 B/iter via `vqtbl1q_u8`), WebAssembly `simd128` (16 B/iter), scalar fallback. On x86-64 with AVX2, sums over several symbols load and store the result only once. On aarch64, sums over eight or more symbols in GF(2⁸) use carry-less multiplication and are reduced only once. Runtime dispatch, except on WebAssembly, which has none.
 - Two coefficient strategies switchable per encoder: Vandermonde and Cauchy. With GF(2⁴), Vandermonde coefficients are combined with a pseudorandom factor for every 15 symbols, as they would repeat otherwise. Versions before this change drop such coded packets and recover nothing from them, so update both ends if you use GF(2⁴).
 - Pluggable strategy traits for window eviction, congestion control, FEC rate, and feedback scheduling.
 - Late recovery: a symbol that has left the sender's window is given up only when the equations already received can no longer yield it. `DecoderConfig::late_recovery` turns this off for applications that prefer a gap over a delay.
@@ -109,7 +109,7 @@ Library:
 - `HybridFecRate`: redundancy sized by the measured loss, plus repair for what the receiver reports missing, with an allowance for repair packets that get lost too. Use it with a window that covers more than one round trip.
 - `LossAwareFeedbackPolicy`: feedback as soon as symbols go missing and often until they are recovered, rarely otherwise. `SessionBuilder::build_adaptive` sets up an async session with both.
 - `FecSender::flush`: repairs the end of a stream, which no further packets would, until the receiver has acknowledged everything or a time limit passes. Closing a `SinkSender` does the same.
-- `FecSender::pacing`: congestion control for the async transport. Measures the link's bandwidth and round-trip time and sends no faster than it can take. Off by default. `delp::pace::PacedPath` does the same for applications with their own I/O.
+- `FecSender::pacing`: congestion control for the async transport. Measures the link's bandwidth and round-trip time and sends no faster than it can take. Off by default. `delp::pace::PacedPath` does the same for applications with their own I/O, also without the standard library. It is told the time as a `Duration`, as `Decoder` is.
 - `SessionBuilder::connect`: a handshake in which each end announces its symbol size, field and window, so that the two need not be configured alike. Repeated until both ends know that it worked. Not authenticated without a key.
 - `SessionBuilder::key` (feature `secure`): encrypts and authenticates sessions set up with `connect`, using a 32-byte key both ends share. ChaCha20-Poly1305 with fresh keys for each session and direction (X25519 and HKDF-SHA256), and protection against repeated packets; 28 bytes per packet. The primitives come from the RustCrypto crates, the way they are combined is delp's own and has not been reviewed. Whoever gets the key can pose as either end from then on, but cannot decrypt sessions recorded earlier (forward secrecy).
 - `SecureSocket` (feature `secure`): the same protection for applications with their own protocol, as datagrams between two ends of which one may wait to be called.
@@ -131,6 +131,47 @@ Two extensions on top of the standard sliding-window construction:
     cc -Idelp-capi/include delp-capi/examples/lossy.c target/release/libdelp_c.a -lm -lpthread -ldl -o lossy
 
 [delp.h](delp-capi/include/delp.h) documents the functions, and [lossy.c](delp-capi/examples/lossy.c) shows a complete sender and receiver. The interface may still change.
+
+## JavaScript
+
+`delp-js` is the same for browsers and Node.js, compiled to WebAssembly: the codec, messages and pacing, without any I/O. Packets can go over whatever keeps their boundaries, such as WebRTC data channels that are neither ordered nor reliable, WebTransport datagrams, or UDP sockets in Node.js. It is not on npm yet. To build it (needs `rustup target add wasm32-unknown-unknown`):
+
+    cd delp-js && ./build.sh
+
+For a WebRTC data channel created with `{ ordered: false, maxRetransmits: 0 }`:
+
+```js
+import { load } from "./delp.mjs";
+
+const { Encoder, Decoder } = await load(fetch("delp.wasm"));
+
+channel.binaryType = "arraybuffer"; // at both ends
+
+// Sender
+const encoder = new Encoder({ symbolSize: 1100 });
+function flush() {
+  for (let packet; (packet = encoder.pollPacket(performance.now())); ) channel.send(packet);
+}
+encoder.sendMessage(new TextEncoder().encode("hello"));
+flush();
+channel.onmessage = ({ data }) => encoder.feedback(data, performance.now());
+// Repairs the end, when nothing else follows.
+setInterval(() => { encoder.repair(); flush(); }, 20);
+
+// Receiver
+const decoder = new Decoder({ symbolSize: 1100 });
+let timer;
+function answer() {
+  for (let packet; (packet = decoder.pollFeedback()); ) channel.send(packet);
+  for (let message; (message = decoder.pollMessage()); ) console.log(message);
+  const at = decoder.nextTimeout();
+  clearTimeout(timer);
+  if (at !== null) timer = setTimeout(() => { decoder.timeout(performance.now()); answer(); }, at - performance.now());
+}
+channel.onmessage = ({ data }) => { decoder.receive(data, performance.now()); answer(); };
+```
+
+[delp.d.ts](delp-js/delp.d.ts) documents the interface. `delp.wasm` needs an engine with SIMD instructions; `delp-scalar.wasm` runs on others too, but encodes several times slower. Each has about 230 kB.
 
 ## Performance
 
@@ -161,6 +202,7 @@ Encoding is dominated by the SIMD multiply-accumulate and scales with the window
 - Messages of any length over lossy sessions, with and without symbols that are lost for good.
 - Sessions with a key against someone in between who drops, damages, repeats, reflects and forges packets, or replays a recorded session.
 - File transfers with the real `delp` binary.
+- The JavaScript interface, in Node.js (`cd delp-js && ./build.sh && node --test`), including that the SIMD code computes the same as the portable code.
 - The C interface, from C programs built with AddressSanitizer (needs a C and a C++ compiler).
 
 Fuzz targets for the parsers, the decoder and the encoder live in `fuzz/` and need a nightly toolchain and [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz):

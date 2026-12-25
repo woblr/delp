@@ -1,0 +1,33 @@
+// Checked by CI with the TypeScript compiler, not run: uses everything that
+// delp.d.ts declares.
+
+import { DelpError, load } from "./delp.mjs";
+import type { Decoder, DecoderOptions, Delp, Encoder, EncoderOptions } from "./delp.mjs";
+
+export async function use(channel: { send(data: Uint8Array): void }): Promise<void> {
+  const delp: Delp = await load(fetch("delp.wasm"));
+  await load(new Uint8Array(0));
+  const sending: EncoderOptions = { symbolSize: 1200, fec: [1, 4], strategy: "cauchy", pacing: true };
+  const receiving: DecoderOptions = { symbolSize: 1200, fieldBits: 8, maxWait: 100 };
+  const encoder: Encoder = new delp.Encoder(sending);
+  const decoder: Decoder = new delp.Decoder(receiving);
+  try {
+    encoder.sendMessage(new TextEncoder().encode("hello"));
+    encoder.repair();
+  } catch (error) {
+    if (!(error instanceof DelpError) || error.code !== "WINDOW_FULL") throw error;
+  }
+  const packet: Uint8Array | null = encoder.pollPacket(performance.now());
+  if (packet) {
+    channel.send(packet);
+    decoder.receive(packet, performance.now());
+  }
+  const times: (number | null)[] = [encoder.nextSend(), decoder.nextTimeout()];
+  const id: number | undefined = decoder.pollSymbol()?.id;
+  const rest: number = encoder.unacknowledged + encoder.lossRate + decoder.symbolsLost;
+  console.log(times, id, rest, decoder.pollMessage(), decoder.pollFeedback());
+  // @ts-expect-error: no such strategy.
+  new delp.Encoder({ strategy: "random" });
+  encoder.free();
+  decoder.free();
+}

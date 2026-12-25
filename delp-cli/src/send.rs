@@ -124,6 +124,8 @@ struct Sender<F: FecRateController> {
     loss_rate: f64,
     rng: u64,
 
+    /// The time that the pacer's times are relative to.
+    started: Instant,
     pacer: Pacer,
     /// When each source symbol not known to have arrived was sent, and how many
     /// packets had been sent by then.
@@ -160,14 +162,14 @@ impl<F: FecRateController> Sender<F> {
         while let Some(wait) = self
             .pacer
             .next_send()
-            .checked_duration_since(Instant::now())
+            .checked_sub(self.started.elapsed())
             .filter(|wait| wait.as_millis() >= 1)
         {
             sleep(wait).await;
             self.drain_feedback();
         }
         self.last_send = Instant::now();
-        self.pacer.on_send(self.last_send);
+        self.pacer.on_send(self.last_send - self.started);
         let (raw, count) = match pkt {
             EncoderOutput::Source(b) => (b, &mut self.sent_src),
             EncoderOutput::Coded(b) => (b, &mut self.sent_cod),
@@ -234,8 +236,9 @@ impl<F: FecRateController> Sender<F> {
         }
         if let Ok(delivered) = fb.cci.as_slice().try_into() {
             let sent = self.sent();
+            let delivered = u32::from_be_bytes(delivered);
             self.pacer
-                .on_feedback(now, u32::from_be_bytes(delivered), rtt, self.settled, sent);
+                .on_feedback(now - self.started, delivered, rtt, self.settled, sent);
         }
         Some(fb)
     }
@@ -433,7 +436,8 @@ async fn run_with<F: FecRateController>(cfg: Config, rate: F) -> anyhow::Result<
         loss_rate: cfg.loss_rate,
         rng: seed,
         sent_at: BTreeMap::new(),
-        pacer: Pacer::new(started, crate::recv::FEEDBACK_DELAY),
+        started,
+        pacer: Pacer::new(Duration::ZERO, crate::recv::FEEDBACK_DELAY),
         settled: 0,
         first_missing: 0,
         last_send: started,
