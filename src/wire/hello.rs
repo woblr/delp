@@ -10,7 +10,7 @@ use crate::error::{DelpError, Result};
 /// ```text
 /// [CommonHeader][nonce: u32][peer_nonce: u32]
 /// [symbol_size: u16][window: u16][field bits: u8][confirmed: u8]
-/// [reserved: 2 bytes]
+/// [options: u8][reserved: 1 byte]
 /// ```
 ///
 /// Later versions may append fields: a receiver ignores what follows.  It is not
@@ -29,6 +29,9 @@ pub struct HelloPacket {
     /// Whether the end that sent this knows that the other one got its
     /// parameters.  If not, it needs an answer.
     pub confirmed: bool,
+    /// Whether the decoder of the end that sent this takes packets from which
+    /// zeros were left out (bit 0 of the options).  Earlier versions send 0.
+    pub takes_trimmed: bool,
 }
 
 impl HelloPacket {
@@ -36,6 +39,7 @@ impl HelloPacket {
     pub const PACKET_TYPE: u8 = 0x03;
     /// Bytes this version writes, and needs.
     pub const SIZE: usize = 20;
+    const TAKES_TRIMMED: u8 = 1;
 
     /// Whether the datagram claims to be such a packet.
     pub fn matches(raw: &[u8]) -> bool {
@@ -74,6 +78,7 @@ impl HelloPacket {
                 other => return Err(DelpError::UnsupportedVersion(other)),
             },
             confirmed: body[13] != 0,
+            takes_trimmed: body[14] & Self::TAKES_TRIMMED != 0,
         };
         if hello.symbol_size == 0 {
             return Err(DelpError::InvalidSymbolSize(0));
@@ -99,7 +104,12 @@ impl HelloPacket {
             Field::Gf2_4 => 4,
         });
         out.push(u8::from(self.confirmed));
-        out.extend_from_slice(&[0; 2]);
+        out.push(if self.takes_trimmed {
+            Self::TAKES_TRIMMED
+        } else {
+            0
+        });
+        out.push(0);
         out
     }
 }
@@ -117,6 +127,7 @@ mod tests {
             window: 2040,
             field: Field::Gf2_4,
             confirmed: true,
+            takes_trimmed: true,
         }
     }
 
@@ -134,6 +145,19 @@ mod tests {
         raw[2] += 1;
         raw.extend_from_slice(&[1, 2, 3, 4]);
         assert_eq!(HelloPacket::parse(&raw).unwrap(), hello());
+    }
+
+    /// Versions that predate the options send zeros there.
+    #[test]
+    fn options_are_off_in_earlier_versions() {
+        let mut raw = hello().serialise();
+        raw[18] = 0;
+        let old = HelloPacket {
+            takes_trimmed: false,
+            ..hello()
+        };
+        assert_eq!(HelloPacket::parse(&raw).unwrap(), old);
+        assert_eq!(old.serialise(), raw);
     }
 
     #[test]

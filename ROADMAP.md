@@ -8,7 +8,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 2. **An independent review of the encryption.** The primitives are established ones, the handshake around them is delp's own. An established protocol such as Noise would replace it, but it needs the two ends to agree on who starts.
 3. **AVX-512, and GF(2⁴) sums on aarch64.** The GFNI kernel uses 32-byte vectors; 64-byte ones need Rust 1.89 for the target feature. On aarch64 GF(2⁴) still goes through the symbols one by one. CI has no guaranteed GFNI: some of its x86-64 runners have it and some do not, and the kernel is only tested on those that do.
 4. **JavaScript in real browsers.** `delp-js` is only tested in Node.js, over a simulated link. Missing are a run in browsers over WebRTC or WebTransport, where timers are coarser than pacing would like, and a package on npm. Rust's own tests do not run on WebAssembly either; a test compares the SIMD code with the portable one instead.
-5. **A UDP tunnel in the CLI,** so that programs that know nothing of delp (games, calls, a VPN) can use it over a lossy link. Unordered delivery and messages are there. Missing is a way to send short datagrams without padding each to a full symbol.
+5. **A UDP tunnel in the CLI,** so that programs that know nothing of delp (games, calls, a VPN) can use it over a lossy link. Unordered delivery, messages, and packets as short as the datagrams in them (`trim`) are there, so what remains is the tunnel itself. Pacing counts packets, not bytes; whether that is good enough when their sizes differ is untested.
 
 ## Done
 
@@ -147,6 +147,18 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | 5 %, 3, FEC 1:4, one symbol per 5 ms | 41.2 → 30.7 ms | 290 → 205 ms | 11.8 % → 3.8 % |
 
   The longest latency stays the same: it is that of the last symbol to be recovered.
+- Packets without padding (`trim`), for symbols, messages, sessions, C and JavaScript. Zeros at the end of a symbol are left out and the decoder adds them again. Symbols of 1200 bytes with uniformly distributed amounts of data, `HybridFecRate`, a window of 128, bursts of 2 and 5, 50 000 symbols each; bytes sent per symbol, delp's headers and repair included:
+
+  | Data, loss | Full packets | Trimmed |
+  |---|---|---|
+  | 60–200 bytes, 2 % | 1271 | 149 |
+  | 60–200 bytes, 10 % | 1485 | 188 |
+  | 20–1200 bytes, 2 % | 1271 | 677 |
+  | 20–1200 bytes, 10 % | 1485 | 889 |
+
+  Packet counts, losses and latencies are the same. Symbols of 200 bytes, just large enough for the first kind of data, take 258 bytes in full packets at 10 % loss and 187 trimmed. Off by default, as earlier versions drop such packets and their length gives away that of the data.
+
+  Encoding also stops where the data of all covered symbols ends, with or without `trim`. A symbol of 1200 bytes and a coded packet over a window of 64, on an Apple M1 that was also used by other programs, best of 25 interleaved runs: 2.81 → 1.26 µs with 100 bytes of data, 2.93 → 1.99 µs with 600, and 2.85 → 2.86 µs with 1200. Decoding is as fast as before; adding the zeros again costs up to 0.1 µs per symbol.
 
 ## Tried or considered, not worth it for now
 

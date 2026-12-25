@@ -85,6 +85,11 @@ typedef struct delp_config {
      * packets back, and delp_encoder_next_send() tells until when.  Without this,
      * you have to know the speed of the link, or its queues overflow. */
     int pacing;
+    /* If not 0, leave zeros at the end of a symbol out of its packets, so that
+     * messages that do not fill their symbols take less bandwidth (default: 0).
+     * The decoder needs no setting, but has to be of a version that knows this.
+     * The length of a packet then tells the length of the data in it. */
+    int trim;
 
     /* For the decoder: */
 

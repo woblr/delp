@@ -16,6 +16,7 @@ use crate::policy::{
 };
 use crate::wire::{
     coded::CodedPacket,
+    common::CommonHeader,
     ev::{
         coef_gen::{cauchy_batch_gf2_4, cauchy_batch_gf2_8, seeded_batch_gf2_4, vandermonde_batch},
         EncodingVector, MAX_ID_SPAN,
@@ -23,7 +24,7 @@ use crate::wire::{
     feedback::FeedbackPacket,
     source::SourcePacket,
 };
-use window::EncodingWindow;
+use window::{used_len, EncodingWindow};
 
 // ── Output types ─────────────────────────────────────────────────────────
 
@@ -153,7 +154,11 @@ where
         trace!(source_id, "submitted source symbol");
 
         let cci = self.cc.generate_cci().to_vec();
-        let src_pkt = SourcePacket::serialise(source_id, &data, &cci, None);
+        let payload = self.trimmed(&data);
+        let mut src_pkt = SourcePacket::serialise(source_id, payload, &cci, None);
+        if payload.len() < data.len() {
+            CommonHeader::mark_trimmed(&mut src_pkt);
+        }
         self.cc.on_send(src_pkt.len());
 
         let ids = self.window.id_slice();
@@ -404,10 +409,14 @@ where
             }
         };
 
-        let payload = self.compute_coded_payload_targeted(&cover, &coefs);
+        self.compute_coded_payload_targeted(&cover, &coefs);
 
         let cci = self.cc.generate_cci().to_vec();
-        let mut pkt = CodedPacket::serialise(coded_id, &ev, &payload, &cci, None);
+        let payload = self.trimmed(&self.scratch);
+        let mut pkt = CodedPacket::serialise(coded_id, &ev, payload, &cci, None);
+        if payload.len() < self.config.symbol_size {
+            CommonHeader::mark_trimmed(&mut pkt);
+        }
         if targeted {
             CodedPacket::mark_targeted(&mut pkt);
         }
@@ -483,36 +492,45 @@ where
 
     // ── Internals ─────────────────────────────────────────────────────────
 
-    /// Compute the coded payload over a targeted cover set.
+    /// The part of a payload that goes into the packet.
+    fn trimmed<'a>(&self, payload: &'a [u8]) -> &'a [u8] {
+        if self.config.trim {
+            &payload[..used_len(payload)]
+        } else {
+            payload
+        }
+    }
+
+    /// Compute the coded payload over a targeted cover set, into `scratch`.
     ///
     /// `cover` is the ordered list of source IDs to combine; `coefs[i]`
     /// is the coefficient for `cover[i]`.  Source IDs must be in the
     /// current window (caller is expected to have verified this).
-    fn compute_coded_payload_targeted(
-        &mut self,
-        cover: &[SourceSymbolId],
-        coefs: &[u8],
-    ) -> Vec<u8> {
+    fn compute_coded_payload_targeted(&mut self, cover: &[SourceSymbolId], coefs: &[u8]) {
         // Both are in ascending order, so one walk over the window finds all.
         let mut symbols = self.window.iter_from(cover[0]);
-        let sources: SmallVec<[(&[u8], u8); 64]> = cover
+        let mut used = 0;
+        let mut sources: SmallVec<[(&[u8], u8); 64]> = cover
             .iter()
             .zip(coefs)
             .map(|(&id, &coef)| {
                 let symbol = symbols
                     .find(|s| s.id == id)
                     .expect("cover_id must be in window");
+                used = used.max(symbol.used);
                 (&symbol.data[..], coef)
             })
             .collect();
+        // What follows is zero in all of them, and so in the sum.
+        for (data, _) in &mut sources {
+            *data = &data[..used];
+        }
 
         self.scratch.fill(0);
         match self.config.field {
-            Field::Gf2_8 => mul_acc_many_gf2_8(&mut self.scratch, &sources),
-            Field::Gf2_4 => mul_acc_many_gf2_4(&mut self.scratch, &sources),
+            Field::Gf2_8 => mul_acc_many_gf2_8(&mut self.scratch[..used], &sources),
+            Field::Gf2_4 => mul_acc_many_gf2_4(&mut self.scratch[..used], &sources),
         }
-
-        self.scratch.clone()
     }
 }
 

@@ -2,6 +2,7 @@ pub mod buffer;
 pub mod matrix;
 
 use alloc::{
+    borrow::Cow,
     collections::{BTreeMap, VecDeque},
     vec::Vec,
 };
@@ -15,6 +16,7 @@ use crate::error::{DelpError, Result};
 use crate::policy::{DecoderState, FeedbackPolicy, SourceSymbolId};
 use crate::wire::{
     coded::CodedPacket,
+    common::CommonHeader,
     ev::{MAX_ID_SPAN, MAX_SOURCE_IDS},
     feedback::FeedbackPacket,
     source::SourcePacket,
@@ -157,12 +159,7 @@ impl<P: FeedbackPolicy> Decoder<P> {
 
     /// Process a received source packet.
     pub fn handle_source(&mut self, pkt: &SourcePacket<'_>) -> Result<Vec<DecoderEvent>> {
-        if pkt.payload.len() != self.config.symbol_size {
-            return Err(DelpError::SymbolSizeMismatch {
-                expected: self.config.symbol_size,
-                actual: pkt.payload.len(),
-            });
-        }
+        self.check_size(&pkt.header, pkt.payload)?;
 
         let id = pkt.source_symbol_id;
         trace!(id, "received source packet");
@@ -174,7 +171,7 @@ impl<P: FeedbackPolicy> Decoder<P> {
         self.advance_encoder_window(id.saturating_sub(MAX_ID_SPAN - 1));
 
         if !self.known.contains_key(&id) {
-            let data = Bytes::copy_from_slice(pkt.payload);
+            let data = Bytes::from(self.padded(pkt.payload).into_owned());
             let recovered = self.matrix.add_known_source(id, &data)?;
             self.store(id, data);
             self.absorb_recovered(recovered);
@@ -185,17 +182,14 @@ impl<P: FeedbackPolicy> Decoder<P> {
 
     /// Process a received coded packet.
     pub fn handle_coded(&mut self, pkt: &CodedPacket<'_>) -> Result<Vec<DecoderEvent>> {
-        if pkt.payload.len() != self.config.symbol_size {
-            return Err(DelpError::SymbolSizeMismatch {
-                expected: self.config.symbol_size,
-                actual: pkt.payload.len(),
-            });
-        }
+        self.check_size(&pkt.header, pkt.payload)?;
 
         trace!(coded_id = pkt.coded_symbol_id, "received coded packet");
         self.packets_received += 1;
 
-        let recovered = self.matrix.add_coded(&pkt.ev, pkt.payload, &self.known)?;
+        let recovered = self
+            .matrix
+            .add_coded(&pkt.ev, &self.padded(pkt.payload), &self.known)?;
 
         // A full-window packet starts at the encoder's oldest symbol.  A
         // targeted one says nothing about what else is still in the window.
@@ -257,6 +251,28 @@ impl<P: FeedbackPolicy> Decoder<P> {
     }
 
     // ── Internals ────────────────────────────────────────────────────────
+
+    /// Only a packet that says so may be shorter than a symbol: others of the
+    /// wrong size come from a sender with a different configuration.
+    fn check_size(&self, header: &CommonHeader, payload: &[u8]) -> Result<()> {
+        let (expected, actual) = (self.config.symbol_size, payload.len());
+        if actual == expected || actual < expected && header.is_trimmed() {
+            Ok(())
+        } else {
+            Err(DelpError::SymbolSizeMismatch { expected, actual })
+        }
+    }
+
+    /// The payload with the zeros that were left out at its end.
+    fn padded<'a>(&self, payload: &'a [u8]) -> Cow<'a, [u8]> {
+        if payload.len() == self.config.symbol_size {
+            return Cow::Borrowed(payload);
+        }
+        let mut data = Vec::with_capacity(self.config.symbol_size);
+        data.extend_from_slice(payload);
+        data.resize(self.config.symbol_size, 0);
+        Cow::Owned(data)
+    }
 
     fn advance_encoder_window(&mut self, first: SourceSymbolId) {
         self.encoder_win_min = self.encoder_win_min.max(first);

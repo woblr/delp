@@ -63,6 +63,11 @@ export interface EncoderOptions extends CommonOptions {
    * receiver reports (default: false).  `pollPacket()` then holds packets back,
    * and `nextSend()` tells until when. */
   pacing?: boolean;
+  /** Whether to leave zeros at the end of a symbol out of its packets, so that
+   * messages that do not fill their symbols take less bandwidth (default: false).
+   * The decoder needs no setting, but has to be of a version that knows this.
+   * The length of a packet then tells the length of the data in it. */
+  trim?: boolean;
 }
 
 export interface DecoderOptions extends CommonOptions {

@@ -86,6 +86,8 @@ Most useful flags:
 
 `--field gf16` simulates GF(2⁴) instead of GF(2⁸).
 
+`--symbol-size 1200 --data 60:200` fills each symbol with 60 to 200 bytes of data and reports the bytes sent; with `--trim`, the padding is left out of the packets.
+
 `--playout-ms` also reports the symbols that were lost or came later than that, which is what a player with a fixed delay cares about.
 
 **Demos.** Two subcommands prove the two delp-specific extensions on stdout, no network needed.
@@ -116,7 +118,8 @@ Library:
 - `SessionBuilder::connect`: a handshake in which each end announces its symbol size, field and window, so that the two need not be configured alike. Repeated until both ends know that it worked. Not authenticated without a key.
 - `SessionBuilder::key` (feature `secure`): encrypts and authenticates sessions set up with `connect`, using a 32-byte key both ends share. ChaCha20-Poly1305 with fresh keys for each session and direction (X25519 and HKDF-SHA256), and protection against repeated packets; 28 bytes per packet. The primitives come from the RustCrypto crates, the way they are combined is delp's own and has not been reviewed. Whoever gets the key can pose as either end from then on, but cannot decrypt sessions recorded earlier (forward secrecy).
 - `SecureSocket` (feature `secure`): the same protection for applications with their own protocol, as datagrams between two ends of which one may wait to be called.
-- `FecSender::send_message` / `FecReceiver::recv_message`: messages of any length (up to 16 MiB by default) on top of the fixed-size symbols, at a cost of two bytes per symbol plus padding. A symbol that is lost for good costs only the message it belongs to. `delp::message` offers the same without the transport.
+- `FecSender::send_message` / `FecReceiver::recv_message`: messages of any length (up to 16 MiB by default) on top of the fixed-size symbols, at a cost of two bytes per symbol plus padding, which `trim` keeps off the network. A symbol that is lost for good costs only the message it belongs to. `delp::message` offers the same without the transport.
+- Short packets for short data: with `EncoderConfig::trim` or `SessionBuilder::trim`, zeros at the end of a symbol are left out of its packets, so a short message takes little more bandwidth than its own length. A repair packet is as long as the longest symbol it covers. Off by default, for two reasons: versions before this one drop such packets (`connect` finds out and then sends full ones), and the length of a packet tells the length of the data in it, even if it is encrypted.
 - Multi-receiver ACK tracking with cumulative + selective acknowledgment encoding.
 - Optional async UDP transport built on `tokio::net::UdpSocket`, with `Stream` and `Sink` impls.
 - Backpressure flow control — the encoder can return `WindowFull` to the caller instead of evicting unacknowledged symbols.
@@ -195,6 +198,7 @@ Encoding is dominated by the SIMD multiply-accumulate and scales with the window
 - Async UDP transport on loopback, including full-duplex sessions and backpressure.
 - Property tests over random loss patterns and SIMD kernels (proptest).
 - Hostile input: random and mutated datagrams, and loss combined with reordering and duplication.
+- Trimmed packets against full ones, with the same losses, and a session with a peer that does not know them.
 - Unordered delivery against ordered delivery of the same packets, and messages completed in every possible order.
 - Regression tests for bugs fixed so far.
 - Stress tests with random, bursty, and head-of-stream loss patterns.

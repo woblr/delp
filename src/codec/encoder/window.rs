@@ -11,6 +11,16 @@ use bytes::Bytes;
 pub struct WindowSymbol {
     pub id: SourceSymbolId,
     pub data: Bytes,
+    /// Length without the zeros at the end.
+    pub(crate) used: usize,
+}
+
+/// Length of `data` without the zeros at its end.
+pub(crate) fn used_len(data: &[u8]) -> usize {
+    let blocks = data.rchunks_exact(16);
+    let zeros = blocks.take_while(|block| **block == [0; 16]).count() * 16;
+    let rest = &data[..data.len() - zeros];
+    rest.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)
 }
 
 /// Elastic sliding window of source symbols held by the encoder.
@@ -83,7 +93,8 @@ impl EncodingWindow {
                 self.is_contiguous = false;
             }
         }
-        self.symbols.push_back(WindowSymbol { id, data });
+        let used = used_len(&data);
+        self.symbols.push_back(WindowSymbol { id, data, used });
         self.next_id = self.next_id.wrapping_add(1);
         id
     }
