@@ -27,8 +27,8 @@ use crate::message::Reassembler;
 use crate::policy::{FeedbackPolicy, SourceSymbolId};
 use crate::wire::DelpPacket;
 
+use super::channel::Channel;
 use super::demux::{self, Link};
-use super::handshake::Greeting;
 use super::{TransportError, TransportResult};
 
 /// Longest time from the arrival of a coded packet to the next feedback, unless
@@ -46,7 +46,7 @@ pub(super) const FEEDBACK_DELAY: Duration = Duration::from_millis(10);
 ///   [`feedback_delay`](Self::feedback_delay) even if the policy stays silent.
 pub struct FecReceiver<P: FeedbackPolicy> {
     decoder: Decoder<P>,
-    socket: Arc<UdpSocket>,
+    channel: Channel,
     encoder_addr: SocketAddr,
     /// Decoded symbols waiting to be consumed by the caller.
     ready: VecDeque<(SourceSymbolId, Bytes)>,
@@ -55,8 +55,6 @@ pub struct FecReceiver<P: FeedbackPolicy> {
     rx_buf: Vec<u8>,
     /// Connection to the sender half when both share the socket.
     link: Option<Link>,
-    /// Present if the session began with a handshake.
-    greeting: Option<Greeting>,
     /// Moment the decoder's clock counts from.
     epoch: Instant,
     /// See [`Self::feedback_delay`].
@@ -79,13 +77,12 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
     pub fn new(decoder: Decoder<P>, socket: Arc<UdpSocket>, encoder_addr: SocketAddr) -> Self {
         Self {
             decoder,
-            socket,
+            channel: Channel::new(socket),
             encoder_addr,
             ready: VecDeque::new(),
             messages: Reassembler::default(),
             rx_buf: vec![0u8; 65536],
             link: None,
-            greeting: None,
             epoch: Instant::now(),
             feedback_delay: Some(FEEDBACK_DELAY),
             report_at: None,
@@ -100,8 +97,8 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
         self
     }
 
-    pub(super) fn with_greeting(mut self, greeting: Greeting) -> Self {
-        self.greeting = Some(greeting);
+    pub(super) fn with_channel(mut self, channel: Channel) -> Self {
+        self.channel = channel;
         self
     }
 
@@ -125,8 +122,8 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
     async fn process_one(&mut self) -> TransportResult<()> {
         let deadline = self.deadline();
         let feedback = tokio::select! {
-            (raw, src) = demux::recv(&mut self.link) => self.ingest(&raw, src),
-            res = self.socket.recv_from(&mut self.rx_buf) => {
+            (raw, _src) = demux::recv(&mut self.link) => self.ingest(&raw),
+            res = self.channel.socket.recv_from(&mut self.rx_buf) => {
                 let (n, src) = res?;
                 self.ingest_from_socket(n, src)
             }
@@ -136,7 +133,7 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
         };
         for fb in feedback {
             // Best-effort: a lost feedback packet is superseded by the next.
-            let _ = self.socket.send_to(&fb, self.encoder_addr).await;
+            let _ = self.channel.send_to(&fb, self.encoder_addr).await;
         }
         Ok(())
     }
@@ -164,15 +161,18 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
 
     /// Process the first `n` bytes of `rx_buf`.
     fn ingest_from_socket(&mut self, n: usize, src: SocketAddr) -> Vec<Vec<u8>> {
-        if demux::is_feedback(&self.rx_buf[..n]) {
-            // Meant for the sender half, if there is one.
-            if let Some(link) = &self.link {
-                link.forward(&self.rx_buf[..n], src);
+        let mut buf = std::mem::take(&mut self.rx_buf);
+        let feedback = match self.channel.open(&mut buf[..n], src) {
+            Some(raw) if demux::is_feedback(raw) => {
+                // Meant for the sender half, if there is one.
+                if let Some(link) = &self.link {
+                    link.forward(raw, src);
+                }
+                Vec::new()
             }
-            return Vec::new();
-        }
-        let buf = std::mem::take(&mut self.rx_buf);
-        let feedback = self.ingest(&buf[..n], src);
+            Some(raw) => self.ingest(raw),
+            None => Vec::new(),
+        };
         self.rx_buf = buf;
         feedback
     }
@@ -182,10 +182,7 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
     ///
     /// Anyone can send to a UDP port, so a datagram the decoder rejects is
     /// counted and dropped; it must not end the session.
-    fn ingest(&mut self, raw: &[u8], src: SocketAddr) -> Vec<Vec<u8>> {
-        if Greeting::answer(self.greeting.as_ref(), raw, src, &self.socket) {
-            return Vec::new();
-        }
+    fn ingest(&mut self, raw: &[u8]) -> Vec<Vec<u8>> {
         self.decoder.set_time(self.epoch.elapsed());
         let mut coded = false;
         let events = match DelpPacket::parse(raw) {
@@ -284,7 +281,7 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
         &mut self.decoder
     }
     pub fn socket(&self) -> &Arc<UdpSocket> {
-        &self.socket
+        &self.channel.socket
     }
     pub fn encoder_addr(&self) -> SocketAddr {
         self.encoder_addr
@@ -304,9 +301,10 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
 
     /// Datagrams dropped so far because they were malformed or did not match
     /// the decoder's configuration.  If this grows while nothing is delivered,
-    /// the two ends probably disagree on symbol size or field.
+    /// the two ends probably disagree on symbol size or field.  If the ends share
+    /// a key, this includes what was not sealed with it and repeated datagrams.
     pub fn datagrams_rejected(&self) -> u64 {
-        self.datagrams_rejected
+        self.datagrams_rejected + self.channel.rejected()
     }
 }
 
@@ -341,11 +339,11 @@ impl<P: FeedbackPolicy + Unpin> futures_core::Stream for FecReceiver<P> {
                 return Poll::Ready(Some(Ok(sym)));
             }
 
-            let feedback = if let Poll::Ready((raw, src)) = demux::poll_recv(&mut this.link, cx) {
-                this.ingest(&raw, src)
+            let feedback = if let Poll::Ready((raw, _src)) = demux::poll_recv(&mut this.link, cx) {
+                this.ingest(&raw)
             } else {
                 let mut buf = ReadBuf::new(&mut this.rx_buf);
-                match this.socket.poll_recv_from(cx, &mut buf) {
+                match this.channel.socket.poll_recv_from(cx, &mut buf) {
                     Poll::Pending => {
                         ready!(this.poll_deadline(cx));
                         this.on_deadline()
@@ -359,7 +357,7 @@ impl<P: FeedbackPolicy + Unpin> futures_core::Stream for FecReceiver<P> {
             };
             for fb in feedback {
                 // Best-effort: a lost feedback packet is superseded by the next.
-                let _ = this.socket.try_send_to(&fb, this.encoder_addr);
+                let _ = this.channel.try_send_to(&fb, this.encoder_addr);
             }
         }
     }

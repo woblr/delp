@@ -16,6 +16,8 @@ categories = ["network-programming", "algorithms", "no-std"]
 default = ["std"]
 std = ["thiserror/std", "bytes/std", "tracing/std"]
 async = ["std", "dep:tokio", "dep:futures-core", "dep:futures-sink", "dep:futures-util"]
+# Encryption and authentication of sessions (`SessionBuilder::key`).
+secure = ["async", "dep:chacha20poly1305", "dep:hkdf", "dep:sha2"]
 
 [dependencies]
 bytes     = { version = "1", default-features = false }
@@ -28,6 +30,10 @@ tokio        = { version = "1", features = ["sync","time","macros","net","io-uti
 futures-core = { version = "0.3", default-features = false, optional = true }
 futures-sink = { version = "0.3", default-features = false, optional = true }
 futures-util = { version = "0.3", features = ["sink"], optional = true }
+
+chacha20poly1305 = { version = "0.10", optional = true }
+hkdf             = { version = "0.12", optional = true }
+sha2             = { version = "0.10", optional = true }
 
 [dev-dependencies]
 proptest     = "1"

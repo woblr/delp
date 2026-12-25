@@ -34,8 +34,8 @@ use crate::policy::{
 };
 use crate::wire::feedback::FeedbackPacket;
 
+use super::channel::Channel;
 use super::demux::{self, Link};
-use super::handshake::Greeting;
 use super::pace::Pacer;
 use super::receiver::FEEDBACK_DELAY;
 use super::{TransportError, TransportResult};
@@ -58,7 +58,7 @@ where
     F: FecRateController,
 {
     encoder: Encoder<W, C, F>,
-    socket: Arc<UdpSocket>,
+    channel: Channel,
     remote: SocketAddr,
     /// Stable receiver ID derived from the remote address.
     receiver_id: ReceiverId,
@@ -66,8 +66,6 @@ where
     rx_buf: Vec<u8>,
     /// Connection to the receiver half when both share the socket.
     link: Option<Link>,
-    /// Present if the session began with a handshake.
-    greeting: Option<Greeting>,
     path: Path,
     /// Fires when pacing permits the next packet.
     pause: Option<Pin<Box<Sleep>>>,
@@ -285,12 +283,11 @@ where
         let receiver_id = addr_to_receiver_id(remote);
         Self {
             encoder,
-            socket,
+            channel: Channel::new(socket),
             remote,
             receiver_id,
             rx_buf: vec![0u8; 65536],
             link: None,
-            greeting: None,
             path: Path::new(),
             pause: None,
         }
@@ -320,8 +317,8 @@ where
         self
     }
 
-    pub(super) fn with_greeting(mut self, greeting: Greeting) -> Self {
-        self.greeting = Some(greeting);
+    pub(super) fn with_channel(mut self, channel: Channel) -> Self {
+        self.channel = channel;
         self
     }
 
@@ -362,7 +359,7 @@ where
             if id.is_none() {
                 self.pause().await?;
             }
-            self.socket.send_to(&raw, self.remote).await?;
+            self.channel.send_to(&raw, self.remote).await?;
             self.path.on_send(id);
         }
         Ok(())
@@ -447,7 +444,7 @@ where
         match self.encoder.generate_coded()? {
             None => Ok(false),
             Some(EncoderOutput::Coded(raw) | EncoderOutput::Source(raw)) => {
-                self.socket.send_to(&raw, self.remote).await?;
+                self.channel.send_to(&raw, self.remote).await?;
                 self.path.on_send(None);
                 Ok(true)
             }
@@ -508,7 +505,7 @@ where
                 }
             }
             if let Some(raw) = &flush.packet {
-                if let Poll::Ready(res) = self.socket.poll_send_to(cx, raw, self.remote) {
+                if let Poll::Ready(res) = self.channel.poll_send_to(cx, raw, self.remote) {
                     res?;
                     flush.packet = None;
                     self.path.on_send(None);
@@ -553,7 +550,7 @@ where
             count += usize::from(self.ingest(&raw, src));
         }
         loop {
-            match self.socket.try_recv_from(&mut self.rx_buf) {
+            match self.channel.socket.try_recv_from(&mut self.rx_buf) {
                 Ok((n, src)) => count += usize::from(self.ingest_from_socket(n, src)),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(TransportError::Io(e)),
@@ -569,7 +566,7 @@ where
         loop {
             let processed = tokio::select! {
                 (raw, src) = demux::recv(&mut self.link) => self.ingest(&raw, src),
-                res = self.socket.recv_from(&mut self.rx_buf) => {
+                res = self.channel.socket.recv_from(&mut self.rx_buf) => {
                     let (n, src) = res?;
                     self.ingest_from_socket(n, src)
                 }
@@ -587,7 +584,7 @@ where
                 self.ingest(&raw, src)
             } else {
                 let mut buf = ReadBuf::new(&mut self.rx_buf);
-                let src = ready!(self.socket.poll_recv_from(cx, &mut buf))?;
+                let src = ready!(self.channel.socket.poll_recv_from(cx, &mut buf))?;
                 let n = buf.filled().len();
                 self.ingest_from_socket(n, src)
             };
@@ -599,11 +596,11 @@ where
 
     /// Process the first `n` bytes of `rx_buf`.
     fn ingest_from_socket(&mut self, n: usize, src: SocketAddr) -> bool {
-        let raw = &self.rx_buf[..n];
+        let Some(raw) = self.channel.open(&mut self.rx_buf[..n], src) else {
+            return false;
+        };
         if demux::is_feedback(raw) {
             ingest_feedback(&mut self.encoder, &mut self.path, raw, src)
-        } else if Greeting::answer(self.greeting.as_ref(), raw, src, &self.socket) {
-            false
         } else {
             // Data for the receiver half, if there is one.
             if let Some(link) = &self.link {
@@ -626,7 +623,7 @@ where
         &mut self.encoder
     }
     pub fn socket(&self) -> &Arc<UdpSocket> {
-        &self.socket
+        &self.channel.socket
     }
     pub fn remote(&self) -> SocketAddr {
         self.remote
@@ -723,7 +720,7 @@ where
         while !self.pending.is_empty() {
             ready!(self.inner.poll_pause(cx))?;
             let (id, raw) = &self.pending[0];
-            ready!(self.inner.socket.poll_send_to(cx, raw, self.inner.remote))?;
+            ready!(self.inner.channel.poll_send_to(cx, raw, self.inner.remote))?;
             self.inner.path.on_send(*id);
             self.pending.pop_front();
         }
