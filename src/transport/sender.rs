@@ -72,9 +72,11 @@ where
 
 /// What [`FecSender::flush`] needs to know about the way to the receiver.
 struct Path {
+    /// The time that all others here are relative to.
+    epoch: Instant,
     packets: PacedPath,
     /// When the latest coded packets were sent.
-    coded_at: VecDeque<Instant>,
+    coded_at: VecDeque<Duration>,
     /// Equations the receiver holds for symbols it is missing.
     unused: usize,
 }
@@ -82,7 +84,8 @@ struct Path {
 impl Path {
     fn new() -> Self {
         Self {
-            packets: PacedPath::unpaced(Instant::now().into_std()),
+            epoch: Instant::now(),
+            packets: PacedPath::unpaced(Duration::ZERO),
             coded_at: VecDeque::new(),
             unused: 0,
         }
@@ -90,8 +93,8 @@ impl Path {
 
     /// A packet was sent: this source symbol, or a coded packet.
     fn on_send(&mut self, source: Option<SourceSymbolId>) {
-        let now = Instant::now();
-        self.packets.on_send(source, now.into_std());
+        let now = self.epoch.elapsed();
+        self.packets.on_send(source, now);
         if source.is_none() {
             if self.coded_at.len() >= PacedPath::MAX_TIMED {
                 self.coded_at.pop_front();
@@ -103,19 +106,18 @@ impl Path {
     /// `window` symbols are not acknowledged after this feedback.
     fn on_feedback(&mut self, fp: &FeedbackPacket, window: usize) {
         self.unused = fp.nb_not_used_coded as usize;
-        self.packets
-            .on_feedback(fp, window, Instant::now().into_std());
+        self.packets.on_feedback(fp, window, self.epoch.elapsed());
     }
 
     fn last_send(&self) -> Instant {
-        Instant::from_std(self.packets.last_send)
+        self.epoch + self.packets.last_send
     }
 
     /// When to send the next packet, if not now.
     fn paced_until(&mut self) -> Option<Instant> {
         // Timers are too coarse to wait for less than a millisecond.
-        let at = self.packets.wait(Instant::now().into_std(), MIN_PAUSE);
-        at.map(Instant::from_std)
+        let at = self.packets.wait(self.epoch.elapsed(), MIN_PAUSE);
+        at.map(|at| self.epoch + at)
     }
 
     /// Coded packets the receiver still needs, as of the feedback that has just
@@ -126,7 +128,7 @@ impl Path {
         let Some(seen) = self
             .packets
             .min_rtt
-            .and_then(|rtt| Instant::now().checked_sub(rtt))
+            .and_then(|rtt| self.epoch.elapsed().checked_sub(rtt))
         else {
             return 0;
         };
@@ -134,7 +136,7 @@ impl Path {
             self.coded_at.pop_front();
         }
         let timed = self.packets.sent_at.iter();
-        let sources = timed.filter(|&&(_, at, _)| at > seen.into_std()).count();
+        let sources = timed.filter(|&&(_, at, _)| at > seen).count();
         let missing = window.saturating_sub(sources + self.unused);
         HybridFecRate::repair_size(missing, loss).saturating_sub(self.coded_at.len())
     }
@@ -234,7 +236,7 @@ where
     /// The receiver has to report the number of packets it received, as
     /// [`FecReceiver`](super::FecReceiver) does.
     pub fn pacing(mut self, on: bool) -> Self {
-        let now = Instant::now().into_std();
+        let now = self.path.epoch.elapsed();
         self.path.packets.set_pacing(on, now);
         self
     }

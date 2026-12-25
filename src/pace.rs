@@ -13,9 +13,13 @@
 //!
 //! [`Pacer`] does the measuring.  [`PacedPath`] feeds it: it knows which packets
 //! are on their way and draws the conclusions from each feedback packet.
+//!
+//! Neither reads a clock.  They are told the time as that since any fixed
+//! moment, like [`Decoder::set_time`](crate::Decoder::set_time).  A time earlier
+//! than one before does no harm, but measures nothing.
 
-use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use alloc::collections::VecDeque;
+use core::time::Duration;
 
 use crate::policy::SourceSymbolId;
 use crate::wire::feedback::FeedbackPacket;
@@ -78,7 +82,7 @@ enum Phase {
         sent: u64,
         /// Set once the first packet since then was reported: the time, packets
         /// delivered and packets due.
-        from: Option<(Instant, u32, u64)>,
+        from: Option<(Duration, u32, u64)>,
         min_rtt: Option<Duration>,
     },
 }
@@ -95,28 +99,28 @@ pub struct Pacer {
     /// How long the receiver may hold back a report.
     report_delay: Duration,
     phase: Phase,
-    phase_since: Instant,
+    phase_since: Duration,
     /// `(time, packets delivered, packets due by then)`, the first at least a
     /// round trip old.
-    progress: VecDeque<(Instant, u32, u64)>,
+    progress: VecDeque<(Duration, u32, u64)>,
     recent_rtts: VecDeque<Duration>,
     /// Estimates of the bandwidth in packets per second, descending.
     /// The flag tells those measured while the link was full.
-    rates: VecDeque<(Instant, f64, bool)>,
+    rates: VecDeque<(Duration, f64, bool)>,
     /// Fraction of packets lost without congestion.
     random_loss: f64,
     /// Fraction of packets lost lately.
     recent_loss: f64,
     /// Rate at which packets arrived lately, per second.
     delivery: f64,
-    probed_at: Option<Instant>,
+    probed_at: Option<Duration>,
     /// Whether packets are waiting in a queue somewhere.
     queueing: bool,
-    min_rtt: Option<(Instant, Duration)>,
+    min_rtt: Option<(Duration, Duration)>,
     smoothed_rtt: Option<Duration>,
-    next_send: Instant,
+    next_send: Duration,
     /// When the sender last had nothing to send although it might have.
-    idle_at: Option<Instant>,
+    idle_at: Option<Duration>,
     /// Packets sent, and those of them that are no longer in flight.
     sent: u64,
     settled: u64,
@@ -126,7 +130,7 @@ impl Pacer {
     /// `report_delay` is how long the receiver usually waits at most after a
     /// packet before it sends feedback.  Queueing for less time than that goes
     /// unnoticed.
-    pub fn new(now: Instant, report_delay: Duration) -> Self {
+    pub fn new(now: Duration, report_delay: Duration) -> Self {
         Self {
             report_delay,
             phase: Phase::Startup {
@@ -198,12 +202,12 @@ impl Pacer {
     }
 
     /// When the next packet may be sent.
-    pub fn next_send(&self) -> Instant {
+    pub fn next_send(&self) -> Duration {
         self.next_send
     }
 
     /// A packet is being sent.
-    pub fn on_send(&mut self, now: Instant) {
+    pub fn on_send(&mut self, now: Duration) {
         self.forfeit_burst(now);
         self.sent += 1;
         if now > self.next_send + CATCH_UP {
@@ -212,19 +216,22 @@ impl Pacer {
         let (Some(mut rate), Some(rtt)) = (self.rate(), self.smoothed_rtt) else {
             return;
         };
-        if self.idle_at.is_some_and(|at| now - at < IDLE_LIFETIME) {
+        if self
+            .idle_at
+            .is_some_and(|at| now.saturating_sub(at) < IDLE_LIFETIME)
+        {
             rate = rate.max(IDLE_PER_ROUND_TRIP / rtt.as_secs_f64().max(1e-3));
         }
         let gap = Duration::from_secs_f64((1.0 / rate).min(0.1));
-        let earliest = now.checked_sub(CATCH_UP.max(gap * BURST)).unwrap_or(now);
+        let earliest = now.saturating_sub(CATCH_UP.max(gap * BURST));
         self.next_send = self.next_send.max(earliest) + gap;
     }
 
     /// Called before the amount in flight changes: if it was at its limit, the
     /// sender did not pause for lack of data.
-    fn forfeit_burst(&mut self, now: Instant) {
+    fn forfeit_burst(&mut self, now: Duration) {
         if self.sent.saturating_sub(self.settled) as f64 >= self.max_in_flight() {
-            self.next_send = self.next_send.max(now.checked_sub(CATCH_UP).unwrap_or(now));
+            self.next_send = self.next_send.max(now.saturating_sub(CATCH_UP));
         }
     }
 
@@ -236,7 +243,7 @@ impl Pacer {
     /// number of all packets sent.
     pub fn on_feedback(
         &mut self,
-        now: Instant,
+        now: Duration,
         delivered: u32,
         rtt: Option<Duration>,
         due: u64,
@@ -267,12 +274,16 @@ impl Pacer {
         }
         self.measure(now, delivered, due, min_rtt);
 
-        let round_over = now - self.phase_since >= min_rtt;
+        let round_over = now.saturating_sub(self.phase_since) >= min_rtt;
         let bandwidth = self.bandwidth().unwrap_or(0.0);
         let excess_loss = self.recent_loss > self.random_loss + EXCESS_LOSS
-            && self.probed_at.is_none_or(|at| now - at >= PROBE_PAUSE);
+            && self
+                .probed_at
+                .is_none_or(|at| now.saturating_sub(at) >= PROBE_PAUSE);
         let next = match self.phase {
-            Phase::Cruise { .. } if excess_loss || now - min_rtt_at > MIN_RTT_LIFETIME => {
+            Phase::Cruise { .. }
+                if excess_loss || now.saturating_sub(min_rtt_at) > MIN_RTT_LIFETIME =>
+            {
                 Phase::Probe {
                     delivery: self.delivery,
                     sent,
@@ -299,7 +310,9 @@ impl Pacer {
                 Phase::Cruise { step: 2 }
             }
             // Never get stuck here if the estimates are off.
-            Phase::Drain if now - self.phase_since >= 4 * min_rtt => Phase::Cruise { step: 2 },
+            Phase::Drain if now.saturating_sub(self.phase_since) >= 4 * min_rtt => {
+                Phase::Cruise { step: 2 }
+            }
             Phase::Cruise { step } if round_over => Phase::Cruise {
                 step: (step + 1) % CYCLE.len(),
             },
@@ -310,7 +323,7 @@ impl Pacer {
     }
 
     /// Handle feedback during a [`Phase::Probe`].
-    fn probe(&mut self, now: Instant, delivered: u32, rtt: Option<Duration>, due: u64) {
+    fn probe(&mut self, now: Duration, delivered: u32, rtt: Option<Duration>, due: u64) {
         let Phase::Probe {
             delivery,
             sent,
@@ -331,7 +344,7 @@ impl Pacer {
             return;
         };
         let due = due - due_before;
-        if now - since < smoothed.max(4 * MIN_INTERVAL) || due < PROBE_PACKETS {
+        if now.saturating_sub(since) < smoothed.max(4 * MIN_INTERVAL) || due < PROBE_PACKETS {
             return;
         }
         let delivery = *delivery;
@@ -345,7 +358,9 @@ impl Pacer {
         self.random_loss = loss;
         self.recent_loss = loss;
         self.min_rtt = Some(match self.min_rtt {
-            Some((at, old)) if min_rtt > old && now - at <= MIN_RTT_LIFETIME => (at, old),
+            Some((at, old)) if min_rtt > old && now.saturating_sub(at) <= MIN_RTT_LIFETIME => {
+                (at, old)
+            }
             // Others may be keeping the queue full.  Do not forget too soon how
             // short the round trip is without it.
             Some((_, old)) if min_rtt > old && loss > EXCESS_LOSS => {
@@ -371,7 +386,7 @@ impl Pacer {
             .is_some_and(|&rtt| rtt > min_rtt + slack)
     }
 
-    fn measure(&mut self, now: Instant, delivered: u32, due: u64, min_rtt: Duration) {
+    fn measure(&mut self, now: Duration, delivered: u32, due: u64, min_rtt: Duration) {
         let queueing = self.detect_queue(min_rtt);
         self.queueing = queueing;
         let interval = min_rtt.max(MIN_INTERVAL);
@@ -379,12 +394,12 @@ impl Pacer {
         while self
             .progress
             .get(1)
-            .is_some_and(|&(at, ..)| now - at >= interval)
+            .is_some_and(|&(at, ..)| now.saturating_sub(at) >= interval)
         {
             self.progress.pop_front();
         }
         let (since, delivered_before, due_before) = self.progress[0];
-        if now - since < interval {
+        if now.saturating_sub(since) < interval {
             return;
         }
         // Feedback may be reordered.
@@ -394,7 +409,7 @@ impl Pacer {
         }
         let ratio = f64::from(delivered) / ((due - due_before) as f64).max(1.0);
         let loss = (1.0 - ratio).clamp(0.0, 0.9);
-        self.delivery = f64::from(delivered) / (now - since).as_secs_f64();
+        self.delivery = f64::from(delivered) / now.saturating_sub(since).as_secs_f64();
         let cruising = matches!(self.phase, Phase::Cruise { .. });
         if cruising {
             self.recent_loss += (loss - self.recent_loss) / 16.0;
@@ -410,7 +425,7 @@ impl Pacer {
                 .min(2.0 * f64::from(delivered))
                 .max(f64::from(delivered))
         };
-        let rate = count / (now - since).as_secs_f64();
+        let rate = count / now.saturating_sub(since).as_secs_f64();
         // What was sent before the queue showed says little about the link now.
         while queueing && self.rates.front().is_some_and(|&(.., full)| !full) {
             self.rates.pop_front();
@@ -421,7 +436,10 @@ impl Pacer {
         self.rates.push_back((now, rate, queueing));
         // A lower rate only shows that the link is slower if it is also full.
         // Otherwise the sender had less to send.
-        while queueing && self.rates.len() > 1 && now - self.rates[0].0 > interval * 10 {
+        while queueing
+            && self.rates.len() > 1
+            && now.saturating_sub(self.rates[0].0) > interval * 10
+        {
             self.rates.pop_front();
         }
         // Without a queue nothing expires; keep what can still matter.
@@ -453,12 +471,12 @@ const REPORT_DELAY: Duration = Duration::from_millis(5);
 pub struct PacedPath {
     /// Source symbols not acknowledged yet, when they were sent, and how many
     /// packets had been sent by then.
-    pub(crate) sent_at: VecDeque<(SourceSymbolId, Instant, u64)>,
+    pub(crate) sent_at: VecDeque<(SourceSymbolId, Duration, u64)>,
     /// Shortest time from sending a symbol to its acknowledgment.  Not an
     /// average: a symbol that was lost and recovered later takes far longer.
     pub(crate) min_rtt: Option<Duration>,
     /// When the latest packet was sent.
-    pub(crate) last_send: Instant,
+    pub(crate) last_send: Duration,
     /// Packets sent.
     sent: u64,
     /// How many packets had been sent when the newest one that the receiver
@@ -474,14 +492,14 @@ impl PacedPath {
     /// Symbols timed at most.  Without feedback nothing else removes them.
     pub(crate) const MAX_TIMED: usize = 2048;
 
-    pub fn new(now: Instant) -> Self {
+    pub fn new(now: Duration) -> Self {
         let mut path = Self::unpaced(now);
         path.set_pacing(true, now);
         path
     }
 
     /// Permits everything at any time.
-    pub(crate) fn unpaced(now: Instant) -> Self {
+    pub(crate) fn unpaced(now: Duration) -> Self {
         Self {
             sent_at: VecDeque::new(),
             min_rtt: None,
@@ -493,12 +511,12 @@ impl PacedPath {
         }
     }
 
-    pub(crate) fn set_pacing(&mut self, on: bool, now: Instant) {
+    pub(crate) fn set_pacing(&mut self, on: bool, now: Duration) {
         self.pacer = on.then(|| Pacer::new(now, REPORT_DELAY));
     }
 
     /// A packet is being sent: this source symbol, or a coded packet.
-    pub fn on_send(&mut self, source: Option<SourceSymbolId>, now: Instant) {
+    pub fn on_send(&mut self, source: Option<SourceSymbolId>, now: Duration) {
         self.last_send = now;
         self.sent += 1;
         if let Some(pacer) = &mut self.pacer {
@@ -515,7 +533,7 @@ impl PacedPath {
     /// Call this after the encoder has processed the feedback.  `window` is the
     /// number of symbols that are still not acknowledged
     /// ([`Encoder::window_size`](crate::Encoder::window_size)).
-    pub fn on_feedback(&mut self, feedback: &FeedbackPacket, window: usize, now: Instant) {
+    pub fn on_feedback(&mut self, feedback: &FeedbackPacket, window: usize, now: Duration) {
         self.stalls = 0;
         // The newest symbol received is the one that was in flight last.
         let mut rtt = None;
@@ -524,7 +542,7 @@ impl PacedPath {
             while let Some(&(id, at, nr)) = self.sent_at.front().filter(|&&(id, ..)| id <= high) {
                 self.sent_at.pop_front();
                 if id == high {
-                    rtt = Some(now.saturating_duration_since(at));
+                    rtt = Some(now.saturating_sub(at));
                     self.settled = self.settled.max(nr);
                 }
             }
@@ -547,7 +565,7 @@ impl PacedPath {
 
     /// If too much is in flight, when to go on without having heard from the
     /// receiver.  It may report late, and its report may get lost.
-    fn blocked_until(&self) -> Option<Instant> {
+    fn blocked_until(&self) -> Option<Duration> {
         let pacer = self.pacer.as_ref()?;
         if ((self.sent - self.settled) as f64) < pacer.max_in_flight() {
             return None;
@@ -560,19 +578,19 @@ impl PacedPath {
 
     /// When the next packet may be sent.  This may be in the past, and feedback
     /// may make it earlier.
-    pub fn next_send(&self) -> Instant {
+    pub fn next_send(&self) -> Duration {
         let paced = self.pacer.as_ref().map_or(self.last_send, Pacer::next_send);
         self.blocked_until().map_or(paced, |at| at.max(paced))
     }
 
     /// Whether a packet may be sent now.
-    pub fn may_send(&mut self, now: Instant) -> bool {
+    pub fn may_send(&mut self, now: Duration) -> bool {
         self.wait(now, Duration::ZERO).is_none()
     }
 
     /// When to send the next packet, if not now.  Pacing does not ask for waits
     /// shorter than `min_pause`.
-    pub(crate) fn wait(&mut self, now: Instant, min_pause: Duration) -> Option<Instant> {
+    pub(crate) fn wait(&mut self, now: Duration, min_pause: Duration) -> Option<Duration> {
         if let Some(at) = self.blocked_until() {
             if at > now {
                 return Some(at);
@@ -594,12 +612,12 @@ mod tests {
     /// the link used, the fraction dropped by the queue and the mean queueing
     /// delay, all measured after the first second.
     fn link(rate: f64, rtt_ms: u64, queue: f64, loss: f64) -> (f64, f64, Duration) {
-        let t0 = Instant::now();
+        let t0 = Duration::ZERO;
         let step = Duration::from_micros(100);
         let rtt = Duration::from_millis(rtt_ms);
         let mut pacer = Pacer::new(t0, Duration::from_millis(5));
         let mut free_at = t0;
-        let mut arrivals: VecDeque<(Instant, Instant, u64)> = VecDeque::new();
+        let mut arrivals: VecDeque<(Duration, Duration, u64)> = VecDeque::new();
         let (mut sent, mut confirmed, mut received) = (0u64, 0u64, 0u32);
         let (mut offered, mut dropped, mut passed) = (0u32, 0u32, 0u32);
         let mut waited = Duration::ZERO;
@@ -620,7 +638,7 @@ mod tests {
                 pacer.on_send(now);
                 sent += 1;
                 let counts = now - t0 > Duration::from_secs(1);
-                let wait = free_at.saturating_duration_since(now);
+                let wait = free_at.saturating_sub(now);
                 offered += u32::from(counts);
                 if wait.as_secs_f64() * rate >= queue {
                     dropped += u32::from(counts);
@@ -671,7 +689,7 @@ mod tests {
     /// row, although it has never shown how fast the link is.
     #[test]
     fn lets_a_slow_sender_repair_at_once() {
-        let t0 = Instant::now();
+        let t0 = Duration::ZERO;
         let ms = Duration::from_millis;
         let mut pacer = Pacer::new(t0, ms(5));
         let (mut waiting, mut on_the_way) = (VecDeque::new(), VecDeque::new());
@@ -709,7 +727,7 @@ mod tests {
             cwnd: f64,
             slow_start: bool,
             max: f64,
-            reduced_at: Instant,
+            reduced_at: Duration,
             /// Losses up to this packet belong to the same event.
             recover: u64,
         },
@@ -717,12 +735,12 @@ mod tests {
 
     struct State {
         flow: Flow,
-        start: Instant,
+        start: Duration,
         sent: u64,
         settled: u64,
         received: u32,
         delivered: u32,
-        last_send: Instant,
+        last_send: Duration,
     }
 
     struct Share {
@@ -735,7 +753,7 @@ mod tests {
     /// Flows that share one queue, in virtual time.  `kinds` has a kind and a
     /// start in seconds for each.  Measured over the last two thirds.
     fn share(rate: f64, rtt_ms: u64, queue: f64, secs: u64, kinds: &[(char, u64)]) -> Share {
-        let t0 = Instant::now();
+        let t0 = Duration::ZERO;
         let rtt = Duration::from_millis(rtt_ms);
         let mut flows: Vec<State> = kinds
             .iter()
@@ -763,7 +781,7 @@ mod tests {
             })
             .collect();
         // (time the sender hears of it, sent at, flow, number, lost)
-        let mut events: VecDeque<(Instant, Instant, usize, u64, bool)> = VecDeque::new();
+        let mut events: VecDeque<(Duration, Duration, usize, u64, bool)> = VecDeque::new();
         let mut free_at = t0;
         let (mut offered, mut dropped, mut waited) = (0u32, 0u32, 0.0);
         let from = t0 + Duration::from_secs(secs) / 3;
@@ -850,7 +868,7 @@ mod tests {
                         }
                     }
                     f.sent += 1;
-                    let wait = free_at.saturating_duration_since(now);
+                    let wait = free_at.saturating_sub(now);
                     let lost = wait.as_secs_f64() * rate >= queue;
                     if now >= from {
                         offered += 1;

@@ -1,7 +1,7 @@
 //! `PacedPath` with an encoder and a decoder, in virtual time.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use delp::pace::PacedPath;
@@ -16,7 +16,7 @@ const MS: Duration = Duration::from_millis(1);
 const ONE_WAY: Duration = Duration::from_millis(25);
 const SYMBOLS: u32 = 1000;
 
-fn arrived(link: &mut VecDeque<(Instant, Vec<u8>)>, now: Instant) -> Option<Vec<u8>> {
+fn arrived(link: &mut VecDeque<(Duration, Vec<u8>)>, now: Duration) -> Option<Vec<u8>> {
     link.front().filter(|(at, _)| *at <= now)?;
     link.pop_front().map(|(_, raw)| raw)
 }
@@ -42,7 +42,7 @@ fn stream(every: Duration, loss: f64, seed: u32, paced: bool) -> Duration {
         rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         f64::from(rng >> 8) / f64::from(1u32 << 24) < loss
     };
-    let t0 = Instant::now();
+    let t0 = Duration::ZERO;
     let mut path = PacedPath::new(t0);
     let mut waiting = VecDeque::new();
     let (mut forward, mut back) = (VecDeque::new(), VecDeque::new());
@@ -116,7 +116,7 @@ fn slow_streams_are_not_delayed() {
 /// Without any feedback it goes on, but ever more slowly.
 #[test]
 fn silence_slows_it_down() {
-    let t0 = Instant::now();
+    let t0 = Duration::ZERO;
     let mut path = PacedPath::new(t0);
     let mut now = t0;
     let mut sent = 0;
@@ -137,4 +137,49 @@ fn silence_slows_it_down() {
         }
     }
     assert_eq!(waits, [100, 200, 400, 800, 1000, 1000]);
+}
+
+/// No caller should let that happen, but it must not end in a panic.
+#[test]
+fn time_that_goes_back_does_no_harm() {
+    let mut path = PacedPath::new(1000 * MS);
+    let mut decoder = Decoder::new(
+        DecoderConfig::builder(16).build().unwrap(),
+        LossAwareFeedbackPolicy::default(),
+    );
+    let mut encoder = Encoder::new(
+        EncoderConfig::builder(16).build().unwrap(),
+        AnyAckPolicy,
+        NoCongestionControl,
+        HybridFecRate::default(),
+    );
+    for i in 0..2000 {
+        // Forward by 20 ms and back by 19 in turn, and once by almost all of it.
+        let now = match i {
+            1000 => MS,
+            _ => (1000 + i / 2 + 20 * (i % 2)) * MS,
+        };
+        let id = encoder.next_source_id();
+        for packet in encoder.submit_source(Bytes::from(vec![7; 16])).unwrap() {
+            if let EncoderOutput::Source(raw) = packet {
+                path.may_send(now);
+                path.on_send(Some(id), now);
+                let DelpPacket::Source(packet) = DelpPacket::parse(&raw).unwrap() else {
+                    unreachable!()
+                };
+                decoder.handle_source(&packet).unwrap();
+            }
+        }
+        if i % 4 == 0 {
+            let feedback = decoder.feedback();
+            let feedback = FeedbackPacket::parse(&feedback).unwrap();
+            encoder.handle_feedback(0, &feedback);
+            let earlier = now.saturating_sub(30 * MS);
+            path.on_feedback(&feedback, encoder.window_size(), earlier);
+        }
+    }
+    // Nor does it stop sending.
+    let at = path.next_send();
+    assert!(at < 3100 * MS, "{at:?}");
+    assert!(path.may_send(at));
 }

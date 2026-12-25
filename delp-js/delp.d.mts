@@ -1,0 +1,145 @@
+/**
+ * delp: a sliding-window erasure code for lossy networks.
+ *
+ * This is the codec without any I/O.  You send and receive the packets, over
+ * anything that keeps their boundaries: WebRTC data channels that are neither
+ * ordered nor reliable, WebTransport datagrams, UDP sockets in Node.js.  Times
+ * are in milliseconds on any clock that does not go back, such as
+ * `performance.now()`.  The two ends need not have the same time.
+ *
+ *     sender                                  receiver
+ *     encoder.sendMessage()
+ *     encoder.pollPacket()  -- your network -> decoder.receive()
+ *                                             decoder.pollMessage()
+ *     encoder.feedback()    <- your network -- decoder.pollFeedback()
+ *
+ * Packets may get lost, repeated or reordered on the way, but damaged ones must
+ * be dropped.  They are neither encrypted nor authenticated.
+ */
+
+export type DelpErrorCode =
+  /** A setting that is out of range. */
+  | "INVALID_ARGUMENT"
+  /** The receiver has to acknowledge something first.  Nothing was sent. */
+  | "WINDOW_FULL"
+  /** A symbol of the wrong size, or a message that needs more symbols than the
+   * window holds. */
+  | "SIZE"
+  /** Not a valid packet, or one that does not fit the configuration.  Drop it
+   * and go on. */
+  | "PACKET"
+  /** All 2^32 - 1 symbols of a session have been sent. */
+  | "EXHAUSTED"
+  /** A bug in delp. */
+  | "INTERNAL";
+
+export class DelpError extends Error {
+  readonly code: DelpErrorCode;
+}
+
+export interface CommonOptions {
+  /** Bytes per symbol, 1 to 65535 (default: 1024).  Must be the same at both
+   * ends.  Packets are up to about 40 bytes larger with "vandermonde" and a
+   * window of up to 255 symbols whose IDs have no gaps, otherwise more.  Messages
+   * need 3 to 16385. */
+  symbolSize?: number;
+  /** Must be the same at both ends (default: 8). */
+  fieldBits?: 8 | 4;
+}
+
+export interface EncoderOptions extends CommonOptions {
+  /** Symbols kept for repair (default: 128).  Should hold more than one round
+   * trip's worth. */
+  window?: number;
+  /** "cauchy" allows windows of up to 128 symbols (default: "vandermonde"). */
+  strategy?: "vandermonde" | "cauchy";
+  /** Whether a full window drops its oldest symbol instead of refusing new ones
+   * (default: false). */
+  evictOldest?: boolean;
+  /** Repair packets per symbols, for example `[1, 4]`.  By default their number
+   * follows the loss that the receiver reports. */
+  fec?: [repair: number, symbols: number];
+  /** Whether to send no faster than the link can take, as measured from what the
+   * receiver reports (default: false).  `pollPacket()` then holds packets back,
+   * and `nextSend()` tells until when. */
+  pacing?: boolean;
+}
+
+export interface DecoderOptions extends CommonOptions {
+  /** Size of the encoder's window, if it is more than 512 symbols. */
+  window?: number;
+  /** Longest time in milliseconds to hold back what has arrived because
+   * something before it is missing (default: no limit). */
+  maxWait?: number;
+  /** Longest message to accept, in bytes (default: 16 MiB). */
+  maxMessageLength?: number;
+}
+
+export interface Encoder {
+  /** Send a message of any length that fits in the window, at `symbolSize - 2`
+   * bytes per symbol.  Do not mix this with `sendSymbol()`. */
+  sendMessage(data: ArrayBuffer | ArrayBufferView): void;
+  /** Send one symbol of `symbolSize` bytes. */
+  sendSymbol(data: ArrayBuffer | ArrayBufferView): void;
+  /** Prepare one repair packet for all symbols that are not acknowledged yet, if
+   * there are any.
+   *
+   * Repair packets otherwise only go out together with new data.  So when you
+   * have nothing more to send, call this every now and then, such as every 20 ms,
+   * until `unacknowledged` is 0. */
+  repair(): void;
+  /** Get the next packet to send to the receiver, or null if there is none to
+   * send now.  Send it at once.  Call this until it returns null after every call
+   * of the methods above, and with `pacing` also after `feedback()` and when
+   * `nextSend()` says so. */
+  pollPacket(now: number): Uint8Array | null;
+  /** When to call `pollPacket()` again, or null if nothing waits to be sent.  The
+   * time may have passed already.  It changes with every packet and all feedback.
+   * Being more than 2 ms late makes sending slower. */
+  nextSend(): number | null;
+  /** Process a packet from the receiver. */
+  feedback(packet: ArrayBuffer | ArrayBufferView, now: number): void;
+  /** Symbols that the receiver has not acknowledged, including those that wait to
+   * be sent. */
+  readonly unacknowledged: number;
+  /** Fraction of packets lost, as last reported by the receiver. */
+  readonly lossRate: number;
+  /** Release the memory.  Not done by the garbage collector. */
+  free(): void;
+}
+
+export interface Decoder {
+  /** Process a packet from the sender. */
+  receive(packet: ArrayBuffer | ArrayBufferView, now: number): void;
+  /** When to call `timeout()`, or null if there is no need to.  Changes with
+   * every packet. */
+  nextTimeout(): number | null;
+  timeout(now: number): void;
+  /** Get the next packet to send back to the sender, or null.  Call this until it
+   * returns null after `receive()` and `timeout()`. */
+  pollFeedback(): Uint8Array | null;
+  /** Get the next message, or null.  Messages come in order; those that could not
+   * be recovered or are too long are left out. */
+  pollMessage(): Uint8Array | null;
+  /** Get the next symbol, or null, if the sender uses `sendSymbol()`.  They are
+   * numbered from 0; a jump means that those in between could not be recovered. */
+  pollSymbol(): { id: number; data: Uint8Array } | null;
+  /** Symbols given up on so far. */
+  readonly symbolsLost: number;
+  /** Release the memory.  Not done by the garbage collector. */
+  free(): void;
+}
+
+export interface Delp {
+  Encoder: new (options?: EncoderOptions) => Encoder;
+  Decoder: new (options?: DecoderOptions) => Decoder;
+}
+
+type Source = Response | BufferSource | WebAssembly.Module;
+
+/** Load `delp.wasm`, for example with `load(fetch("delp.wasm"))`.
+ *
+ * It uses SIMD instructions, which browsers have had since 2021 to 2023.  Engines
+ * without them refuse to compile it; `delp-scalar.wasm` runs there too, but is
+ * several times slower. */
+export function load(source: Source | Promise<Source>): Promise<Delp>;

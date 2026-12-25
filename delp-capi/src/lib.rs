@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use delp::message::{self, Reassembler};
@@ -23,6 +23,9 @@ use delp::{
     DelpError, Encoder, EncoderConfig, EncoderOutput, FecRateController, Field, HybridFecRate,
     LossAwareFeedbackPolicy, MatrixStrategy, NoCongestionControl, SourceSymbolId,
 };
+
+#[cfg(target_family = "wasm")]
+mod wasm;
 
 const OK: c_int = 0;
 const INVALID_ARGUMENT: c_int = -1;
@@ -172,9 +175,9 @@ pub struct delp_encoder {
 }
 
 /// What an encoder with pacing needs in addition.
+#[derive(Default)]
 struct Pacing {
-    path: PacedPath,
-    clock: Clock,
+    path: Option<PacedPath>,
     /// Symbols to encode as soon as the first packet for them may be sent.
     /// Encoding them earlier would cover symbols with repair packets that have
     /// been acknowledged by the time these are sent.
@@ -183,26 +186,16 @@ struct Pacing {
     repair: bool,
 }
 
-/// Translates the caller's time.
-struct Clock {
-    start: Instant,
-    /// The caller's time at `start`: the first one it passed.
-    start_us: Option<u64>,
+impl Pacing {
+    /// The path starts with the first time the caller passes.
+    fn path(&mut self, now: Duration) -> &mut PacedPath {
+        self.path.get_or_insert_with(|| PacedPath::new(now))
+    }
 }
 
-impl Clock {
-    fn instant(&mut self, now_us: u64) -> Instant {
-        let start_us = *self.start_us.get_or_insert(now_us);
-        let elapsed = Duration::from_micros(now_us.saturating_sub(start_us));
-        self.start.checked_add(elapsed).unwrap_or(self.start)
-    }
-
-    /// Rounded up: before that time nothing would happen.
-    fn micros(&self, at: Instant) -> u64 {
-        let elapsed = at.saturating_duration_since(self.start);
-        let elapsed = u64::try_from(elapsed.as_nanos().div_ceil(1000)).unwrap_or(u64::MAX);
-        self.start_us.unwrap_or(0).saturating_add(elapsed)
-    }
+/// Rounded up: before that time nothing would happen.
+fn micros(at: Duration) -> u64 {
+    u64::try_from(at.as_nanos().div_ceil(1000)).unwrap_or(u64::MAX)
 }
 
 impl delp_encoder {
@@ -233,18 +226,7 @@ impl delp_encoder {
             codec: Encoder::new(codec_config, AnyAckPolicy, NoCongestionControl, fec),
             packets: VecDeque::new(),
             current: Vec::new(),
-            pacing: (config.pacing != 0).then(|| {
-                let start = Instant::now();
-                Pacing {
-                    path: PacedPath::new(start),
-                    clock: Clock {
-                        start,
-                        start_us: None,
-                    },
-                    symbols: VecDeque::new(),
-                    repair: false,
-                }
-            }),
+            pacing: (config.pacing != 0).then(Pacing::default),
         })
     }
 
@@ -336,8 +318,8 @@ impl delp_encoder {
         let Some(pacing) = &mut self.pacing else {
             return self.packets.pop_front().map(|(_, raw)| raw);
         };
-        let now = pacing.clock.instant(now_us);
-        if !pacing.path.may_send(now) {
+        let now = Duration::from_micros(now_us);
+        if !pacing.path(now).may_send(now) {
             return None;
         }
         if self.packets.is_empty() {
@@ -348,16 +330,15 @@ impl delp_encoder {
             }
         }
         let (source, raw) = self.packets.pop_front()?;
-        self.pacing.as_mut()?.path.on_send(source, now);
+        self.pacing.as_mut()?.path(now).on_send(source, now);
         Some(raw)
     }
 
     /// In microseconds.
     fn next_send(&self) -> Option<u64> {
         self.has_packet().then(|| {
-            self.pacing
-                .as_ref()
-                .map_or(0, |p| p.clock.micros(p.path.next_send()))
+            let path = self.pacing.as_ref().and_then(|p| p.path.as_ref());
+            path.map_or(0, |path| micros(path.next_send()))
         })
     }
 
@@ -367,9 +348,9 @@ impl delp_encoder {
         };
         self.codec.handle_feedback(0, &feedback);
         if let Some(pacing) = &mut self.pacing {
-            let now = pacing.clock.instant(now_us);
+            let now = Duration::from_micros(now_us);
             let window = self.codec.window_size();
-            pacing.path.on_feedback(&feedback, window, now);
+            pacing.path(now).on_feedback(&feedback, window, now);
         }
         Ok(())
     }
@@ -594,8 +575,7 @@ impl delp_decoder {
             .into_iter()
             .flatten()
             .min()?;
-        // Rounded up: at a time before the deadline nothing would happen.
-        u64::try_from(at.as_nanos().div_ceil(1000)).ok()
+        Some(micros(at))
     }
 }
 

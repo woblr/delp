@@ -69,6 +69,26 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked -p delp --lib --no-default-features --target ${{ matrix.target }}
 
+  wasm:
+    name: WebAssembly
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: ./build.sh
+        working-directory: delp-js
+      - run: node --test
+        working-directory: delp-js
+      - run: >
+          npx --yes --package typescript@5.9.3 tsc --noEmit --strict --target es2022
+          --module nodenext --lib es2022,dom types.ts
+        working-directory: delp-js
+
   msrv:
     name: MSRV (rust ${{ matrix.rust }})
     runs-on: ubuntu-latest
