@@ -25,10 +25,12 @@
 //! See `examples/udp_fec.rs` for a complete working example.
 
 mod demux;
+mod pace;
 pub mod receiver;
 pub mod sender;
 pub mod session;
 
+pub use pace::Pacer;
 pub use receiver::FecReceiver;
 pub use sender::{FecSender, SinkSender};
 pub use session::DelpSession;

@@ -10,7 +10,6 @@ use std::time::Duration;
 
 mod bench;
 mod demo;
-mod pace;
 mod recv;
 mod send;
 mod sim;

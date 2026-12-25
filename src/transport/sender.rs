@@ -34,6 +34,7 @@ use crate::policy::{
 use crate::wire::feedback::FeedbackPacket;
 
 use super::demux::{self, Link};
+use super::pace::Pacer;
 use super::receiver::FEEDBACK_DELAY;
 use super::{TransportError, TransportResult};
 
@@ -64,12 +65,15 @@ where
     /// Connection to the receiver half when both share the socket.
     link: Option<Link>,
     path: Path,
+    /// Fires when pacing permits the next packet.
+    pause: Option<Pin<Box<Sleep>>>,
 }
 
 /// What [`FecSender::flush`] needs to know about the way to the receiver.
 struct Path {
-    /// Source symbols not acknowledged yet, and when they were sent.
-    sent_at: VecDeque<(SourceSymbolId, Instant)>,
+    /// Source symbols not acknowledged yet, when they were sent, and how many
+    /// packets had been sent by then.
+    sent_at: VecDeque<(SourceSymbolId, Instant, u64)>,
     /// When the latest coded packets were sent.
     coded_at: VecDeque<Instant>,
     /// Shortest time from sending a symbol to its acknowledgment.  Not an
@@ -79,12 +83,21 @@ struct Path {
     last_send: Instant,
     /// Equations the receiver holds for symbols it is missing.
     unused: usize,
+    /// Packets sent.
+    sent: u64,
+    /// How many packets had been sent when the newest one that the receiver
+    /// reacted to was.  All later ones may be in flight.
+    settled: u64,
+    /// Times in a row that no feedback came while too much was in flight.
+    stalls: u32,
+    /// Present if [`FecSender::pacing`] is on.
+    pacer: Option<Pacer>,
 }
 
 impl Path {
     /// Packets of a kind timed at most.  Without feedback nothing else removes
     /// them.
-    const MAX_TIMED: usize = 1024;
+    const MAX_TIMED: usize = 2048;
 
     fn new() -> Self {
         Self {
@@ -93,38 +106,85 @@ impl Path {
             min_rtt: None,
             last_send: Instant::now(),
             unused: 0,
+            sent: 0,
+            settled: 0,
+            stalls: 0,
+            pacer: None,
         }
     }
 
-    fn on_source(&mut self, id: SourceSymbolId) {
-        if self.sent_at.len() >= Self::MAX_TIMED {
-            self.sent_at.pop_front();
+    /// A packet was sent: this source symbol, or a coded packet.
+    fn on_send(&mut self, source: Option<SourceSymbolId>) {
+        let now = Instant::now();
+        self.last_send = now;
+        self.sent += 1;
+        if let Some(pacer) = &mut self.pacer {
+            pacer.on_send(now.into_std());
         }
-        self.last_send = Instant::now();
-        self.sent_at.push_back((id, self.last_send));
+        if let Some(id) = source {
+            if self.sent_at.len() >= Self::MAX_TIMED {
+                self.sent_at.pop_front();
+            }
+            self.sent_at.push_back((id, now, self.sent));
+        } else {
+            if self.coded_at.len() >= Self::MAX_TIMED {
+                self.coded_at.pop_front();
+            }
+            self.coded_at.push_back(now);
+        }
     }
 
-    fn on_coded(&mut self) {
-        if self.coded_at.len() >= Self::MAX_TIMED {
-            self.coded_at.pop_front();
-        }
-        self.last_send = Instant::now();
-        self.coded_at.push_back(self.last_send);
-    }
-
-    fn on_feedback(&mut self, fp: &FeedbackPacket) {
+    /// `window` symbols are not acknowledged after this feedback.
+    fn on_feedback(&mut self, fp: &FeedbackPacket, window: usize) {
         self.unused = fp.nb_not_used_coded as usize;
+        self.stalls = 0;
         // The newest symbol received is the one that was in flight last.
-        let Some(high) = fp.acked_ids().last().or(fp.first_src_id.checked_sub(1)) else {
-            return;
-        };
-        while let Some(&(id, at)) = self.sent_at.front().filter(|&&(id, _)| id <= high) {
-            self.sent_at.pop_front();
-            if id == high {
-                let rtt = at.elapsed();
-                self.min_rtt = Some(self.min_rtt.map_or(rtt, |min| min.min(rtt)));
+        let mut rtt = None;
+        if let Some(high) = fp.acked_ids().last().or(fp.first_src_id.checked_sub(1)) {
+            while let Some(&(id, at, nr)) = self.sent_at.front().filter(|&&(id, ..)| id <= high) {
+                self.sent_at.pop_front();
+                if id == high {
+                    rtt = Some(at.elapsed());
+                    self.settled = self.settled.max(nr);
+                }
             }
         }
+        if let Some(rtt) = rtt {
+            self.min_rtt = Some(self.min_rtt.map_or(rtt, |min| min.min(rtt)));
+        }
+        let Some(pacer) = &mut self.pacer else {
+            return;
+        };
+        // With everything acknowledged, nothing in flight matters any more.
+        if window == 0 {
+            self.settled = self.sent;
+        }
+        if let Ok(delivered) = fp.cci.as_slice().try_into() {
+            let now = Instant::now().into_std();
+            let delivered = u32::from_be_bytes(delivered);
+            pacer.on_feedback(now, delivered, rtt, self.settled, self.sent);
+        }
+    }
+
+    /// When to send the next packet, if not now.
+    fn paced_until(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        let pacer = self.pacer.as_ref()?;
+        if (self.sent - self.settled) as f64 >= pacer.max_in_flight() {
+            // The receiver may report late, and its report may get lost.
+            let wait = pacer
+                .smoothed_rtt()
+                .map_or(INITIAL_WAIT, |rtt| rtt * 2 + 2 * FEEDBACK_DELAY);
+            let at = self.last_send + (wait * (1 << self.stalls.min(4))).min(MAX_WAIT);
+            if at > now {
+                return Some(at);
+            }
+            // Whatever was in flight has arrived or is lost.
+            self.settled = self.sent;
+            self.stalls += 1;
+        }
+        // Timers are too coarse to wait for less than a millisecond.
+        Some(Instant::from_std(pacer.next_send())).filter(|&at| at >= now + MIN_PAUSE)
     }
 
     /// Coded packets the receiver still needs, as of the feedback that has just
@@ -138,7 +198,7 @@ impl Path {
         while self.coded_at.front().is_some_and(|&at| at <= seen) {
             self.coded_at.pop_front();
         }
-        let sources = self.sent_at.iter().filter(|&&(_, at)| at > seen).count();
+        let sources = self.sent_at.iter().filter(|&&(_, at, _)| at > seen).count();
         let missing = window.saturating_sub(sources + self.unused);
         HybridFecRate::repair_size(missing, loss).saturating_sub(self.coded_at.len())
     }
@@ -152,8 +212,15 @@ impl Path {
 
 /// Wait for an answer while the round-trip time is unknown.
 const INITIAL_WAIT: Duration = Duration::from_millis(100);
-/// Longest time between coded packets while flushing.
+/// Longest wait for an answer, and longest time between coded packets while
+/// flushing.
 const MAX_WAIT: Duration = Duration::from_secs(1);
+/// What the [`Pacer`] should put down to the receiver rather than to a queue.
+/// Less than [`FEEDBACK_DELAY`], which few reports use up: taking all of it into
+/// account hides queues that are shorter.
+const REPORT_DELAY: Duration = Duration::from_millis(5);
+/// Shortest time to wait for when pacing.
+const MIN_PAUSE: Duration = Duration::from_millis(1);
 /// Repair packets sent at most in response to one feedback packet.
 const MAX_REPAIR: usize = 64;
 
@@ -191,6 +258,9 @@ impl Flush {
     }
 }
 
+/// A datagram, with the ID of the source symbol if it is one.
+type Packet = (Option<SourceSymbolId>, Vec<u8>);
+
 /// How often a blocked congestion controller is asked again while no feedback
 /// arrives.
 const CC_RETRY: Duration = Duration::from_millis(5);
@@ -217,7 +287,27 @@ where
             rx_buf: vec![0u8; 65536],
             link: None,
             path: Path::new(),
+            pause: None,
         }
+    }
+
+    /// Adjust the sending rate to what the link takes (default: off).
+    ///
+    /// Measures the bandwidth and the round-trip time and sends no faster than
+    /// that, so that packets do not pile up in queues along the way and get
+    /// dropped there.  Loss alone does not slow it down; a growing round-trip
+    /// time does.  See [`Pacer`].
+    ///
+    /// [`send_source`](Self::send_source) and [`send_coded`](Self::send_coded)
+    /// then wait as long as necessary and process feedback meanwhile, so there
+    /// is no need to call [`recv_feedback`](Self::recv_feedback) between them.
+    /// This works on top of the encoder's [`CongestionControl`] policy.
+    ///
+    /// The receiver has to report the number of packets it received, as
+    /// [`FecReceiver`](super::FecReceiver) does.
+    pub fn pacing(mut self, on: bool) -> Self {
+        self.path.pacer = on.then(|| Pacer::new(Instant::now().into_std(), REPORT_DELAY));
+        self
     }
 
     pub(super) fn with_link(mut self, link: Link) -> Self {
@@ -248,22 +338,49 @@ where
                 res?;
             }
         }
-        for raw in self.encode(data)? {
+        self.pause().await?;
+        for (id, raw) in self.encode(data)? {
+            if id.is_none() {
+                self.pause().await?;
+            }
             self.socket.send_to(&raw, self.remote).await?;
+            self.path.on_send(id);
         }
         Ok(())
     }
 
-    /// The packets to send for one source symbol, which is taken as sent now.
-    fn encode(&mut self, data: Bytes) -> TransportResult<impl Iterator<Item = Vec<u8>>> {
+    /// Wait until pacing permits the next packet.
+    async fn pause(&mut self) -> TransportResult<()> {
+        poll_fn(|cx| self.poll_pause(cx)).await
+    }
+
+    fn poll_pause(&mut self, cx: &mut Context<'_>) -> Poll<TransportResult<()>> {
+        if self.path.pacer.is_none() {
+            return Poll::Ready(Ok(()));
+        }
+        loop {
+            while let Poll::Ready(res) = self.poll_feedback(cx) {
+                res?;
+            }
+            let Some(at) = self.path.paced_until() else {
+                return Poll::Ready(Ok(()));
+            };
+            let pause = self.pause.get_or_insert_with(|| Box::pin(sleep_until(at)));
+            if pause.deadline() != at {
+                pause.as_mut().reset(at);
+            }
+            ready!(pause.as_mut().poll(cx));
+        }
+    }
+
+    /// The packets to send for one source symbol, the source packet first.
+    /// Only that one comes with its ID.
+    fn encode(&mut self, data: Bytes) -> TransportResult<impl Iterator<Item = Packet>> {
         let id = self.encoder.next_source_id();
         let packets = self.encoder.submit_source(data)?;
-        self.path.on_source(id);
-        for _ in 1..packets.len() {
-            self.path.on_coded();
-        }
-        Ok(packets.into_iter().map(|pkt| match pkt {
-            EncoderOutput::Source(b) | EncoderOutput::Coded(b) => b,
+        Ok(packets.into_iter().map(move |pkt| match pkt {
+            EncoderOutput::Source(b) => (Some(id), b),
+            EncoderOutput::Coded(b) => (None, b),
         }))
     }
 
@@ -272,15 +389,12 @@ where
     /// Returns `Ok(true)` if a coded packet was sent, `Ok(false)` if the
     /// window is empty, and `Err` on exhaustion or socket failure.
     pub async fn send_coded(&mut self) -> TransportResult<bool> {
-        self.path.on_coded();
+        self.pause().await?;
         match self.encoder.generate_coded()? {
             None => Ok(false),
-            Some(EncoderOutput::Coded(raw)) => {
+            Some(EncoderOutput::Coded(raw) | EncoderOutput::Source(raw)) => {
                 self.socket.send_to(&raw, self.remote).await?;
-                Ok(true)
-            }
-            Some(EncoderOutput::Source(raw)) => {
-                self.socket.send_to(&raw, self.remote).await?;
+                self.path.on_send(None);
                 Ok(true)
             }
         }
@@ -331,7 +445,9 @@ where
                 return Poll::Ready(Ok(false));
             }
 
-            if flush.packet.is_none() && flush.owed > 0 && self.encoder.can_send() {
+            let paced_until = self.path.paced_until();
+            let permitted = paced_until.is_none() && self.encoder.can_send();
+            if flush.packet.is_none() && flush.owed > 0 && permitted {
                 flush.owed -= 1;
                 if let Some(EncoderOutput::Coded(raw)) = self.encoder.generate_coded()? {
                     flush.packet = Some(raw);
@@ -341,13 +457,13 @@ where
                 if let Poll::Ready(res) = self.socket.poll_send_to(cx, raw, self.remote) {
                     res?;
                     flush.packet = None;
-                    self.path.on_coded();
+                    self.path.on_send(None);
                     continue;
                 }
             }
 
             let wake = if flush.owed > 0 {
-                now + CC_RETRY
+                paced_until.unwrap_or(now + CC_RETRY)
             } else {
                 let silence = now - flush.last_heard;
                 // Ever more rarely if the receiver seems to be gone.
@@ -490,7 +606,7 @@ where
     F: FecRateController,
 {
     inner: FecSender<W, C, F>,
-    pending: VecDeque<Vec<u8>>,
+    pending: VecDeque<Packet>,
     /// Running while blocked; sends another coded packet when it fires.
     probe: Option<Pin<Box<Sleep>>>,
     close_timeout: Duration,
@@ -515,6 +631,12 @@ where
             close_timeout: Duration::from_secs(1),
             closing: None,
         }
+    }
+
+    /// See [`FecSender::pacing`].
+    pub fn pacing(mut self, on: bool) -> Self {
+        self.inner = self.inner.pacing(on);
+        self
     }
 
     /// How long closing waits for the receiver to acknowledge everything
@@ -542,10 +664,12 @@ where
 {
     /// Send all queued packets.
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<TransportResult<()>> {
-        while let Some(pkt) = self.pending.front() {
-            ready!(self.inner.socket.poll_send_to(cx, pkt, self.inner.remote))?;
+        while !self.pending.is_empty() {
+            ready!(self.inner.poll_pause(cx))?;
+            let (id, raw) = &self.pending[0];
+            ready!(self.inner.socket.poll_send_to(cx, raw, self.inner.remote))?;
+            self.inner.path.on_send(*id);
             self.pending.pop_front();
-            self.inner.path.last_send = Instant::now();
         }
         Poll::Ready(Ok(()))
     }
@@ -589,7 +713,7 @@ where
             this.probe = None;
             if this.inner.encoder.can_send() {
                 if let Some(EncoderOutput::Coded(raw)) = this.inner.encoder.generate_coded()? {
-                    this.pending.push_back(raw);
+                    this.pending.push_back((None, raw));
                 }
             }
         }
@@ -635,7 +759,7 @@ where
     match FeedbackPacket::parse(raw) {
         Ok(fp) => {
             encoder.handle_feedback(addr_to_receiver_id(src), &fp);
-            path.on_feedback(&fp);
+            path.on_feedback(&fp, encoder.window_size());
             true
         }
         Err(_) => false,
