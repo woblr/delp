@@ -1,13 +1,98 @@
 //! Runs the real `delp` binary: `send` and `recv` over loopback UDP.
 
 use std::io::{BufRead, BufReader};
+use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_delp");
+const TIME_LIMIT: Duration = Duration::from_secs(30);
+
+/// A link that carries `rate` packets per second, queues at most `queue` of
+/// them and drops the rest, with a one-way delay of `delay`.
+#[derive(Clone, Copy)]
+struct Link {
+    rate: f64,
+    queue: f64,
+    delay: Duration,
+}
+
+/// Packets that entered a [`Link`], and how many of them its queue dropped.
+#[derive(Default)]
+struct Traffic {
+    offered: AtomicU32,
+    dropped: AtomicU32,
+}
+
+/// Put `link` in front of `dest`; returns the address to send to.  The threads
+/// end with the test process.
+fn emulate(link: Link, dest: SocketAddr) -> (SocketAddr, Arc<Traffic>) {
+    let front = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let back = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let addr = front.local_addr().unwrap();
+    let traffic = Arc::new(Traffic::default());
+    let (client_tx, client_rx) = mpsc::channel::<SocketAddr>();
+
+    let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>)>();
+    let (input, output, stats) = (front.clone(), back.clone(), traffic.clone());
+    std::thread::spawn(move || {
+        let mut buf = [0; 65_536];
+        let mut free_at = Instant::now();
+        let mut known = false;
+        while let Ok((n, from)) = input.recv_from(&mut buf) {
+            if !known {
+                known = client_tx.send(from).is_ok();
+            }
+            let now = Instant::now();
+            let wait = free_at.saturating_duration_since(now);
+            stats.offered.fetch_add(1, Ordering::Relaxed);
+            if wait.as_secs_f64() * link.rate >= link.queue {
+                stats.dropped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            free_at = free_at.max(now) + Duration::from_secs_f64(1.0 / link.rate);
+            let _ = tx.send((free_at + link.delay, buf[..n].to_vec()));
+        }
+    });
+    std::thread::spawn(move || {
+        for (at, data) in rx {
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            let _ = output.send_to(&data, dest);
+        }
+    });
+
+    let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>)>();
+    std::thread::spawn(move || {
+        let mut buf = [0; 65_536];
+        while let Ok((n, _)) = back.recv_from(&mut buf) {
+            let _ = tx.send((Instant::now() + link.delay, buf[..n].to_vec()));
+        }
+    });
+    std::thread::spawn(move || {
+        let Ok(client) = client_rx.recv() else { return };
+        for (at, data) in rx {
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            let _ = front.send_to(&data, client);
+        }
+    });
+    (addr, traffic)
+}
 
 /// Transfer `data`; returns both outputs and the path `recv` was to write.
 fn transfer(name: &str, data: &[u8], send_args: &[&str]) -> (Output, Output, PathBuf) {
+    transfer_via(name, data, send_args, |dest| dest)
+}
+
+/// Like [`transfer`], but send to the address `via` returns for the receiver's.
+fn transfer_via(
+    name: &str,
+    data: &[u8],
+    send_args: &[&str],
+    via: impl FnOnce(SocketAddr) -> SocketAddr,
+) -> (Output, Output, PathBuf) {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let input = dir.join(format!("{name}.in"));
     let output = dir.join(format!("{name}.out"));
@@ -30,14 +115,27 @@ fn transfer(name: &str, data: &[u8], send_args: &[&str]) -> (Output, Output, Pat
         .split_whitespace()
         .find(|w| w.starts_with("127.0.0.1:"))
         .unwrap_or_else(|| panic!("no address in {line:?}"));
+    let dest = via(dest.parse().unwrap()).to_string();
 
-    let send = Command::new(BIN)
-        .args(["send", "--dest", dest])
+    let mut send = Command::new(BIN)
+        .args(["send", "--dest", &dest])
         .arg("--file")
         .arg(&input)
         .args(send_args)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    // A transfer that never ends must fail the test, not block it.
+    let start = Instant::now();
+    while send.try_wait().unwrap().is_none() {
+        if start.elapsed() > TIME_LIMIT {
+            let _ = (send.kill(), recv.kill());
+            panic!("{name}: not finished after {TIME_LIMIT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let send = send.wait_with_output().unwrap();
     // Keep the pipe open until recv is done printing.
     std::io::copy(&mut stdout, &mut std::io::sink()).unwrap();
     (send, recv.wait_with_output().unwrap(), output)
@@ -142,4 +240,38 @@ fn extreme_loss_does_not_stall() {
         &["--loss-rate", "0.7", "--window", "128"],
     );
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+/// A slow link must be used well, not flooded: a sender that ignores the
+/// bottleneck loses most packets to its queue and may never finish.
+#[test]
+fn slow_link_is_not_flooded() {
+    let link = Link {
+        rate: 1200.0,
+        queue: 64.0,
+        delay: Duration::from_millis(25),
+    };
+    let data = data(1_500_000); // 1.2 s at best
+    let mut traffic = None;
+    let start = Instant::now();
+    let args = ["--timeout-secs", "20"];
+    let (send, recv, output) = transfer_via("slow_link", &data, &args, |dest| {
+        let (addr, t) = emulate(link, dest);
+        traffic = Some(t);
+        addr
+    });
+    let elapsed = start.elapsed();
+    assert!(send.status.success(), "{send:?}");
+    assert!(recv.status.success(), "{recv:?}");
+    assert!(std::fs::read(output).unwrap() == data, "contents differ");
+
+    let traffic = traffic.unwrap();
+    let offered = traffic.offered.load(Ordering::Relaxed);
+    let dropped = traffic.dropped.load(Ordering::Relaxed);
+    println!("{elapsed:?}, {dropped} of {offered} packets dropped");
+    assert!(elapsed < Duration::from_secs(6), "{elapsed:?}");
+    assert!(
+        dropped * 100 < offered * 15,
+        "{dropped} of {offered} dropped"
+    );
 }
