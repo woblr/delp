@@ -76,7 +76,7 @@ jobs:
       fail-fast: false
       matrix:
         # `rust-version` in Cargo.toml, plus releases between it and stable.
-        rust: ["1.82", "1.85", "1.90"]
+        rust: ["1.85", "1.90"]
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master

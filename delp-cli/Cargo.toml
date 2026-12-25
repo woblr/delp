@@ -2,7 +2,7 @@
 name        = "delp-cli"
 version     = "1.0.0"
 edition     = "2021"
-rust-version = "1.82"
+rust-version = "1.85"
 license     = "Apache-2.0"
 description = "CLI tools for delp — file transfer over lossy UDP, throughput benchmarks, and live demos of delp's ALTC and Generation-Rotation extensions."
 

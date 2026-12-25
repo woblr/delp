@@ -53,7 +53,7 @@ pub(super) struct Ephemeral(ReusableSecret);
 
 impl Ephemeral {
     pub(super) fn new() -> Self {
-        Self(ReusableSecret::random_from_rng(OsRng))
+        Self(ReusableSecret::random())
     }
 
     pub(super) fn public(&self) -> PublicKey {

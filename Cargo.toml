@@ -5,7 +5,7 @@ members = [".", "delp-capi", "delp-cli"]
 name = "delp"
 version = "1.0.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.85"
 license = "Apache-2.0"
 description = "Delp — pure-Rust erasure-coding FEC for lossy networks. Sliding-window RLNC over GF(2⁴)/(2⁸) with SIMD acceleration (AVX2/SSSE3/NEON), Cauchy and Vandermonde matrix strategies, unlimited-length sessions via generation rotation, and Adaptive Loss-Targeted Coding (ALTC)."
 readme = "README.md"
@@ -34,7 +34,7 @@ futures-util = { version = "0.3", features = ["sink"], optional = true }
 chacha20poly1305 = { version = "0.10", optional = true }
 hkdf             = { version = "0.12", optional = true }
 sha2             = { version = "0.10", optional = true }
-x25519-dalek     = { version = "2", features = ["reusable_secrets"], optional = true }
+x25519-dalek     = { version = "3", features = ["getrandom", "reusable_secrets"], optional = true }
 
 [dev-dependencies]
 proptest     = "1"
