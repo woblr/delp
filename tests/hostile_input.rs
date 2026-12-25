@@ -102,6 +102,72 @@ proptest! {
         }
     }
 
+    /// With `max_wait`, no symbol that arrived is held back for longer, and
+    /// what is given up on is reported like any other loss.
+    #[test]
+    fn max_wait_bounds_the_time_symbols_are_held(
+        (field, strategy, window) in code(),
+        max_wait in 0u64..40,
+        lost in prop::collection::vec(prop::bool::weighted(0.3), 120),
+        delays in prop::collection::vec(0u64..12, 120),
+    ) {
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        let mut arrivals: Vec<(u64, Vec<u8>)> = stream(60, window, field, strategy, false)
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| !lost[*i])
+            .map(|(i, p)| (i as u64 + delays[i], p))
+            .collect();
+        arrivals.sort_by_key(|a| a.0);
+
+        let cfg = DecoderConfig::builder(SYM).field(field).max_wait(Duration::from_secs(max_wait));
+        let mut dec = DefaultDecoder::with_defaults(cfg.build().unwrap());
+        let mut arrived = HashMap::new();
+        let mut expected = 0u32;
+        let mut arrivals = arrivals.into_iter().peekable();
+        loop {
+            let deadline = dec.next_deadline().map(|d| d.as_secs());
+            let packet = arrivals.next_if(|a| deadline.is_none_or(|d| a.0 <= d));
+            let (now, events) = match (packet, deadline) {
+                (Some((now, p)), _) => {
+                    dec.set_time(Duration::from_secs(now));
+                    if let Ok(DelpPacket::Source(p)) = DelpPacket::parse(&p) {
+                        arrived.entry(p.source_symbol_id).or_insert(now);
+                    }
+                    (now, feed(&mut dec, &p))
+                }
+                (None, Some(now)) => {
+                    let events = dec.handle_timeout(Duration::from_secs(now));
+                    prop_assert!(!events.is_empty(), "nothing was due");
+                    (now, events)
+                }
+                (None, None) => break,
+            };
+            for ev in events {
+                match ev {
+                    DecoderEvent::SourceReady { id, data } => {
+                        prop_assert_eq!(id, expected);
+                        prop_assert_eq!(&data[..], &sym(id)[..], "symbol {} corrupt", id);
+                        if let Some(at) = arrived.get(&id) {
+                            prop_assert!(now - at <= max_wait, "{} was held for {}", id, now - at);
+                        }
+                        expected += 1;
+                    }
+                    DecoderEvent::UnrecoverableGap { first_missing, count } => {
+                        prop_assert_eq!(first_missing, expected);
+                        prop_assert!(count > 0);
+                        expected += count;
+                    }
+                    DecoderEvent::SendFeedback(_) => {}
+                }
+            }
+        }
+        // Nothing that arrived is left behind.
+        prop_assert!(arrived.keys().all(|&id| id < expected));
+    }
+
     /// Whatever the network does to valid packets, what is delivered is
     /// correct and ascending, and every ID is delivered or reported missing.
     #[test]

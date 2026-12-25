@@ -9,14 +9,16 @@
 //! decoder's [`crate::policy::FeedbackPolicy`] requests it.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 
 use bytes::Bytes;
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
+use tokio::time::{sleep_until, Instant, Sleep};
 use tracing::debug;
 
 use crate::codec::decoder::{Decoder, DecoderEvent};
@@ -44,6 +46,10 @@ pub struct FecReceiver<P: FeedbackPolicy> {
     rx_buf: Vec<u8>,
     /// Connection to the sender half when both share the socket.
     link: Option<Link>,
+    /// Moment the decoder's clock counts from.
+    epoch: Instant,
+    /// Fires at the decoder's next deadline; used by the `Stream` impl.
+    timer: Option<Pin<Box<Sleep>>>,
     symbols_lost: u64,
     datagrams_rejected: u64,
 }
@@ -63,6 +69,8 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
             ready: VecDeque::new(),
             rx_buf: vec![0u8; 65536],
             link: None,
+            epoch: Instant::now(),
+            timer: None,
             symbols_lost: 0,
             datagrams_rejected: 0,
         }
@@ -75,16 +83,20 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
 
     // ── Receiving ─────────────────────────────────────────────────────────
 
-    /// Wait for and process one UDP datagram.
+    /// Wait for and process one UDP datagram, or the decoder's next deadline.
     ///
     /// Recovered symbols end up in `ready`; feedback packets are sent back to
     /// `encoder_addr`.
     async fn process_one(&mut self) -> TransportResult<()> {
+        let deadline = self.deadline();
         let feedback = tokio::select! {
             (raw, _src) = demux::recv(&mut self.link) => self.ingest(&raw),
             res = self.socket.recv_from(&mut self.rx_buf) => {
                 let (n, src) = res?;
                 self.ingest_from_socket(n, src)
+            }
+            () = async { sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
+                self.expire()
             }
         };
         for fb in feedback {
@@ -92,6 +104,17 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
             let _ = self.socket.send_to(&fb, self.encoder_addr).await;
         }
         Ok(())
+    }
+
+    /// When the decoder wants to give up on missing symbols, if at all.
+    fn deadline(&self) -> Option<Instant> {
+        // One too far away to represent will not be reached either.
+        self.epoch.checked_add(self.decoder.next_deadline()?)
+    }
+
+    fn expire(&mut self) -> Vec<Vec<u8>> {
+        let events = self.decoder.handle_timeout(self.epoch.elapsed());
+        self.queue(events)
     }
 
     /// Process the first `n` bytes of `rx_buf`.
@@ -115,21 +138,25 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
     /// Anyone can send to a UDP port, so a datagram the decoder rejects is
     /// counted and dropped; it must not end the session.
     fn ingest(&mut self, raw: &[u8]) -> Vec<Vec<u8>> {
+        self.decoder.set_time(self.epoch.elapsed());
         let events = match DelpPacket::parse(raw) {
             Ok(DelpPacket::Source(p)) => self.decoder.handle_source(&p),
             Ok(DelpPacket::Coded(p)) => self.decoder.handle_coded(&p),
             Ok(DelpPacket::Feedback(_)) => return Vec::new(),
             Err(e) => Err(e),
         };
-        let events = match events {
-            Ok(events) => events,
+        match events {
+            Ok(events) => self.queue(events),
             Err(error) => {
                 debug!(%error, "rejected datagram");
                 self.datagrams_rejected += 1;
-                return Vec::new();
+                Vec::new()
             }
-        };
+        }
+    }
 
+    /// Queue delivered symbols and return the feedback packets to send.
+    fn queue(&mut self, events: Vec<DecoderEvent>) -> Vec<Vec<u8>> {
         let mut feedback = Vec::new();
         for ev in events {
             match ev {
@@ -183,8 +210,9 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
         self.ready.len()
     }
 
-    /// Symbols given up on so far because the sender can no longer code for
-    /// them.
+    /// Symbols given up on so far, because the sender can no longer code for
+    /// them or because they were not recovered within
+    /// [`max_wait`](crate::config::DecoderConfigBuilder::max_wait).
     pub fn symbols_lost(&self) -> u64 {
         self.symbols_lost
     }
@@ -194,6 +222,22 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
     /// the two ends probably disagree on symbol size or field.
     pub fn datagrams_rejected(&self) -> u64 {
         self.datagrams_rejected
+    }
+}
+
+impl<P: FeedbackPolicy> FecReceiver<P> {
+    /// Ready once the decoder's next deadline has passed.
+    fn poll_deadline(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let Some(at) = self.deadline() else {
+            return Poll::Pending;
+        };
+        let timer = self.timer.get_or_insert_with(|| Box::pin(sleep_until(at)));
+        if timer.deadline() != at {
+            timer.as_mut().reset(at);
+        }
+        ready!(timer.as_mut().poll(cx));
+        self.timer = None;
+        Poll::Ready(())
     }
 }
 
@@ -217,7 +261,10 @@ impl<P: FeedbackPolicy + Unpin> futures_core::Stream for FecReceiver<P> {
             } else {
                 let mut buf = ReadBuf::new(&mut this.rx_buf);
                 match this.socket.poll_recv_from(cx, &mut buf) {
-                    Poll::Pending => return Poll::Pending,
+                    Poll::Pending => {
+                        ready!(this.poll_deadline(cx));
+                        this.expire()
+                    }
                     Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(TransportError::Io(e)))),
                     Poll::Ready(Ok(src)) => {
                         let n = buf.filled().len();

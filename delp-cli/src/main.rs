@@ -152,6 +152,14 @@ enum Command {
         /// Extra random delay per packet in milliseconds; causes reordering.
         #[arg(long, default_value = "0.0")]
         jitter_ms: f64,
+        /// Give up on missing symbols once they have held up a later one for
+        /// this many milliseconds (default: wait as long as they are recoverable).
+        #[arg(long, value_name = "MS")]
+        max_wait_ms: Option<f64>,
+        /// Also report the symbols not delivered within this many milliseconds
+        /// of being submitted, as a player with that much delay would see it.
+        #[arg(long, value_name = "MS")]
+        playout_ms: Option<f64>,
         #[arg(long, default_value = "1")]
         seed: u64,
         /// Only simulate this strategy (default: all).
@@ -254,6 +262,8 @@ async fn main() -> anyhow::Result<()> {
             interval_ms,
             delay_ms,
             jitter_ms,
+            max_wait_ms,
+            playout_ms,
             seed,
             strategy,
         } => {
@@ -275,10 +285,11 @@ async fn main() -> anyhow::Result<()> {
                 interval_us: us(interval_ms),
                 delay_us: us(delay_ms),
                 jitter_us: us(jitter_ms),
+                max_wait_us: max_wait_ms.map(us),
                 seed,
             };
             let strategies = strategy.map_or(Strategy::value_variants().to_vec(), |s| vec![s]);
-            sim::run(&sc, &strategies, runs)
+            sim::run(&sc, &strategies, runs, playout_ms.map(us))
         }
         Command::Demo { what } => match what {
             DemoCmd::Altc {

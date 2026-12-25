@@ -73,6 +73,9 @@ Most useful flags:
 
     delp sim --loss 0.1 --burst 5 --fec 1:2 --window 64
     delp sim --loss 0.1 --burst 5 --hybrid 1.5 --feedback-every 32 --feedback-busy 4 --window 128
+    delp sim --loss 0.1 --burst 5 --fec 1:4 --window 128 --max-wait-ms 125 --playout-ms 150
+
+`--playout-ms` also reports the symbols that were lost or came later than that, which is what a player with a fixed delay cares about.
 
 **Demos.** Two subcommands prove the two delp-specific extensions on stdout, no network needed.
 
@@ -93,6 +96,7 @@ Library:
 - Two coefficient strategies switchable per encoder: Vandermonde and Cauchy.
 - Pluggable strategy traits for window eviction, congestion control, FEC rate, and feedback scheduling.
 - Late recovery: a symbol that has left the sender's window is given up only when the equations already received can no longer yield it. `DecoderConfig::late_recovery` turns this off for applications that prefer a gap over a delay.
+- Deadline-aware delivery: `DecoderConfig::max_wait` limits how long a symbol that has arrived is held back by a missing one, for real-time media with a fixed playout delay. `FecReceiver` keeps the time by itself; a `Decoder` used directly is told the time by the caller.
 - `HybridFecRate`: redundancy sized by the measured loss, plus exactly as many repair packets as the receiver reports missing. Use it with a window that covers more than one round trip.
 - `LossAwareFeedbackPolicy`: feedback as soon as symbols go missing and often until they are recovered, rarely otherwise.
 - Multi-receiver ACK tracking with cumulative + selective acknowledgment encoding.
