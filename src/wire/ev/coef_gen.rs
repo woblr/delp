@@ -21,6 +21,36 @@ pub fn vandermonde_coef(field: Field, src_id: u32, coded_id: u32) -> u8 {
     }
 }
 
+/// Coefficient in GF(2⁴) for windows of any size, which follows from the two IDs
+/// and so need not be sent.  Never 0.
+///
+/// A Vandermonde coefficient in this field only depends on the IDs modulo 15:
+/// symbols 15 apart have the same one in every packet, and there are 14
+/// different packets.  Here each group of 15 symbols is also multiplied by a
+/// pseudorandom factor that differs from packet to packet.  Within a group that
+/// keeps the independence of Vandermonde rows, which is better than chance.
+///
+/// The factor comes from SplitMix64.  All of this is part of the wire format.
+#[inline]
+pub fn seeded_coef_gf2_4(src_id: u32, coded_id: u32) -> u8 {
+    let mut z = (u64::from(src_id / 15) << 32) | u64::from(coded_id);
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    // Scales the upper half to 0..15.
+    let factor = (((z >> 32) * 15) >> 32) as u32;
+    Gf2_4::alpha_pow(((src_id % 15) * (coded_id % 15) + factor) % 15).to_u8()
+}
+
+/// Batch [`seeded_coef_gf2_4`], one coefficient byte per source ID.
+pub fn seeded_batch_gf2_4(source_ids: &[u32], coded_id: u32) -> SmallVec<[u8; 64]> {
+    source_ids
+        .iter()
+        .map(|&sid| seeded_coef_gf2_4(sid, coded_id))
+        .collect()
+}
+
 /// Generate a packed GF(2^4) coefficient byte for two consecutive source IDs.
 ///
 /// Used in the encoder when field = Gf2_4 and IDs can be packed two-per-byte.
@@ -439,6 +469,34 @@ mod tests {
             for (i, &sid) in ids.iter().enumerate() {
                 assert_eq!(batch[i], vandermonde_coef(Field::Gf2_8, sid, coded_id));
             }
+        }
+    }
+
+    /// Both ends compute these, so they must never change.
+    #[test]
+    fn seeded_coefs_are_fixed() {
+        let ids = [0, 1, 2, 15, 16, 1000, u32::MAX];
+        assert_eq!(
+            seeded_batch_gf2_4(&ids, 1).as_slice(),
+            [5, 10, 7, 2, 4, 8, 1]
+        );
+        assert_eq!(
+            seeded_batch_gf2_4(&ids, u32::MAX).as_slice(),
+            [12, 12, 12, 7, 7, 7, 2]
+        );
+    }
+
+    #[test]
+    fn seeded_coefs_are_spread_evenly() {
+        let mut count = [0u32; 16];
+        for coded_id in 1..=300 {
+            for src_id in 0..500 {
+                count[usize::from(seeded_coef_gf2_4(src_id, coded_id))] += 1;
+            }
+        }
+        assert_eq!(count[0], 0);
+        for n in &count[1..] {
+            assert!((9_500..10_500).contains(n), "{count:?}");
         }
     }
 

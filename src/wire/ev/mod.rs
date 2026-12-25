@@ -16,6 +16,9 @@ pub const MAX_SOURCE_IDS: usize = u8::MAX as usize;
 /// memory a single packet can make the decoder allocate.
 pub const MAX_ID_SPAN: u32 = 1 << 16;
 
+/// `CCGI` of GF(2⁴) with seeded coefficients.
+const CCGI_SEEDED: u8 = 2;
+
 /// Delp Encoding Vector.
 ///
 /// ```text
@@ -26,7 +29,7 @@ pub const MAX_ID_SPAN: u32 = 1 << 16;
 /// Byte 4..7: FIRST_SOURCE_ID (32 bits)
 /// [If G=1] Byte 8: GENERATION (8 bits); bytes 9..11: padding (zero)
 /// Then: source ID bit-field (I-format dependent, padded to 32-bit)
-/// Then: coefficient bit-field (if C=1, else implicit Vandermonde)
+/// Then: coefficient bit-field (if C=1, else implicit)
 /// ```
 ///
 /// **`G` (Generation Present):** delp extension over RFC 9407.  Repurposes the
@@ -38,7 +41,10 @@ pub const MAX_ID_SPAN: u32 = 1 << 16;
 /// `G=0` packets are bit-for-bit identical to RFC 9407 EVs (full backward
 /// compatibility for sources where generation never advances).
 ///
-/// `CCGI` selects GF(2⁴)=0 or GF(2⁸)=1.
+/// `CCGI` selects GF(2⁴)=0 or GF(2⁸)=1, with Vandermonde coefficients if C=0.
+/// 2 is a delp extension: GF(2⁴) with the coefficients of
+/// [`seeded_coef_gf2_4`](coef_gen::seeded_coef_gf2_4), always with C=0.
+/// Versions that do not know it reject the packet.
 #[derive(Debug, Clone)]
 pub struct EncodingVector {
     pub field: Field,
@@ -49,8 +55,10 @@ pub struct EncodingVector {
     pub generation: u8,
     pub id_format: IdStorageFormat,
     pub source_ids: SmallVec<[u32; 64]>,
-    /// Explicit per-source coefficients (empty when C=0 → Vandermonde).
+    /// Explicit per-source coefficients (empty when C=0 → implicit).
     pub coefficients: SmallVec<[u8; 64]>,
+    /// Whether implicit coefficients are the seeded ones instead of Vandermonde.
+    seeded: bool,
 }
 
 impl EncodingVector {
@@ -75,6 +83,23 @@ impl EncodingVector {
             id_format,
             source_ids,
             coefficients: SmallVec::new(),
+            seeded: false,
+        }
+    }
+
+    /// Build a GF(2⁴) encoding vector with implicit seeded coefficients, see
+    /// [`seeded_coef_gf2_4`](coef_gen::seeded_coef_gf2_4).  As long as one from
+    /// [`Self::vandermonde`].
+    ///
+    /// `source_ids` must be strictly ascending.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there are more than [`MAX_SOURCE_IDS`] IDs.
+    pub fn seeded(coded_id: u32, source_ids: SmallVec<[u32; 64]>) -> Self {
+        Self {
+            seeded: true,
+            ..Self::vandermonde(Field::Gf2_4, coded_id, source_ids)
         }
     }
 
@@ -104,6 +129,7 @@ impl EncodingVector {
             id_format,
             source_ids,
             coefficients,
+            seeded: false,
         }
     }
 
@@ -115,6 +141,26 @@ impl EncodingVector {
 
     pub fn has_explicit_coefs(&self) -> bool {
         !self.coefficients.is_empty()
+    }
+    /// Whether the coefficients are those of
+    /// [`seeded_coef_gf2_4`](coef_gen::seeded_coef_gf2_4).
+    pub fn is_seeded(&self) -> bool {
+        self.seeded
+    }
+    /// Coefficient of `source_ids[i]`, explicit or not.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is no such ID.
+    #[inline]
+    pub fn coefficient(&self, i: usize) -> u8 {
+        if self.has_explicit_coefs() {
+            self.coefficients[i]
+        } else if self.seeded {
+            coef_gen::seeded_coef_gf2_4(self.source_ids[i], self.coded_id)
+        } else {
+            coef_gen::vandermonde_coef(self.field, self.source_ids[i], self.coded_id)
+        }
     }
     pub fn has_generation(&self) -> bool {
         self.generation != 0
@@ -154,6 +200,7 @@ impl EncodingVector {
         let ev_len_words = body_len.div_ceil(4) as u8;
 
         let ccgi_bit: u8 = match self.field {
+            Field::Gf2_4 if self.seeded => CCGI_SEEDED,
             Field::Gf2_4 => 0,
             Field::Gf2_8 => 1,
         };
@@ -214,8 +261,9 @@ impl EncodingVector {
         let c_bit = (byte1 >> 1) & 0x1;
         let g_bit = byte1 & 0x1;
 
+        let seeded = ccgi_bit == CCGI_SEEDED;
         let field = match ccgi_bit {
-            0 => Field::Gf2_4,
+            0 | CCGI_SEEDED => Field::Gf2_4,
             1 => Field::Gf2_8,
             _ => {
                 return Err(DelpError::MalformedEncodingVector {
@@ -235,7 +283,7 @@ impl EncodingVector {
         if c_bit == 0 && nb_coefs != 0 {
             return Err(DelpError::CoefficientFieldInconsistency);
         }
-        if c_bit == 1 && nb_coefs != nb_ids {
+        if c_bit == 1 && (nb_coefs != nb_ids || seeded) {
             return Err(DelpError::CoefficientFieldInconsistency);
         }
 
@@ -298,6 +346,7 @@ impl EncodingVector {
                 id_format,
                 source_ids: SmallVec::from(source_ids),
                 coefficients,
+                seeded,
             },
             ev_bytes,
         ))
@@ -363,6 +412,30 @@ mod tests {
         let (parsed, _) = EncodingVector::parse(&bytes, 1).unwrap();
         assert_eq!(parsed.source_ids.as_slice(), ids.as_slice());
         assert_eq!(parsed.coefficients.as_slice(), coefs.as_slice());
+    }
+
+    #[test]
+    fn seeded_round_trip() {
+        let ev = EncodingVector::seeded(70_000, contiguous_ids(10, 40));
+        let mut bytes = ev.serialise();
+        let plain = EncodingVector::vandermonde(Field::Gf2_4, 3, contiguous_ids(10, 40));
+        assert_eq!(bytes.len(), plain.serialise().len());
+        // Must not be 0 or 1: versions that only know those would compute
+        // other coefficients and deliver garbage.
+        assert_eq!(bytes[1] >> 4, 2);
+
+        let (parsed, _) = EncodingVector::parse(&bytes, 70_000).unwrap();
+        assert!(parsed.is_seeded() && !parsed.has_explicit_coefs());
+        assert_eq!(parsed.field, Field::Gf2_4);
+        for i in 0..40 {
+            let expected = coef_gen::seeded_coef_gf2_4(10 + i as u32, 70_000);
+            assert_eq!(parsed.coefficient(i), expected);
+        }
+
+        // Explicit coefficients would contradict it.
+        bytes[1] |= 1 << 1;
+        bytes[3] = bytes[2];
+        assert!(EncodingVector::parse(&bytes, 70_000).is_err());
     }
 
     #[test]

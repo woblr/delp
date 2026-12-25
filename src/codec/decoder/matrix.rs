@@ -6,7 +6,7 @@ use crate::config::Field;
 use crate::error::{DelpError, Result};
 use crate::gf::simd::ops::{mul_acc_gf2_4, mul_acc_gf2_8, mul_scale_gf2_4, mul_scale_gf2_8};
 use crate::policy::SourceSymbolId;
-use crate::wire::ev::{coef_gen::vandermonde_coef, EncodingVector, MAX_ID_SPAN};
+use crate::wire::ev::{EncodingVector, MAX_ID_SPAN};
 
 // ── Dense coefficient row ─────────────────────────────────────────────────
 
@@ -201,7 +201,7 @@ impl DecodingMatrix {
             });
         }
 
-        if ev.coded_id == 0 && !ev.has_explicit_coefs() {
+        if ev.coded_id == 0 && !ev.has_explicit_coefs() && !ev.is_seeded() {
             return Err(DelpError::MalformedEncodingVector {
                 reason: "coded ID 0 is not valid for Vandermonde coefficients",
             });
@@ -230,11 +230,7 @@ impl DecodingMatrix {
             payload: payload.to_vec(),
         };
         for (i, &id) in ev.source_ids.iter().enumerate() {
-            let c = if ev.has_explicit_coefs() {
-                ev.coefficients[i]
-            } else {
-                vandermonde_coef(ev.field, id, ev.coded_id)
-            };
+            let c = ev.coefficient(i);
             match known_sources.get(&id) {
                 Some(data) => mul_acc(&mut row.payload, data, c, self.field),
                 None => row.coefs.coefs[(id - min) as usize] ^= c,

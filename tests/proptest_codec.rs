@@ -231,12 +231,12 @@ proptest! {
         }
     }
 
-    /// GF(2⁴) field: same invariants as GF(2⁸) but with the smaller
-    /// 14-coded-id session capacity.
+    /// GF(2⁴) field: same invariants as GF(2⁸) but with seeded
+    /// coefficients.
     #[test]
     fn gf2_4_never_corrupt(
         sym_size  in 16usize..=128,
-        n_symbols in 1usize..=8,
+        n_symbols in 1usize..=60,
         drop_pct  in 0u32..=60,
         seed      in any::<u64>(),
     ) {

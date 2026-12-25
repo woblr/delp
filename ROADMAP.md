@@ -5,10 +5,9 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 ## Next
 
 1. **Pacing on shared links.** Up to four paced flows share the links in the tests evenly. On 960 random links (500–10 000 packets/s, 8–200 ms RTT, queues from 12 packets to 4 round trips, 1–8 flows, simulated) more than 20 % of the packets are dropped in 0 of 160 cases with one flow, 7 with two, 13 with three and 81 with eight: with several flows a queue that never empties hides what the round trip would be without it. Next to a modelled TCP flow a paced one gets only 1–12 % of a link with a long queue. Real networks and real TCP are untested. All of that has to come before turning pacing on by default.
-2. **GF(2⁴) over long distances.** Its Vandermonde coefficients repeat every 15 IDs, so symbols that far apart cannot be told apart by packets that cover both. GF(2⁸) avoids this by choosing which symbols share a packet; with 15 per packet that costs too much. Seeded random coefficients may be the answer here.
-3. **An independent review of the encryption.** The primitives are established ones, the handshake around them is delp's own. An established protocol such as Noise would replace it, but it needs the two ends to agree on who starts.
-4. **AVX2 in CI, GFNI / AVX-512 kernels.**
-5. **WebAssembly bindings, and the pacer in the C interface.**
+2. **An independent review of the encryption.** The primitives are established ones, the handshake around them is delp's own. An established protocol such as Noise would replace it, but it needs the two ends to agree on who starts.
+3. **AVX2 in CI, GFNI / AVX-512 kernels.**
+4. **WebAssembly bindings, and the pacer in the C interface.**
 
 ## Done
 
@@ -68,10 +67,23 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   Both completed every stream. A `flush` only starts sending at intervals after a round trip if no loss was reported, which saves packets on a clean link. That is probably also why it is slower for short streams with bursts of 5, but this was not tested separately.
 - `HybridFecRate` sends half of the repair packets that are still needed with each symbol, 2 to 8, instead of 2. In 18 simulated scenarios (2–30 % loss, bursts of 1–20, windows of 64–512) 24 % fewer symbols were lost or late (geometric mean), at 0.5 points more overhead. Up to 32 at a time was no better.
 - C interface to the codec and to messages (`delp-capi`).
+- GF(2⁴) with windows of more than a few symbols. Its Vandermonde coefficients repeat every 15 IDs, so a burst of 15 or more could not be repaired by any number of packets. Each group of 15 symbols now also has a pseudorandom factor per packet, which both ends compute, so packets are as long as before. A million symbols each, 25 ms one-way delay; residual loss and p99 latency:
+
+  | Loss, burst, FEC, window | Before | Now | GF(2⁸) |
+  |---|---|---|---|
+  | 2 %, 1, 1:10, 32 | 0.0052 %, 40 ms | 0.0055 %, 41 ms | 0.0035 %, 40 ms |
+  | 10 %, 3, 1:2, 12 | 1.93 %, 38 ms | 1.94 %, 38 ms | 1.84 %, 38 ms |
+  | 10 %, 5, 1:2, 64 | 0.032 %, 91 ms | 0.021 %, 79 ms | 0.021 %, 78 ms |
+  | 10 %, 5, 1:4, 128 | 3.5 %, 2078 ms | 0.018 %, 303 ms | 0.017 %, 300 ms |
+  | 20 %, 20, 1:2, 128 | 8.8 %, 1552 ms | 1.96 %, 503 ms | 1.96 %, 499 ms |
+  | 10 %, 5, `HybridFecRate`, 128 | 6.4 %, 2154 ms | 0.005 %, 130 ms | 0.007 %, 129 ms |
+
+  GF(2⁸) remains the default. Packets are as long with it, and encoding one over eight 64-byte symbols takes 0.85 µs instead of 0.79 µs.
 
 ## Tried or considered, not worth it for now
 
 - **Random (RLNC) coefficients.** Cauchy guarantees recovery of a full block and Vandermonde does not, but in `delp sim` their residual loss is the same to within 0.002 percentage points across eight scenarios. What limits recovery is the window and the redundancy, not the coefficients.
+- **Fully random coefficients for GF(2⁴),** without the Vandermonde structure within 15 symbols. The same for large windows, but worse for small ones: over five million symbols, 0.0070 % residual loss instead of 0.0055 % (2 % loss, FEC 1:10, window 32) and 0.0090 % instead of 0.0075 % (5 %, 1:4, window 15).
 - **Dropping the equations of symbols given up on by `max_wait`.** Coded packets still cover those symbols until the encoder hears about it. Without the old equations, the 0.37 % above becomes 1.87 %, and the 1.7 % becomes 3.9 %.
 - **Evicting symbols from the encoder's window by age,** so that no repair is spent on symbols past their deadline. With `max_wait` the receiver reports them as done, which removes them already: windows of 128, 256 and 512 symbols, one symbol per ms, all lose or delay 0.39 % at the same overhead.
 - **One probe per round trip with exponential back-off in `flush`,** as TCP does. A few answers lost in a row cost seconds: at 10 % loss in bursts of 5, the p99 latency of the last of 20 symbols was 1738 ms, against 400 ms for a coded packet every 20 ms.

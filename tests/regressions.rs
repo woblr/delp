@@ -510,3 +510,30 @@ fn more_losses_than_matrix_rows_are_repaired() {
     println!("{packets} packets for 900 losses");
     check(&got, 1000);
 }
+
+/// GF(2⁴) had 14 different coded packets and the same coefficient for symbols 15
+/// apart, so a burst of 15 or more could not be repaired by any number of them.
+#[test]
+fn gf2_4_repairs_a_burst_longer_than_the_field() {
+    let cfg = EncoderConfig::builder(16)
+        .field(Field::Gf2_4)
+        .window_capacity(64)
+        .fec_rate(0, 1)
+        .build()
+        .unwrap();
+    let mut e = DefaultEncoder::with_defaults(cfg);
+    let cfg = DecoderConfig::builder(16).field(Field::Gf2_4);
+    let mut d = DefaultDecoder::with_defaults(cfg.build().unwrap());
+    let mut got = vec![];
+    for i in 0..64 {
+        let s = src(&mut e, i);
+        if !(10..50).contains(&i) {
+            got.extend(feed(&mut d, &s));
+        }
+    }
+    for _ in 0..44 {
+        let c = raw(e.generate_coded().unwrap().unwrap());
+        got.extend(feed(&mut d, &c));
+    }
+    check(&got, 64);
+}
