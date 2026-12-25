@@ -1,7 +1,10 @@
 //! Feeds a decoder a sequence of arbitrary datagrams.
 //!
-//! Input: datagrams, each preceded by one length byte.
+//! Input: `max_wait`, then datagrams, each preceded by one length byte and
+//! arriving one time unit after the other.
 #![no_main]
+
+use std::time::Duration;
 
 use delp::codec::{DecoderEvent, DefaultDecoder};
 use delp::config::DecoderConfig;
@@ -9,14 +12,23 @@ use delp::wire::DelpPacket;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let cfg = DecoderConfig::builder(4).feedback_every(1).build().unwrap();
-    let mut dec = DefaultDecoder::with_defaults(cfg);
+    let Some((&max_wait, data)) = data.split_first() else {
+        return;
+    };
+    let mut cfg = DecoderConfig::builder(4).feedback_every(1);
+    if max_wait < 128 {
+        cfg = cfg.max_wait(Duration::from_secs(max_wait.into()));
+    }
+    let mut dec = DefaultDecoder::with_defaults(cfg.build().unwrap());
+    let mut now = Duration::ZERO;
     let mut expected = 0u32;
 
     let mut rest = data;
     while let Some((&len, tail)) = rest.split_first() {
         let (raw, tail) = tail.split_at(tail.len().min(len as usize));
         rest = tail;
+        now += Duration::from_secs(1);
+        dec.set_time(now);
         let events = match DelpPacket::parse(raw) {
             Ok(DelpPacket::Source(p)) => dec.handle_source(&p),
             Ok(DelpPacket::Coded(p)) => dec.handle_coded(&p),

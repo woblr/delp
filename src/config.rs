@@ -1,3 +1,5 @@
+use core::time::Duration;
+
 use crate::error::{DelpError, Result};
 use crate::wire::ev::MAX_SOURCE_IDS;
 use crate::wire::FeedbackPacket;
@@ -251,6 +253,8 @@ pub struct DecoderConfig {
     pub(crate) feedback_every: u32,
     /// See [`DecoderConfigBuilder::late_recovery`].
     pub(crate) late_recovery: bool,
+    /// See [`DecoderConfigBuilder::max_wait`].
+    pub(crate) max_wait: Option<Duration>,
 }
 
 impl DecoderConfig {
@@ -273,6 +277,9 @@ impl DecoderConfig {
     pub fn late_recovery(&self) -> bool {
         self.late_recovery
     }
+    pub fn max_wait(&self) -> Option<Duration> {
+        self.max_wait
+    }
 }
 
 /// Builder for [`DecoderConfig`].
@@ -283,6 +290,7 @@ pub struct DecoderConfigBuilder {
     max_matrix_rows: usize,
     feedback_every: u32,
     late_recovery: bool,
+    max_wait: Option<Duration>,
 }
 
 impl DecoderConfigBuilder {
@@ -293,6 +301,7 @@ impl DecoderConfigBuilder {
             max_matrix_rows: 512,
             feedback_every: 16,
             late_recovery: true,
+            max_wait: None,
         }
     }
 
@@ -314,9 +323,30 @@ impl DecoderConfigBuilder {
     ///
     /// This recovers more under bursty loss at no cost in bandwidth.  As
     /// delivery is in order, later symbols wait too, so the worst-case latency
-    /// goes up.  Turn it off when late data is as good as lost.
+    /// goes up.  Turn it off, or limit the wait with [`Self::max_wait`], when
+    /// late data is as good as lost.
     pub fn late_recovery(mut self, on: bool) -> Self {
         self.late_recovery = on;
+        self
+    }
+
+    /// Longest time a symbol that is already here may be held back by an
+    /// earlier one that is missing (default: no limit).
+    ///
+    /// Once it has passed, the missing symbols are reported as
+    /// [`DecoderEvent::UnrecoverableGap`] and delivery goes on, even if they
+    /// could still be recovered.  Meant for real-time media, where the wait
+    /// should be what the playout buffer can absorb.  Zero never waits.
+    ///
+    /// The decoder has no clock of its own: a [`Decoder`] used directly has to
+    /// be told the time, see [`Decoder::set_time`].  `FecReceiver` does that by
+    /// itself.
+    ///
+    /// [`Decoder`]: crate::codec::Decoder
+    /// [`Decoder::set_time`]: crate::codec::Decoder::set_time
+    /// [`DecoderEvent::UnrecoverableGap`]: crate::codec::DecoderEvent::UnrecoverableGap
+    pub fn max_wait(mut self, limit: Duration) -> Self {
+        self.max_wait = Some(limit);
         self
     }
 
@@ -330,6 +360,7 @@ impl DecoderConfigBuilder {
             max_matrix_rows: self.max_matrix_rows,
             feedback_every: self.feedback_every,
             late_recovery: self.late_recovery,
+            max_wait: self.max_wait,
         })
     }
 }

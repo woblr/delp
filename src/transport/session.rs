@@ -19,6 +19,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::net::UdpSocket;
 
@@ -135,6 +136,7 @@ pub struct SessionBuilder {
     strategy: MatrixStrategy,
     backpressure: BackpressureMode,
     feedback_every: u32,
+    max_wait: Option<Duration>,
 }
 
 impl Default for SessionBuilder {
@@ -148,6 +150,7 @@ impl Default for SessionBuilder {
             strategy: MatrixStrategy::Vandermonde,
             backpressure: BackpressureMode::Reject,
             feedback_every: 8,
+            max_wait: None,
         }
     }
 }
@@ -189,6 +192,14 @@ impl SessionBuilder {
         self
     }
 
+    /// Deliver what has arrived after at most this long, giving up on missing
+    /// symbols before it (default: no limit).  See
+    /// [`DecoderConfigBuilder::max_wait`](crate::config::DecoderConfigBuilder::max_wait).
+    pub fn max_wait(mut self, limit: Duration) -> Self {
+        self.max_wait = Some(limit);
+        self
+    }
+
     /// Bind, connect and return a ready-to-use default session.
     pub async fn build(
         self,
@@ -205,10 +216,13 @@ impl SessionBuilder {
             .backpressure(self.backpressure)
             .build()?;
 
-        let dec_cfg = DecoderConfig::builder(self.symbol_size)
+        let mut dec_cfg = DecoderConfig::builder(self.symbol_size)
             .field(self.field)
-            .feedback_every(self.feedback_every)
-            .build()?;
+            .feedback_every(self.feedback_every);
+        if let Some(limit) = self.max_wait {
+            dec_cfg = dec_cfg.max_wait(limit);
+        }
+        let dec_cfg = dec_cfg.build()?;
 
         let encoder = DefaultEncoder::with_defaults(enc_cfg);
         let decoder = DefaultDecoder::with_defaults(dec_cfg);

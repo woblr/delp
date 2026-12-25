@@ -354,6 +354,45 @@ mod tests {
         tx.await.unwrap();
     }
 
+    /// Symbol 1 is lost and nothing more is sent: only the clock can release 2.
+    #[tokio::test]
+    async fn max_wait_delivers_without_further_packets() {
+        use delp::wire::SourcePacket;
+        use futures_util::StreamExt;
+
+        const SYM: usize = 64;
+        const WAIT: Duration = Duration::from_millis(100);
+
+        for as_stream in [false, true] {
+            let (tx_sock, rx_sock, tx_addr, rx_addr) = loopback_pair().await;
+            let cfg = DecoderConfig::builder(SYM).max_wait(WAIT).build().unwrap();
+            let decoder = Decoder::new(cfg, ConstantFeedbackPolicy::new(4));
+            let mut receiver = FecReceiver::new(decoder, rx_sock, tx_addr);
+            let start = std::time::Instant::now();
+            for id in [0u8, 2, 3] {
+                let raw = SourcePacket::serialise(id.into(), &[id; SYM], &[], None);
+                tx_sock.send_to(&raw, rx_addr).await.unwrap();
+            }
+
+            for id in [0u8, 2, 3] {
+                let next = async {
+                    if as_stream {
+                        receiver.next().await.unwrap()
+                    } else {
+                        receiver.recv_source().await
+                    }
+                };
+                let got = timeout(Duration::from_secs(5), next)
+                    .await
+                    .expect("held back forever")
+                    .unwrap();
+                assert_eq!(got, (id.into(), payload(SYM, id)));
+                assert!(id == 0 || start.elapsed() >= WAIT, "given up too early");
+            }
+            assert_eq!(receiver.symbols_lost(), 1);
+        }
+    }
+
     /// Junk and wrongly sized packets are counted, not returned as errors.
     #[tokio::test]
     async fn bad_datagrams_do_not_end_the_session() {

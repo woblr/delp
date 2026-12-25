@@ -1,7 +1,11 @@
 pub mod buffer;
 pub mod matrix;
 
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    vec::Vec,
+};
+use core::time::Duration;
 
 use bytes::Bytes;
 use tracing::{debug, trace};
@@ -33,9 +37,11 @@ pub enum DecoderEvent {
     /// The decoder requests that the caller send this feedback packet
     /// to the encoder (usually via the reverse path of the same transport).
     SendFeedback(Vec<u8>),
-    /// A gap has opened that cannot be recovered — the encoder's window
-    /// has advanced past these symbols.  The application must decide how
-    /// to handle missing data (e.g. request retransmission at a higher level).
+    /// These symbols have been given up on: the encoder's window has advanced
+    /// past them, or they held up delivery for longer than
+    /// [`max_wait`](crate::config::DecoderConfigBuilder::max_wait).  The
+    /// application must decide how to handle missing data (e.g. request
+    /// retransmission at a higher level).
     UnrecoverableGap {
         first_missing: SourceSymbolId,
         count: u32,
@@ -112,6 +118,11 @@ pub struct Decoder<P: FeedbackPolicy> {
     loss: LossTracker,
     feedback_policy: P,
     packets_received: u64,
+    /// Latest time given by the caller.
+    now: Duration,
+    /// Symbols in `buffer` in order of arrival, for `max_wait`.  May contain
+    /// delivered ones, but not at the front.
+    held: VecDeque<(Duration, SourceSymbolId)>,
 }
 
 impl<P: FeedbackPolicy> Decoder<P> {
@@ -129,6 +140,8 @@ impl<P: FeedbackPolicy> Decoder<P> {
             loss: LossTracker::default(),
             feedback_policy,
             packets_received: 0,
+            now: Duration::ZERO,
+            held: VecDeque::new(),
             config,
         }
     }
@@ -156,8 +169,7 @@ impl<P: FeedbackPolicy> Decoder<P> {
         if !self.known.contains_key(&id) {
             let data = Bytes::copy_from_slice(pkt.payload);
             let recovered = self.matrix.add_known_source(id, &data)?;
-            self.known.insert(id, data.clone());
-            self.buffer.insert(id, data);
+            self.store(id, data);
             self.absorb_recovered(recovered);
         }
 
@@ -188,6 +200,37 @@ impl<P: FeedbackPolicy> Decoder<P> {
         Ok(self.finish_packet())
     }
 
+    /// Tell the decoder the current time, as the time since any fixed moment.
+    ///
+    /// Only needed with
+    /// [`max_wait`](crate::config::DecoderConfigBuilder::max_wait).  Call it
+    /// before each `handle_source` or `handle_coded`, and call
+    /// [`Self::handle_timeout`] when [`Self::next_deadline`] is reached without
+    /// a packet.  Time never goes backwards; an earlier value is ignored.
+    pub fn set_time(&mut self, now: Duration) {
+        self.now = self.now.max(now);
+    }
+
+    /// When [`Self::handle_timeout`] has to be called next, on the clock used
+    /// for [`Self::set_time`].  `None` if no symbol is being held back or there
+    /// is no limit on that.  Changes with every packet.
+    pub fn next_deadline(&self) -> Option<Duration> {
+        let &(arrival, _) = self.held.front()?;
+        Some(arrival.saturating_add(self.config.max_wait?))
+    }
+
+    /// Give up on the symbols that have held up others for too long as of
+    /// `now`, and deliver what was waiting for them.
+    ///
+    /// Does nothing before [`Self::next_deadline`].
+    pub fn handle_timeout(&mut self, now: Duration) -> Vec<DecoderEvent> {
+        self.set_time(now);
+        let mut events = Vec::new();
+        self.expire(&mut events);
+        self.prune();
+        events
+    }
+
     // ── Accessors ─────────────────────────────────────────────────────────
 
     pub fn next_delivery_id(&self) -> SourceSymbolId {
@@ -207,11 +250,18 @@ impl<P: FeedbackPolicy> Decoder<P> {
         self.encoder_win_min = self.encoder_win_min.max(first);
     }
 
+    fn store(&mut self, id: SourceSymbolId, data: Bytes) {
+        self.known.insert(id, data.clone());
+        self.buffer.insert(id, data);
+        if self.config.max_wait.is_some() && self.buffer.contains(id) {
+            self.held.push_back((self.now, id));
+        }
+    }
+
     fn absorb_recovered(&mut self, recovered: Vec<(SourceSymbolId, Bytes)>) {
         for (id, data) in recovered {
             debug!(id, "recovered source symbol");
-            self.known.insert(id, data.clone());
-            self.buffer.insert(id, data);
+            self.store(id, data);
         }
     }
 
@@ -221,6 +271,7 @@ impl<P: FeedbackPolicy> Decoder<P> {
         let mut events = Vec::new();
         self.drain_to_events(&mut events);
         self.skip_gaps(&mut events);
+        self.expire(&mut events);
         self.maybe_send_feedback(&mut events);
         self.prune();
         events
@@ -260,19 +311,46 @@ impl<P: FeedbackPolicy> Decoder<P> {
             if resume == first_missing {
                 return;
             }
-            events.push(DecoderEvent::UnrecoverableGap {
-                first_missing,
-                count: resume - first_missing,
-            });
-            self.buffer.prune_below(resume);
-            self.drain_to_events(events);
+            self.skip_to(resume, events);
+        }
+    }
+
+    /// Give up on everything from the next symbol due up to `resume`, and
+    /// deliver what follows.
+    fn skip_to(&mut self, resume: SourceSymbolId, events: &mut Vec<DecoderEvent>) {
+        let first_missing = self.buffer.next_delivery_id;
+        events.push(DecoderEvent::UnrecoverableGap {
+            first_missing,
+            count: resume - first_missing,
+        });
+        self.buffer.prune_below(resume);
+        self.drain_to_events(events);
+    }
+
+    /// Step over missing symbols that have held up a later one for `max_wait`.
+    fn expire(&mut self, events: &mut Vec<DecoderEvent>) {
+        while let Some(&(_, id)) = self.held.front() {
+            if id >= self.buffer.next_delivery_id {
+                if self.next_deadline().is_none_or(|at| at > self.now) {
+                    return;
+                }
+                while self.buffer.next_delivery_id <= id {
+                    let next = self.buffer.next_delivery_id;
+                    let buffered = self.buffer.ids_from(next).next();
+                    self.skip_to(buffered.unwrap_or(id).min(id), events);
+                }
+            }
+            self.held.pop_front();
         }
     }
 
     /// Free state that no future packet can need.
     fn prune(&mut self) {
         let next = self.buffer.next_delivery_id;
-        self.matrix.drop_below(next);
+        // A symbol given up on because of `max_wait` may still be in the
+        // encoder's window.  Coded packets go on covering it then, and its
+        // equations help to solve them for the symbols after it.
+        self.matrix.drop_below(next.min(self.encoder_win_min));
 
         // Coded packets reach back to the encoder's window minimum, plus some
         // slack for reordered ones.  The second bound applies when no
@@ -316,7 +394,7 @@ impl<P: FeedbackPolicy> Decoder<P> {
         let mut pkt = FeedbackPacket::build(
             next,
             nb_missing,
-            self.matrix.row_count() as u32,
+            self.matrix.rows_from(next) as u32,
             self.loss.loss_rate(),
             &acked,
         );
@@ -340,7 +418,7 @@ impl<P: FeedbackPolicy> Decoder<P> {
             packets_received: self.packets_received,
             loss_rate: self.loss.loss_rate(),
             nb_missing_src: self.count_missing(),
-            nb_not_used_coded: self.matrix.row_count() as u32,
+            nb_not_used_coded: self.matrix.rows_from(self.buffer.next_delivery_id) as u32,
         }
     }
 }

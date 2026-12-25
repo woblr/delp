@@ -281,10 +281,12 @@ impl DecodingMatrix {
         }
     }
 
-    /// Discard the equations for symbols below `floor`.
+    /// Discard the equations for symbols below `floor`, which no future
+    /// equation may cover.
     ///
-    /// A row whose pivot has been given up on can only ever yield that symbol,
-    /// because no other row references its pivot.
+    /// Such a row can only ever yield its pivot, because no other row
+    /// references it.  A future equation that did could be combined with the
+    /// row to solve for a later symbol.
     pub fn drop_below(&mut self, floor: SourceSymbolId) {
         while self
             .rows
@@ -322,6 +324,11 @@ impl DecodingMatrix {
 
     pub fn row_count(&self) -> usize {
         self.rows.len()
+    }
+
+    /// Number of equations that can yield a symbol at or above `floor`.
+    pub fn rows_from(&self, floor: SourceSymbolId) -> usize {
+        self.rows.range(floor..).count()
     }
 
     // ── Internals ────────────────────────────────────────────────────────

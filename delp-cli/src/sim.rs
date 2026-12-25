@@ -7,6 +7,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::time::Duration;
 
 use anyhow::ensure;
 use bytes::Bytes;
@@ -48,6 +49,8 @@ pub struct Scenario {
     pub delay_us: u64,
     /// Extra delay per packet, uniform in `0..=jitter_us`; causes reordering.
     pub jitter_us: u64,
+    /// Longest time the decoder holds a symbol back for a missing one.
+    pub max_wait_us: Option<u64>,
     pub seed: u64,
 }
 
@@ -66,6 +69,11 @@ pub struct Report {
 impl Report {
     pub fn residual_loss(&self) -> f64 {
         self.undelivered as f64 / self.symbols.max(1) as f64
+    }
+    /// Fraction of symbols not delivered within `playout_us` of submission.
+    pub fn unusable(&self, playout_us: u64) -> f64 {
+        let in_time = self.latency_us.partition_point(|&l| l <= playout_us);
+        1.0 - in_time as f64 / self.symbols.max(1) as f64
     }
     pub fn channel_loss(&self) -> f64 {
         self.channel_lost as f64 / self.sent.max(1) as f64
@@ -150,6 +158,7 @@ enum Event {
     Submit(u32),
     Data(Vec<u8>),
     Feedback(Vec<u8>),
+    Deadline,
 }
 
 fn payload(id: u32) -> Bytes {
@@ -214,7 +223,11 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
         NoCongestionControl,
         rate,
     );
-    let mut dec = Decoder::new(DecoderConfig::builder(SYMBOL_SIZE).build()?, feedback);
+    let mut dec_cfg = DecoderConfig::builder(SYMBOL_SIZE);
+    if let Some(us) = sc.max_wait_us {
+        dec_cfg = dec_cfg.max_wait(Duration::from_micros(us));
+    }
+    let mut dec = Decoder::new(dec_cfg.build()?, feedback);
     let mut forward = Channel::new(sc, sc.seed);
     let mut reverse = Channel::new(sc, !sc.seed);
 
@@ -233,8 +246,10 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
         symbols: u64::from(sc.symbols),
         ..Report::default()
     };
+    let mut deadline = None;
     while let Some(Reverse((now, _, ev))) = events.pop() {
-        match ev {
+        let time = Duration::from_micros(now);
+        let decoded = match ev {
             Event::Submit(id) => {
                 for out in enc.submit_source(payload(id))? {
                     let raw = match out {
@@ -253,33 +268,44 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
                 if id + 1 < total {
                     push(&mut events, now + sc.interval_us, Event::Submit(id + 1));
                 }
-            }
-            Event::Data(raw) => {
-                let decoded = match DelpPacket::parse(&raw)? {
-                    DelpPacket::Source(p) => dec.handle_source(&p)?,
-                    DelpPacket::Coded(p) => dec.handle_coded(&p)?,
-                    DelpPacket::Feedback(_) => unreachable!("only data goes forward"),
-                };
-                for ev in decoded {
-                    match ev {
-                        DecoderEvent::SourceReady { id, data } if id < sc.symbols => {
-                            ensure!(data == payload(id), "symbol {id} was delivered corrupted");
-                            report.latency_us.push(now - u64::from(id) * sc.interval_us);
-                        }
-                        DecoderEvent::SendFeedback(raw) => {
-                            report.feedback_sent += 1;
-                            if let Some(at) = reverse.send(now) {
-                                push(&mut events, at, Event::Feedback(raw));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                continue;
             }
             Event::Feedback(raw) => {
                 if let DelpPacket::Feedback(p) = DelpPacket::parse(&raw)? {
                     enc.handle_feedback(0, &p);
                 }
+                continue;
+            }
+            Event::Data(raw) => {
+                dec.set_time(time);
+                match DelpPacket::parse(&raw)? {
+                    DelpPacket::Source(p) => dec.handle_source(&p)?,
+                    DelpPacket::Coded(p) => dec.handle_coded(&p)?,
+                    DelpPacket::Feedback(_) => unreachable!("only data goes forward"),
+                }
+            }
+            Event::Deadline => dec.handle_timeout(time),
+        };
+        for ev in decoded {
+            match ev {
+                DecoderEvent::SourceReady { id, data } if id < sc.symbols => {
+                    ensure!(data == payload(id), "symbol {id} was delivered corrupted");
+                    report.latency_us.push(now - u64::from(id) * sc.interval_us);
+                }
+                DecoderEvent::SendFeedback(raw) => {
+                    report.feedback_sent += 1;
+                    if let Some(at) = reverse.send(now) {
+                        push(&mut events, at, Event::Feedback(raw));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // One that is no longer current when it comes up does nothing.
+        if dec.next_deadline() != deadline {
+            deadline = dec.next_deadline();
+            if let Some(at) = deadline {
+                push(&mut events, at.as_micros() as u64, Event::Deadline);
             }
         }
     }
@@ -302,7 +328,12 @@ pub fn simulate_many(sc: &Scenario, strategy: MatrixStrategy, runs: u64) -> anyh
     Ok(total)
 }
 
-pub fn run(sc: &Scenario, strategies: &[crate::Strategy], runs: u64) -> anyhow::Result<()> {
+pub fn run(
+    sc: &Scenario,
+    strategies: &[crate::Strategy],
+    runs: u64,
+    playout_us: Option<u64>,
+) -> anyhow::Result<()> {
     println!("delp sim");
     println!(
         "  symbols={}×{runs} window={} rate={:?} loss={:.1}% burst={:.2} interval={}ms delay={}ms jitter={}ms\n",
@@ -331,6 +362,14 @@ pub fn run(sc: &Scenario, strategies: &[crate::Strategy], runs: u64) -> anyhow::
             r.latency_ms(0.99),
             r.latency_ms(1.0),
         );
+        if let Some(us) = playout_us {
+            println!(
+                "  {:<12}  {:.4}% lost or later than {} ms",
+                "",
+                r.unusable(us) * 100.0,
+                us as f64 / 1000.0,
+            );
+        }
     }
     Ok(())
 }
@@ -351,6 +390,7 @@ mod tests {
             interval_us: 1000,
             delay_us: 20_000,
             jitter_us: 0,
+            max_wait_us: None,
             seed: 1,
         }
     }
@@ -415,6 +455,27 @@ mod tests {
         let (f, h) = (run(0.1, fixed), run(0.1, hybrid));
         assert!(f.residual_loss() > 0.01);
         assert!(h.residual_loss() < 0.001);
+    }
+
+    /// A player with a fixed delay cares about symbols that come in time, not
+    /// about recovering every one of them.
+    #[test]
+    fn max_wait_loses_fewer_symbols_to_a_playout_deadline() {
+        let run = |max_wait_us| {
+            let sc = Scenario {
+                symbols: 10_000,
+                window: 128,
+                burst: 5.0,
+                rate: Rate::Fixed(1, 4),
+                delay_us: 25_000,
+                max_wait_us,
+                ..scenario()
+            };
+            simulate_many(&sc, MatrixStrategy::Vandermonde, 5).unwrap()
+        };
+        let (without, with) = (run(None), run(Some(125_000)));
+        assert_eq!(without.sent, with.sent);
+        assert!(with.unusable(150_000) < without.unusable(150_000) / 2.0);
     }
 
     #[test]

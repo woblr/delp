@@ -324,6 +324,56 @@ fn evicted_symbols_are_recovered_from_earlier_equations() {
     assert_eq!(overlapping_equations(false)[0], (0, 1));
 }
 
+/// 1 and 3 are lost.  1 is given up on when it has held up 2 for `max_wait`,
+/// while 3 still has time.  The equation {1,3} from before that must be kept:
+/// the encoder does not know that 1 is no longer wanted, so the next coded
+/// packet covers both again, and it takes the two together to solve 3.
+#[test]
+fn expired_symbols_do_not_cost_later_ones_their_equations() {
+    use std::time::Duration;
+    let ms = Duration::from_millis;
+
+    let cfg = DecoderConfig::builder(16).max_wait(ms(10));
+    let (mut e, mut d) = (enc(8), DefaultDecoder::with_defaults(cfg.build().unwrap()));
+    assert_eq!(d.next_deadline(), None);
+    let s: Vec<_> = (0..4).map(|i| src(&mut e, i)).collect();
+    let coded = raw(e.generate_coded().unwrap().unwrap());
+    let mut got = feed(&mut d, &s[0]);
+    assert_eq!(d.next_deadline(), None, "nothing is waiting");
+    got.extend(feed(&mut d, &s[2]));
+    got.extend(feed(&mut d, &coded));
+    d.set_time(ms(8));
+    got.extend(feed(&mut d, &src(&mut e, 4)));
+    assert_eq!(got.len(), 1);
+    assert_eq!(d.next_deadline(), Some(ms(10)));
+    assert!(d.handle_timeout(ms(9)).is_empty());
+
+    let events = d.handle_timeout(ms(10));
+    assert!(matches!(
+        events[..],
+        [
+            DecoderEvent::UnrecoverableGap {
+                first_missing: 1,
+                count: 1
+            },
+            DecoderEvent::SourceReady { id: 2, .. }
+        ]
+    ));
+    assert_eq!(d.next_deadline(), Some(ms(18)));
+
+    // The equation is of no use for 3 on its own, so the encoder must hear
+    // that one more is needed.
+    let report = d.feedback();
+    let report = FeedbackPacket::parse(&report).unwrap();
+    assert_eq!((report.first_src_id, report.nb_missing_src), (3, 1));
+    assert_eq!(report.nb_not_used_coded, 0);
+
+    let got = feed(&mut d, &raw(e.generate_coded().unwrap().unwrap()));
+    assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [3, 4]);
+    assert_eq!(&got[0].1[..], &sym(3)[..]);
+    assert_eq!(d.next_deadline(), None);
+}
+
 /// One equation for two evicted symbols can never be solved: do not wait.
 #[test]
 fn hopeless_symbols_are_given_up_at_once() {
