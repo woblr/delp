@@ -592,8 +592,8 @@ unsafe fn avx2_mul_scale(dst: &mut [u8], t: &NibbleTables) {
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 const X86_MAX_SOURCES: usize = 32;
 
-/// `dst ^= Σ coef * src`, or `false` if there is no kernel for this CPU or
-/// length and nothing was done.  Entry `coef` of `tables` and of `matrices`
+/// `dst ^= Σ coef * src`, or `false` if there is no kernel for this CPU,
+/// length or number of sources and nothing was done.  Entry `coef` of `tables` and of `matrices`
 /// multiplies by `coef`.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 fn x86_mul_acc_many(
@@ -603,7 +603,13 @@ fn x86_mul_acc_many(
     matrices: &[u64; 256],
 ) -> bool {
     let dispatch = dispatch();
-    if dst.len() < 32 || !matches!(dispatch, Dispatch::Gfni | Dispatch::Avx2) {
+    let min_sources = match dispatch {
+        Dispatch::Gfni => 1,
+        // For a single source `avx2_mul_acc` is faster.
+        Dispatch::Avx2 => 2,
+        _ => return false,
+    };
+    if dst.len() < 32 || sources.len() < min_sources {
         return false;
     }
     for group in sources.chunks(X86_MAX_SOURCES) {
