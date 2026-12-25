@@ -24,16 +24,13 @@ use tracing::debug;
 
 use crate::codec::decoder::{Decoder, DecoderEvent};
 use crate::message::Reassembler;
+use crate::pace::FEEDBACK_DELAY;
 use crate::policy::{FeedbackPolicy, SourceSymbolId};
 use crate::wire::DelpPacket;
 
 use super::channel::Channel;
 use super::demux::{self, Link};
 use super::{TransportError, TransportResult};
-
-/// Longest time from the arrival of a coded packet to the next feedback, unless
-/// [`FecReceiver::feedback_delay`] sets another.
-pub(super) const FEEDBACK_DELAY: Duration = Duration::from_millis(10);
 
 // ── FecReceiver ───────────────────────────────────────────────────────────
 

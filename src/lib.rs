@@ -85,6 +85,8 @@
 //! │  codec/      — Pure state machines (no I/O)        │
 //! │    encoder   — Encoder<W,C,F> + sliding window     │
 //! │    decoder   — Decoder<P> + matrix + buffer        │
+//! ├────────────────────────────────────────────────────┤
+//! │  pace        — Congestion control (needs `std`)    │
 //! └────────────────────────────────────────────────────┘
 //! ```
 //!
@@ -110,6 +112,8 @@ pub mod config;
 pub mod error;
 pub mod gf;
 pub mod message;
+#[cfg(feature = "std")]
+pub mod pace;
 pub mod policy;
 pub mod wire;
 
