@@ -1,6 +1,8 @@
 //! Sessions whose ends learn each other's parameters when they connect.
 #![cfg(feature = "async")]
 
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,15 +17,12 @@ use delp::wire::HelloPacket;
 use tokio::net::UdpSocket;
 use tokio::time::{sleep, timeout};
 
+use common::free_addr;
+
 const LIMIT: Duration = Duration::from_secs(10);
 
 type Session =
     DelpSession<AnyAckPolicy, NoCongestionControl, HybridFecRate, LossAwareFeedbackPolicy>;
-
-async fn free_addr() -> SocketAddr {
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    socket.local_addr().unwrap()
-}
 
 fn payload(size: usize, id: u32) -> Bytes {
     (0..size).map(|i| (id as usize * 7 + i) as u8).collect()
@@ -87,7 +86,7 @@ async fn exchange(session: Session, n: u32, size: usize, peer_size: usize) {
 /// Nothing but the addresses is agreed on beforehand.
 #[tokio::test]
 async fn ends_with_different_parameters_understand_each_other() {
-    let (a, b) = (free_addr().await, free_addr().await);
+    let (a, b) = (free_addr(), free_addr());
     let one = SessionBuilder::new().symbol_size(1000);
     let other = SessionBuilder::new()
         .symbol_size(33)
@@ -106,7 +105,7 @@ async fn handshake_survives_loss() {
     let mut runs = Vec::new();
     for seed in 1..=20u64 {
         runs.push(tokio::spawn(async move {
-            let (a, b) = (free_addr().await, free_addr().await);
+            let (a, b) = (free_addr(), free_addr());
             let mut rng = seed;
             let (to_b, to_a) = link(a, b, move |_, _, _| {
                 rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -141,7 +140,7 @@ async fn handshake_survives_loss() {
 #[tokio::test]
 async fn session_answers_a_peer_that_is_still_connecting() {
     for (sends, receives) in [(true, false), (false, true), (true, true)] {
-        let (a, b) = (free_addr().await, free_addr().await);
+        let (a, b) = (free_addr(), free_addr());
         // Until `a` has shown that it knows `b`, once.
         let mut lost = 0;
         let (to_b, to_a) = link(a, b, move |from_a, _, raw| {
@@ -193,7 +192,7 @@ async fn assert_times_out(local: SocketAddr, remote: SocketAddr) -> String {
 
 #[tokio::test]
 async fn gives_up_without_a_peer() {
-    let (a, nobody) = (free_addr().await, free_addr().await);
+    let (a, nobody) = (free_addr(), free_addr());
     let error = assert_times_out(a, nobody).await;
     assert!(error.contains("no handshake"), "{error}");
 }
@@ -201,7 +200,7 @@ async fn gives_up_without_a_peer() {
 /// Packets that make no sense, or do not come from the peer, do not count.
 #[tokio::test]
 async fn ignores_strangers_and_nonsense() {
-    let a = free_addr().await;
+    let a = free_addr();
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let hello = HelloPacket {
@@ -232,7 +231,7 @@ async fn ignores_strangers_and_nonsense() {
 /// take for repetitions.  Better not to connect at all.
 #[tokio::test]
 async fn does_not_connect_to_an_old_session() {
-    let (a, b) = (free_addr().await, free_addr().await);
+    let (a, b) = (free_addr(), free_addr());
     let new = || SessionBuilder::new().symbol_size(50);
     let (old, first) = tokio::join!(new().connect(a, b, LIMIT), new().connect(b, a, LIMIT));
     drop(first.unwrap());

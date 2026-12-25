@@ -1,6 +1,8 @@
 //! Sessions with a shared key, and someone in between who does not have it.
 #![cfg(feature = "secure")]
 
+mod common;
+
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -14,17 +16,14 @@ use delp::wire::{DelpPacket, SourcePacket};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
+use common::free_addr;
+
 const LIMIT: Duration = Duration::from_secs(10);
 const SHORT: Duration = Duration::from_millis(300);
 const KEY: [u8; 32] = [42; 32];
 
 type Session =
     DelpSession<AnyAckPolicy, NoCongestionControl, HybridFecRate, LossAwareFeedbackPolicy>;
-
-async fn free_addr() -> SocketAddr {
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    socket.local_addr().unwrap()
-}
 
 fn builder() -> SessionBuilder {
     SessionBuilder::new().symbol_size(200)
@@ -106,7 +105,7 @@ fn assert_refused(result: Result<Session, TransportError>, why: &str) {
 
 #[tokio::test]
 async fn nothing_is_readable_on_the_way() {
-    let (a, b) = (free_addr().await, free_addr().await);
+    let (a, b) = (free_addr(), free_addr());
     let (link, log) = between(a, b, forward).await;
     let (one, other) = tokio::join!(
         builder().key(KEY).connect(a, link, LIMIT),
@@ -133,7 +132,7 @@ async fn an_attacker_cannot_do_more_than_drop_packets() {
     let mut runs = Vec::new();
     for seed in 1..=8u64 {
         runs.push(tokio::spawn(async move {
-            let (a, b) = (free_addr().await, free_addr().await);
+            let (a, b) = (free_addr(), free_addr());
             let mut rng = seed;
             let mut random = move |n: usize| {
                 rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -186,7 +185,7 @@ async fn needs_the_same_key_at_both_ends() {
     let mut other_key = KEY;
     other_key[31] ^= 1;
     for (key, why) in [(Some(other_key), "another key"), (None, "requires a key")] {
-        let (a, b) = (free_addr().await, free_addr().await);
+        let (a, b) = (free_addr(), free_addr());
         let other = match key {
             Some(key) => builder().key(key),
             None => builder(),
@@ -203,7 +202,7 @@ async fn needs_the_same_key_at_both_ends() {
 /// Someone who has recorded a whole session cannot pass for one of its ends.
 #[tokio::test]
 async fn a_recorded_session_is_of_no_use() {
-    let (a, b) = (free_addr().await, free_addr().await);
+    let (a, b) = (free_addr(), free_addr());
     let (link, log) = between(a, b, forward).await;
     let (one, other) = tokio::join!(
         builder().key(KEY).connect(a, link, LIMIT),
@@ -212,7 +211,7 @@ async fn a_recorded_session_is_of_no_use() {
     tokio::join!(exchange(one.unwrap(), 20), exchange(other.unwrap(), 20));
 
     let recorded = log.lock().unwrap().clone();
-    let victim = free_addr().await;
+    let victim = free_addr();
     let mallory = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = mallory.local_addr().unwrap();
     let replay = tokio::spawn(async move {
@@ -231,7 +230,7 @@ async fn a_recorded_session_is_of_no_use() {
 /// An end is not its own peer.
 #[tokio::test]
 async fn an_echo_is_not_a_peer() {
-    let victim = free_addr().await;
+    let victim = free_addr();
     let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = echo.local_addr().unwrap();
     tokio::spawn(async move {
@@ -249,7 +248,7 @@ async fn an_echo_is_not_a_peer() {
 /// Rather than running without protection.
 #[tokio::test]
 async fn a_key_without_a_handshake_is_an_error() {
-    let (a, b) = (free_addr().await, free_addr().await);
+    let (a, b) = (free_addr(), free_addr());
     for error in [
         builder().key(KEY).build(a, b).await.err(),
         builder().key(KEY).build_adaptive(a, b).await.err(),
