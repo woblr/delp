@@ -163,8 +163,7 @@ impl<'a> Lookup<'a> {
     }
 
     fn get(&mut self, id: SourceSymbolId) -> Option<&'a Bytes> {
-        // Also true when `id` is below `last`.
-        if id.wrapping_sub(self.last) > Self::MAX_STEP {
+        if id < self.last || id - self.last > Self::MAX_STEP {
             self.rest = self.known.range(id..);
             self.next = self.rest.next();
         }
