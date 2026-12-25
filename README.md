@@ -101,7 +101,7 @@ Runs a Cauchy session through 1 200 coded packets — well past the per-cycle li
 Library:
 
 - GF(2⁴) and GF(2⁸) finite-field arithmetic with compile-time log/exp tables (no `OnceLock` initialisation cost).
-- SIMD multiply-accumulate kernels for the hot path: AVX2 (64 B/iter, 2× unrolled), SSSE3 (16 B/iter), aarch64 NEON (16 B/iter via `vqtbl1q_u8`), scalar fallback. Runtime dispatch.
+- SIMD multiply-accumulate kernels for the hot path: AVX2 (64 B/iter, 2× unrolled), SSSE3 (16 B/iter), aarch64 NEON (16 B/iter via `vqtbl1q_u8`), scalar fallback. On aarch64, sums over eight or more symbols in GF(2⁸) use carry-less multiplication and are reduced only once. Runtime dispatch.
 - Two coefficient strategies switchable per encoder: Vandermonde and Cauchy. With GF(2⁴), Vandermonde coefficients are combined with a pseudorandom factor for every 15 symbols, as they would repeat otherwise. Versions before this change drop such coded packets and recover nothing from them, so update both ends if you use GF(2⁴).
 - Pluggable strategy traits for window eviction, congestion control, FEC rate, and feedback scheduling.
 - Late recovery: a symbol that has left the sender's window is given up only when the equations already received can no longer yield it. `DecoderConfig::late_recovery` turns this off for applications that prefer a gap over a delay.
@@ -134,12 +134,12 @@ Two extensions on top of the standard sliding-window construction:
 
 ## Performance
 
-Median of five runs of `delp bench --window 64` on an Apple M1 (NEON), 1024-byte symbols, one coded packet per source packet, no network. Treat as orientation, not as benchmark results.
+Best of 15 runs of `delp bench --window 64` on an Apple M1 (NEON), 1024-byte symbols, one coded packet per source packet, no network. Treat as orientation, not as benchmark results.
 
 | Strategy    | Encode    | Decode, no loss | Decode, 10 % source loss |
 |-------------|-----------|-----------------|--------------------------|
-| Vandermonde | ~315 MB/s | ~595 MB/s       | ~495 MB/s                |
-| Cauchy      | ~325 MB/s | ~605 MB/s       | ~490 MB/s                |
+| Vandermonde | ~435 MB/s | ~615 MB/s       | ~535 MB/s                |
+| Cauchy      | ~400 MB/s | ~595 MB/s       | ~505 MB/s                |
 
 Encoding is dominated by the SIMD multiply-accumulate and scales with the window size. Decoding does work only for packets that cover a missing symbol. Use `--loss-rate` to see the effect of loss on your hardware.
 

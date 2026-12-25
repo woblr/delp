@@ -53,8 +53,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked ${{ matrix.args }}
-      - if: matrix.os == 'ubuntu-24.04-arm'
-        run: lscpu; cargo bench --locked --bench gf_bench -- mul_acc_many --warm-up-time 0.5 --measurement-time 1
 
   no-std:
     name: no_std (${{ matrix.target }})

@@ -207,26 +207,28 @@ pub fn mul_acc_gf2_8(dst: &mut [u8], src: &[u8], coef: u8) {
 /// Panics if a source is not as long as `dst`.
 pub fn mul_acc_many_gf2_8(dst: &mut [u8], sources: &[(&[u8], u8)]) {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    let sources = if dst.len() >= 16 && dispatch() == Dispatch::Neon {
-        let mut rest = sources;
-        while rest.len() >= NEON_MIN_SOURCES {
-            let (group, after) = rest.split_at(rest.len().min(NEON_MAX_SOURCES));
-            assert!(group.iter().all(|(src, _)| src.len() == dst.len()));
-            // SAFETY: the CPU has the features, `dst` has at least 16 bytes
-            // and all sources are as long as `dst`.
-            unsafe {
-                if has_eor3() {
-                    neon_eor3_mul_acc_many(dst, group);
-                } else {
-                    neon_mul_acc_many(dst, group);
+    // Little-endian only, as the order of the lanes is not tested on others.
+    let sources =
+        if cfg!(target_endian = "little") && dst.len() >= 16 && dispatch() == Dispatch::Neon {
+            let mut rest = sources;
+            while rest.len() >= NEON_MIN_SOURCES {
+                let (group, after) = rest.split_at(rest.len().min(NEON_MAX_SOURCES));
+                assert!(group.iter().all(|(src, _)| src.len() == dst.len()));
+                // SAFETY: the CPU has the features, `dst` has at least 16 bytes
+                // and all sources are as long as `dst`.
+                unsafe {
+                    if has_eor3() {
+                        neon_eor3_mul_acc_many(dst, group);
+                    } else {
+                        neon_mul_acc_many(dst, group);
+                    }
                 }
+                rest = after;
             }
-            rest = after;
-        }
-        rest
-    } else {
-        sources
-    };
+            rest
+        } else {
+            sources
+        };
     for &(src, coef) in sources {
         mul_acc_gf2_8(dst, src, coef);
     }
