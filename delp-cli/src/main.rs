@@ -66,9 +66,10 @@ enum Command {
         #[arg(long, default_value = "1024")]
         symbol_size: usize,
         /// Symbols in flight at most; limits throughput to window / round-trip time.
-        /// Default: 1024, or 128 with Cauchy.
-        #[arg(long)]
-        window: Option<usize>,
+        /// There is no congestion control: raise this only for a link that can
+        /// take that much at once.
+        #[arg(long, default_value = "128")]
+        window: usize,
         /// Fixed FEC redundancy ratio numer:denom — e.g. "1:2" = one coded per
         /// two source.  Default: adapt to the measured loss.
         #[arg(long)]
@@ -210,10 +211,6 @@ async fn main() -> anyhow::Result<()> {
             timeout_secs,
         } => {
             let fec = fec.as_deref().map(parse_fec_ratio).transpose()?;
-            let window = window.unwrap_or(match strategy {
-                Strategy::Vandermonde => 1024,
-                Strategy::Cauchy => 128,
-            });
             send::run(send::Config {
                 file,
                 dest,

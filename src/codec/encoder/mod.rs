@@ -344,7 +344,10 @@ where
         {
             // Alternate, so that both fresh losses and old ones that hold up
             // the window are covered.
-            let newest_first = self.next_coded_id % 2 == 0;
+            // Swap the order after each cycle of coded IDs: either part has to
+            // see all of them to get enough independent equations.
+            let used = self.coded_ids_used;
+            let newest_first = (used + used / u64::from(self.coded_id_cycle())) % 2 == 1;
             cover = separable_cover(&cover, newest_first);
         }
         let targeted = self.window.first_id() != cover.first().copied();
@@ -550,8 +553,9 @@ fn make_state<'a>(
 /// The part of `ids` that one GF(2⁸) Vandermonde packet can usefully cover.
 ///
 /// Coefficients repeat every 255 IDs, so of any IDs a multiple of that apart
-/// only the oldest is kept, or the newest if `newest_first`.  This also limits
-/// the result to the 255 IDs that fit in an encoding vector.
+/// only the oldest is kept, or the newest if `newest_first`.  The result is
+/// limited to the 254 IDs that the 254 coded IDs can solve for, which also fits
+/// in an encoding vector.
 fn separable_cover(ids: &[SourceSymbolId], newest_first: bool) -> SmallVec<[u32; 64]> {
     const PERIOD: usize = 255;
     let mut taken = [false; PERIOD];
@@ -559,10 +563,21 @@ fn separable_cover(ids: &[SourceSymbolId], newest_first: bool) -> SmallVec<[u32;
         |id: &SourceSymbolId| !core::mem::replace(&mut taken[*id as usize % PERIOD], true);
     let mut cover: SmallVec<[u32; 64]>;
     if newest_first {
-        cover = ids.iter().rev().copied().filter(|id| keep(id)).collect();
+        cover = ids
+            .iter()
+            .rev()
+            .copied()
+            .filter(|id| keep(id))
+            .take(PERIOD - 1)
+            .collect();
         cover.reverse();
     } else {
-        cover = ids.iter().copied().filter(|id| keep(id)).collect();
+        cover = ids
+            .iter()
+            .copied()
+            .filter(|id| keep(id))
+            .take(PERIOD - 1)
+            .collect();
     }
     cover
 }

@@ -426,3 +426,36 @@ fn wide_window_is_repaired() {
     }
     check(&got, 1000);
 }
+
+/// More losses at once than the decoder has rows for.  It has to keep the
+/// equations for the oldest symbols, which are the ones holding up the window.
+#[test]
+fn more_losses_than_matrix_rows_are_repaired() {
+    let (mut e, mut d) = (enc(1000), dec());
+    assert!(
+        DecoderConfig::builder(16)
+            .build()
+            .unwrap()
+            .max_matrix_rows()
+            < 900
+    );
+    let mut got = vec![];
+    for i in 0..1000 {
+        let s = src(&mut e, i);
+        if i % 10 == 0 {
+            got.extend(feed(&mut d, &s));
+        }
+    }
+    let mut packets = 0;
+    while e.window_size() > 0 {
+        let fb = delp::wire::FeedbackPacket::parse(&d.feedback()).unwrap();
+        e.handle_feedback(0, &fb);
+        if let Some(c) = e.generate_coded().unwrap() {
+            got.extend(feed(&mut d, &raw(c)));
+            packets += 1;
+        }
+        assert!(packets < 3000, "no progress");
+    }
+    println!("{packets} packets for 900 losses");
+    check(&got, 1000);
+}
