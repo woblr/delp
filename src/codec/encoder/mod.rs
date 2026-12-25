@@ -404,7 +404,7 @@ where
             }
         }
 
-        let (coefs, ev) = match self.config.matrix_strategy {
+        let (coefs, mut ev) = match self.config.matrix_strategy {
             MatrixStrategy::Vandermonde => match self.config.field {
                 Field::Gf2_8 => (
                     vandermonde_batch(Field::Gf2_8, &cover, coded_id),
@@ -434,6 +434,12 @@ where
                 (c, e)
             }
         };
+
+        // Lists with many gaps would make the packet much longer than the symbols.
+        // Gaps come from acknowledgements, so there was feedback if there are any.
+        if self.ack_state.all_know_compact_ids() {
+            ev = ev.with_compact_ids();
+        }
 
         self.compute_coded_payload_targeted(&cover, &coefs);
 

@@ -5,7 +5,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 ///
 /// ```text
 /// Byte 0: [V:4][C:2][S:1][T:1]
-/// Byte 1: [Rsvd:7][Z:1]
+/// Byte 1: [Rsvd:6][M:1][Z:1]
 /// Byte 2: [HDR_LEN:8]   — total header length in 32-bit words
 /// Byte 3: [PKT_TYPE:8]
 /// ```
@@ -20,6 +20,12 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 /// whose payload is shorter than a symbol because it ends in zeros, which the
 /// receiver has to add again.  Receivers that predate it drop such packets, as
 /// they do all of the wrong size.
+///
+/// **`M` (compact ID lists):** delp extension.  Set on feedback packets by
+/// receivers that know [`IdStorageFormat::Compact`].  Senders that predate it
+/// ignore the bit.
+///
+/// [`IdStorageFormat::Compact`]: super::ev::id_storage::IdStorageFormat::Compact
 ///
 /// `zerocopy::FromBytes` lets us safely reinterpret a `&[u8]` as a
 /// `&CommonHeader` with zero allocation and no manual byte indexing.
@@ -39,6 +45,8 @@ impl CommonHeader {
     pub(crate) const FLAG_TARGETED: u8 = 0x01;
     /// Bit in byte 1 marking a payload without the zeros at its end.
     pub(crate) const FLAG_TRIMMED: u8 = 0x01;
+    /// Bit in byte 1 of feedback from a receiver that knows compact ID lists.
+    pub(crate) const FLAG_COMPACT_IDS: u8 = 0x02;
 
     // ── Construction ────────────────────────────────────────────────────
 

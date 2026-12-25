@@ -8,7 +8,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 2. **An independent review of the encryption.** The primitives are established ones, the handshake around them is delp's own. An established protocol such as Noise would replace it, but it needs the two ends to agree on who starts.
 3. **AVX-512, and GF(2⁴) sums on aarch64.** The GFNI kernel uses 32-byte vectors; 64-byte ones need Rust 1.89 for the target feature. On aarch64 GF(2⁴) still goes through the symbols one by one. CI has no guaranteed GFNI: some of its x86-64 runners have it and some do not, and the kernel is only tested on those that do.
 4. **JavaScript in real browsers.** `delp-js` is only tested in Node.js, over a simulated link. Missing are a run in browsers over WebRTC or WebTransport, where timers are coarser than pacing would like, and a package on npm. Rust's own tests do not run on WebAssembly either; a test compares the SIMD code with the portable one instead.
-5. **More for `delp tunnel`.** One serving end takes only one other end at a time. Filling gaps between datagrams costs the receiving end an acknowledgement for each repair packet, which could be fewer; and with 10 datagrams per second it made no clear difference. On a full link, coded packets of up to 1758 bytes were seen for datagrams of 1200, as the list of symbols that they do not cover grows; that is more than an Ethernet frame holds. Real VPNs, games and links are untested.
+5. **More for `delp tunnel`.** One serving end takes only one other end at a time. Filling gaps between datagrams costs the receiving end an acknowledgement for each repair packet, which could be fewer; and with 10 datagrams per second it made no clear difference. Real VPNs, games and links are untested.
 
 ## Done
 
@@ -182,6 +182,17 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | 20 %, 3 | 18.17 %, 878 ms, 302 | 17.08 %, 728 ms, 301 | 3.87 %, 142 ms, 501 |
 
   None were lost for good. One run each, so differences of a point or so mean little. 400 datagrams per second of 1200 bytes at 10 % loss leave no gaps: 1.69 %, 1.50 % and 1.64 %, with the same packets. In simulations with 10 % loss, 5 ms of jitter and 10 to 25 ms between symbols, repair at once alone changed the share of late symbols by between +4 and −48 %, and with gaps filled it was 59 to more than 99 % lower. The packets that fill gaps are limited to 128 kbit/s, as they could fill a slow link otherwise, and are only sent once 0.5 % loss was measured.
+- Compact ID lists. Every gap in the list of symbols that a coded packet covers took 16 bits or more, so packets grew with the number of losses still to be repaired. `HybridFecRate`, a 25 ms one-way delay, 2 ms of jitter, 100 000 symbols each; bytes in front of the payload of coded packets, mean and longest. Losses, latencies and packet counts are exactly the same:
+
+  | Loss, burst, window, symbols per ms | Before | Now |
+  |---|---|---|
+  | 2 %, 2, 128, 1 | 25, 44 | 20, 24 |
+  | 10 %, 3, 128, 1 | 27, 76 | 21, 32 |
+  | 10 %, 3, 1024, 5 | 35, 236 | 22, 76 |
+  | 25 %, 1.4, 1024, 5 | 88, 524 | 29, 128 |
+  | 30 %, 1.5, 1024, 5 | 124, 524 | 35, 136 |
+
+  Real tunnels with 400 datagrams of 1200 bytes per second over an emulated link that takes 300 packets per second, with a queue of 50, one run of 20 s each: the longest packet went from 1758 to 1410 bytes, and those too long for an Ethernet frame from 26 % to none. It does not change how many datagrams such a link loses. With datagrams that fill a symbol of 1360 bytes, the longest packets on such a link still do not fit.
 
 ## Tried or considered, not worth it for now
 
