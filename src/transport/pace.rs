@@ -39,6 +39,11 @@ const MIN_INTERVAL: Duration = Duration::from_millis(5);
 const RTT_SAMPLES: usize = 8;
 /// How far a late timer may lag behind the pacing schedule and catch up.
 const CATCH_UP: Duration = Duration::from_millis(2);
+/// Packets that a sender which had little to send may send at once.  The
+/// bandwidth measured is then no more than what it used, and without this a
+/// repair packet would wait as long as the next data takes to come.  Not for a
+/// sender held up by [`Pacer::max_in_flight`]: such bursts flood shared links.
+const BURST: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Phase {
@@ -97,6 +102,9 @@ pub struct Pacer {
     min_rtt: Option<(Instant, Duration)>,
     smoothed_rtt: Option<Duration>,
     next_send: Instant,
+    /// Packets sent, and those of them that are no longer in flight.
+    sent: u64,
+    settled: u64,
 }
 
 impl Pacer {
@@ -122,6 +130,8 @@ impl Pacer {
             min_rtt: None,
             smoothed_rtt: None,
             next_send: now,
+            sent: 0,
+            settled: 0,
         }
     }
 
@@ -178,12 +188,22 @@ impl Pacer {
 
     /// A packet is being sent.
     pub fn on_send(&mut self, now: Instant) {
+        self.forfeit_burst(now);
+        self.sent += 1;
         let Some(rate) = self.rate() else {
             return;
         };
         let gap = Duration::from_secs_f64((1.0 / rate).min(0.1));
-        let earliest = now.checked_sub(CATCH_UP).unwrap_or(now);
+        let earliest = now.checked_sub(CATCH_UP.max(gap * BURST)).unwrap_or(now);
         self.next_send = self.next_send.max(earliest) + gap;
+    }
+
+    /// Called before the amount in flight changes: if it was at its limit, the
+    /// sender did not pause for lack of data.
+    fn forfeit_burst(&mut self, now: Instant) {
+        if self.sent.saturating_sub(self.settled) as f64 >= self.max_in_flight() {
+            self.next_send = self.next_send.max(now.checked_sub(CATCH_UP).unwrap_or(now));
+        }
     }
 
     /// `delivered` counts all packets the receiver got so far, modulo 2³².  The
@@ -200,6 +220,8 @@ impl Pacer {
         due: u64,
         sent: u64,
     ) {
+        self.forfeit_burst(now);
+        (self.sent, self.settled) = (sent, due);
         if let Some(rtt) = rtt {
             self.min_rtt = Some(match self.min_rtt {
                 Some((at, min)) if rtt > min + min / 8 => (at, min),
@@ -464,6 +486,39 @@ mod tests {
             assert!(dropped < max_dropped, "{case}");
             assert!(waited.as_secs_f64() * rate < queue * max_queue, "{case}");
         }
+    }
+
+    /// A sender with little to send does not wait to send a few packets in a
+    /// row, although it has never shown how fast the link is.
+    #[test]
+    fn lets_a_slow_sender_repair_at_once() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut pacer = Pacer::new(t0, ms(5));
+        let (mut waiting, mut on_the_way) = (VecDeque::new(), VecDeque::new());
+        let (mut sent, mut due) = (0u64, 0u64);
+        let mut held_up = Duration::ZERO;
+        for step in 0..100_000u32 {
+            let now = t0 + ms(1) * step / 10;
+            // One packet every 10 ms, and three more with every fifth.
+            if step % 100 == 0 {
+                let n = if step % 500 == 0 { 4 } else { 1 };
+                waiting.extend([now; 4].into_iter().take(n));
+            }
+            while on_the_way.front().is_some_and(|&at| now - at >= ms(50)) {
+                let at = on_the_way.pop_front().unwrap();
+                due += 1;
+                pacer.on_feedback(now, due as u32, Some(now - at), due, sent);
+            }
+            while !waiting.is_empty() && pacer.next_send() <= now {
+                held_up += now - waiting.pop_front().unwrap();
+                pacer.on_send(now);
+                on_the_way.push_back(now);
+                sent += 1;
+            }
+        }
+        println!("{sent} packets held up for {held_up:?}");
+        assert!(held_up / (sent as u32) < ms(1) / 2, "{held_up:?}");
     }
 
     /// A flow in [`share`].
