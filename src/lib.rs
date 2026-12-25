@@ -109,6 +109,7 @@ pub mod codec;
 pub mod config;
 pub mod error;
 pub mod gf;
+pub mod message;
 pub mod policy;
 pub mod wire;
 

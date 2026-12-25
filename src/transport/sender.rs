@@ -27,6 +27,7 @@ use tokio::time::{sleep, sleep_until, timeout, Instant, Sleep};
 
 use crate::codec::encoder::{Encoder, EncoderOutput};
 use crate::config::BackpressureMode;
+use crate::message;
 use crate::policy::defaults::HybridFecRate;
 use crate::policy::{
     CongestionControl, FecRateController, ReceiverId, SourceSymbolId, WindowPolicy,
@@ -365,6 +366,41 @@ where
             self.path.on_send(id);
         }
         Ok(())
+    }
+
+    /// Send a message of any length, for
+    /// [`recv_message`](super::FecReceiver::recv_message) at the other end.
+    ///
+    /// It takes one symbol for every `symbol_size - 2` bytes, and at least one.
+    /// Do not mix this with [`Self::send_source`] in one session.
+    ///
+    /// Processes feedback by itself.  While the window is full and backpressure
+    /// is [`BackpressureMode::Reject`], this waits for the receiver, for as long
+    /// as it takes: use a timeout if the receiver may be gone.  If that cancels
+    /// this in the middle of a message, the receiver drops the message and goes
+    /// on with the next one.
+    pub async fn send_message(&mut self, message: &[u8]) -> TransportResult<()> {
+        let symbol_size = self.encoder.config().symbol_size();
+        for symbol in message::split(message, symbol_size)? {
+            self.recv_feedback().await?;
+            while self.window_full() {
+                // Makes a silent receiver report, and repairs a loss.
+                match timeout(PROBE_INTERVAL, self.wait_feedback()).await {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        self.send_coded().await?;
+                    }
+                }
+            }
+            self.send_source(symbol).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether the encoder would refuse another symbol.
+    fn window_full(&self) -> bool {
+        self.encoder.config().backpressure() == BackpressureMode::Reject
+            && self.encoder.window_size() >= self.encoder.window_capacity()
     }
 
     /// Wait until pacing permits the next packet.
@@ -716,10 +752,7 @@ where
                 ready!(this.poll_drain(cx))?;
             }
 
-            let enc = &this.inner.encoder;
-            let window_full = enc.config().backpressure() == BackpressureMode::Reject
-                && enc.window_size() >= enc.window_capacity();
-            if !window_full && enc.can_send() {
+            if !this.inner.window_full() && this.inner.encoder.can_send() {
                 this.probe = None;
                 return Poll::Ready(Ok(()));
             }

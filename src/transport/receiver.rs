@@ -23,6 +23,7 @@ use tokio::time::{sleep_until, Instant, Sleep};
 use tracing::debug;
 
 use crate::codec::decoder::{Decoder, DecoderEvent};
+use crate::message::Reassembler;
 use crate::policy::{FeedbackPolicy, SourceSymbolId};
 use crate::wire::DelpPacket;
 
@@ -49,6 +50,7 @@ pub struct FecReceiver<P: FeedbackPolicy> {
     encoder_addr: SocketAddr,
     /// Decoded symbols waiting to be consumed by the caller.
     ready: VecDeque<(SourceSymbolId, Bytes)>,
+    messages: Reassembler,
     /// Reusable datagram receive buffer (max UDP payload = 65 507 bytes).
     rx_buf: Vec<u8>,
     /// Connection to the sender half when both share the socket.
@@ -80,6 +82,7 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
             socket,
             encoder_addr,
             ready: VecDeque::new(),
+            messages: Reassembler::default(),
             rx_buf: vec![0u8; 65536],
             link: None,
             greeting: None,
@@ -241,6 +244,29 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
             }
             self.process_one().await?;
         }
+    }
+
+    /// Receive the next message sent with
+    /// [`send_message`](super::FecSender::send_message), waiting as long as
+    /// necessary.
+    ///
+    /// Messages arrive in order.  One that lacks a symbol that could not be
+    /// recovered is left out.  Can be cancelled at any time without losing
+    /// anything.
+    pub async fn recv_message(&mut self) -> TransportResult<Bytes> {
+        loop {
+            let (id, symbol) = self.recv_source().await?;
+            if let Some(message) = self.messages.push(id, &symbol) {
+                return Ok(message);
+            }
+        }
+    }
+
+    /// Longest message to accept, in bytes (default: 16 MiB).  Longer ones are
+    /// left out.
+    pub fn max_message_len(mut self, len: usize) -> Self {
+        self.messages = Reassembler::new(len);
+        self
     }
 
     /// Non-blocking: return a symbol if one is already decoded, without

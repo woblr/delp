@@ -102,6 +102,7 @@ Library:
 - `FecSender::flush`: repairs the end of a stream, which no further packets would, until the receiver has acknowledged everything or a time limit passes. Closing a `SinkSender` does the same.
 - `FecSender::pacing`: congestion control for the async transport. Measures the link's bandwidth and round-trip time and sends no faster than it can take. Off by default. `Pacer` does the same for applications with their own I/O.
 - `SessionBuilder::connect`: a handshake in which each end announces its symbol size, field and window, so that the two need not be configured alike. Repeated until both ends know that it worked. Not authenticated.
+- `FecSender::send_message` / `FecReceiver::recv_message`: messages of any length (up to 16 MiB by default) on top of the fixed-size symbols, at a cost of two bytes per symbol plus padding. A symbol that is lost for good costs only the message it belongs to. `delp::message` offers the same without the transport.
 - Multi-receiver ACK tracking with cumulative + selective acknowledgment encoding.
 - Optional async UDP transport built on `tokio::net::UdpSocket`, with `Stream` and `Sink` impls.
 - Backpressure flow control — the encoder can return `WindowFull` to the caller instead of evicting unacknowledged symbols.
@@ -137,6 +138,7 @@ Encoding is dominated by the SIMD multiply-accumulate and scales with the window
 - The end of a stream over a link that loses packets both ways.
 - Async sessions over an emulated link that is slower than the sender.
 - The session handshake: different parameters at either end, 40 % loss, strangers, and a peer that starts over.
+- Messages of any length over lossy sessions, with and without symbols that are lost for good.
 - File transfers with the real `delp` binary.
 
 Fuzz targets for the parsers, the decoder and the encoder live in `fuzz/` and need a nightly toolchain and [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz):
