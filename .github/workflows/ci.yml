@@ -131,3 +131,41 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --locked --all-features --no-deps
+
+  measure:
+    name: measure (${{ matrix.n }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          grep -m1 "model name" /proc/cpuinfo
+          grep -m1 flags /proc/cpuinfo | tr ' ' '\n' | grep -xE "avx2|gfni|avx512f|ssse3" | tr '\n' ' '
+      - run: |
+          git worktree add ../base origin/main
+          (cd ../base && cargo build --release --locked -p delp-cli --target-dir ../tb) &
+          cargo build --release --locked -p delp-cli --target-dir ../tn
+          wait
+      - run: |
+          cat > ../m.py <<'P'
+          import subprocess,re
+          cases=[(8,1024,0,20000),(64,1024,0,10000),(64,1024,.1,10000),(64,1024,.3,10000),(256,1024,.1,4000),(64,64,0,20000)]
+          for w,ss,l,n in cases:
+              best={}
+              for _ in range(15):
+                  for v in ("tb","tn"):
+                      o=subprocess.run([f"../{v}/release/delp","bench","--window",str(w),"--symbol-size",str(ss),"--symbols",str(n),"--loss-rate",str(l)],capture_output=True,text=True).stdout
+                      x=[float(m) for m in re.findall(r"([\d.]+)\s*MB/s",o)]
+                      if v not in best: best[v]=x
+                      best[v]=[max(a,b) for a,b in zip(best[v],x)]
+              print("RESULT",w,ss,l,best,flush=True)
+          P
+          python3 ../m.py
+      - run: cargo test --locked -p delp --release gf::simd
+      - run: cargo bench --locked -p delp --bench gf_bench -- mul_acc_many --warm-up-time 0.2 --measurement-time 0.5 --sample-size 20 --noplot 2>&1 | grep -E "^mul|thrpt"

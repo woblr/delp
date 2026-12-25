@@ -5,6 +5,7 @@
 ///
 /// | Path   | Instruction     | Bytes/iter | Requires           |
 /// |--------|-----------------|------------|--------------------|
+/// | GFNI   | vgf2p8affineqb  | 32         | GFNI, AVX2 (x86_64)|
 /// | AVX2   | vpshufb         | 32         | AVX2 (x86_64)      |
 /// | SSSE3  | pshufb          | 16         | SSSE3 (x86_64)     |
 /// | NEON   | vqtbl1q_u8      | 16         | NEON (aarch64)     |
@@ -30,6 +31,12 @@
 /// `pmull` multiplies bytes as polynomials.  The 16-bit products are summed
 /// over all symbols as they are and reduced modulo the field polynomial only
 /// once, at the end.  See `mul_acc_many_gf2_8`.
+///
+/// **GFNI — bit matrices:**
+///
+/// Multiplying by a constant is linear in the bits of the other factor, so it
+/// is an 8×8 matrix over GF(2).  `vgf2p8affineqb` applies one to 32 bytes at
+/// once, whatever the field polynomial is.
 ///
 /// All 256 nibble table pairs per field are computed at compile time (8 KB
 /// each), eliminating per-call table construction.
@@ -62,17 +69,16 @@ impl NibbleTables {
         NibbleTables { lo, hi }
     }
 
-    /// `coef` is a packed byte: high nibble coef for high element,
-    /// low nibble coef for low element.
+    /// For bytes that hold two elements each, both multiplied by the low four
+    /// bits of `coef`.
     const fn for_gf2_4(coef: u8) -> Self {
-        let c_lo = coef & 0x0F;
-        let c_hi = coef >> 4;
+        let c = coef & 0x0F;
         let mut lo = [0u8; 16];
         let mut hi = [0u8; 16];
         let mut x = 0u8;
         while x < 16 {
-            lo[x as usize] = gf2_4_mul_raw(x, c_lo); // low element product
-            hi[x as usize] = gf2_4_mul_raw(x, c_hi) << 4; // high element product, pre-shifted
+            lo[x as usize] = gf2_4_mul_raw(x, c); // low element product
+            hi[x as usize] = gf2_4_mul_raw(x, c) << 4; // high element product, pre-shifted
             x += 1;
         }
         NibbleTables { lo, hi }
@@ -103,6 +109,47 @@ static GF2_4_TBL: [NibbleTables; 256] = {
     t
 };
 
+/// The bit matrix that multiplies like `t`, as `vgf2p8affineqb` wants it: bit
+/// `i` of the result is the parity of the input ANDed with byte `7 - i`.
+#[cfg(any(test, all(target_arch = "x86_64", target_feature = "sse2")))]
+const fn bit_matrix(t: &NibbleTables) -> u64 {
+    let mut matrix = 0;
+    let mut j = 0;
+    while j < 8 {
+        // The product of input bit `j` is column `j`.
+        let column = if j < 4 {
+            t.lo[1 << j]
+        } else {
+            t.hi[1 << (j - 4)]
+        };
+        let mut i = 0;
+        while i < 8 {
+            if column >> i & 1 == 1 {
+                matrix |= 1 << (8 * (7 - i) + j);
+            }
+            i += 1;
+        }
+        j += 1;
+    }
+    matrix
+}
+
+#[cfg(any(test, all(target_arch = "x86_64", target_feature = "sse2")))]
+const fn bit_matrices(tables: &[NibbleTables; 256]) -> [u64; 256] {
+    let mut m = [0; 256];
+    let mut c = 0;
+    while c < 256 {
+        m[c] = bit_matrix(&tables[c]);
+        c += 1;
+    }
+    m
+}
+
+#[cfg(any(test, all(target_arch = "x86_64", target_feature = "sse2")))]
+static GF2_8_MATRICES: [u64; 256] = bit_matrices(&GF2_8_TBL);
+#[cfg(any(test, all(target_arch = "x86_64", target_feature = "sse2")))]
+static GF2_4_MATRICES: [u64; 256] = bit_matrices(&GF2_4_TBL);
+
 #[inline]
 pub(crate) fn gf2_8_tbl() -> &'static [NibbleTables; 256] {
     &GF2_8_TBL
@@ -119,6 +166,9 @@ pub(crate) fn gf2_4_tbl() -> &'static [NibbleTables; 256] {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Dispatch {
+    /// GFNI and AVX2.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    Gfni,
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     Avx2,
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -136,6 +186,9 @@ pub(crate) fn dispatch() -> Dispatch {
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         {
             if is_x86_feature_detected!("avx2") {
+                if is_x86_feature_detected!("gfni") {
+                    return Dispatch::Gfni;
+                }
                 return Dispatch::Avx2;
             }
             if is_x86_feature_detected!("ssse3") {
@@ -160,6 +213,9 @@ pub(crate) fn dispatch() -> Dispatch {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     {
         if cfg!(target_feature = "avx2") {
+            if cfg!(target_feature = "gfni") {
+                return Dispatch::Gfni;
+            }
             return Dispatch::Avx2;
         }
         if cfg!(target_feature = "ssse3") {
@@ -189,7 +245,11 @@ pub fn mul_acc_gf2_8(dst: &mut [u8], src: &[u8], coef: u8) {
     let t = &gf2_8_tbl()[coef as usize];
     match dispatch() {
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        Dispatch::Avx2 => unsafe { avx2_mul_acc(dst, src, t) },
+        Dispatch::Gfni if dst.len() >= 32 => unsafe {
+            gfni_mul_acc_many(dst, &[(src, coef)], &GF2_8_MATRICES)
+        },
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        Dispatch::Gfni | Dispatch::Avx2 => unsafe { avx2_mul_acc(dst, src, t) },
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         Dispatch::Ssse3 => unsafe { ssse3_mul_acc(dst, src, t) },
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -201,11 +261,15 @@ pub fn mul_acc_gf2_8(dst: &mut [u8], src: &[u8], coef: u8) {
 /// `dst[i] ^= Σ coef * src[i]` over GF(2^8), for all `(src, coef)` in `sources`.
 ///
 /// Same result as [`mul_acc_gf2_8`] for one source after the other, but faster
-/// on aarch64 when there are several.
+/// on x86-64 with AVX2 and on aarch64 when there are several.
 ///
 /// # Panics
 /// Panics if a source is not as long as `dst`.
 pub fn mul_acc_many_gf2_8(dst: &mut [u8], sources: &[(&[u8], u8)]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if x86_mul_acc_many(dst, sources, &GF2_8_TBL, &GF2_8_MATRICES) {
+        return;
+    }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     // Little-endian only, as the order of the lanes is not tested on others.
     let sources =
@@ -234,6 +298,23 @@ pub fn mul_acc_many_gf2_8(dst: &mut [u8], sources: &[(&[u8], u8)]) {
     }
 }
 
+/// `dst[i] ^= Σ coef * src[i]` over GF(2^4), for all `(src, coef)` in `sources`.
+///
+/// Same result as [`mul_acc_gf2_4`] for one source after the other, but faster
+/// on x86-64 with AVX2 when there are several.
+///
+/// # Panics
+/// Panics if a source is not as long as `dst`.
+pub fn mul_acc_many_gf2_4(dst: &mut [u8], sources: &[(&[u8], u8)]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if x86_mul_acc_many(dst, sources, &GF2_4_TBL, &GF2_4_MATRICES) {
+        return;
+    }
+    for &(src, coef) in sources {
+        mul_acc_gf2_4(dst, src, coef);
+    }
+}
+
 /// `buf[i] = coef * buf[i]` over GF(2^8), in-place.
 #[inline]
 pub fn mul_scale_gf2_8(buf: &mut [u8], coef: u8) {
@@ -247,7 +328,7 @@ pub fn mul_scale_gf2_8(buf: &mut [u8], coef: u8) {
     let t = &gf2_8_tbl()[coef as usize];
     match dispatch() {
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        Dispatch::Avx2 => unsafe { avx2_mul_scale(buf, t) },
+        Dispatch::Gfni | Dispatch::Avx2 => unsafe { avx2_mul_scale(buf, t) },
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         Dispatch::Ssse3 => unsafe { ssse3_mul_scale(buf, t) },
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -268,13 +349,14 @@ pub fn mul_acc_gf2_4(dst: &mut [u8], src: &[u8], coef: u8) {
     if c == 0 {
         return;
     }
-    // Broadcast the 4-bit scalar into both nibbles so the precomputed
-    // split-nibble table multiplies high *and* low halves by `c`.
-    let packed = (c << 4) | c;
-    let t = &gf2_4_tbl()[packed as usize];
+    let t = &gf2_4_tbl()[c as usize];
     match dispatch() {
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        Dispatch::Avx2 => unsafe { avx2_mul_acc(dst, src, t) },
+        Dispatch::Gfni if dst.len() >= 32 => unsafe {
+            gfni_mul_acc_many(dst, &[(src, c)], &GF2_4_MATRICES)
+        },
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        Dispatch::Gfni | Dispatch::Avx2 => unsafe { avx2_mul_acc(dst, src, t) },
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         Dispatch::Ssse3 => unsafe { ssse3_mul_acc(dst, src, t) },
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -295,11 +377,10 @@ pub fn mul_scale_gf2_4(buf: &mut [u8], coef: u8) {
         buf.fill(0);
         return;
     }
-    let packed = (c << 4) | c;
-    let t = &gf2_4_tbl()[packed as usize];
+    let t = &gf2_4_tbl()[c as usize];
     match dispatch() {
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        Dispatch::Avx2 => unsafe { avx2_mul_scale(buf, t) },
+        Dispatch::Gfni | Dispatch::Avx2 => unsafe { avx2_mul_scale(buf, t) },
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         Dispatch::Ssse3 => unsafe { ssse3_mul_scale(buf, t) },
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -311,7 +392,8 @@ pub fn mul_scale_gf2_4(buf: &mut [u8], coef: u8) {
 /// Re-export module for canonical import path.
 pub mod ops {
     pub use super::{
-        mul_acc_gf2_4, mul_acc_gf2_8, mul_acc_many_gf2_8, mul_scale_gf2_4, mul_scale_gf2_8,
+        mul_acc_gf2_4, mul_acc_gf2_8, mul_acc_many_gf2_4, mul_acc_many_gf2_8, mul_scale_gf2_4,
+        mul_scale_gf2_8,
     };
 }
 
@@ -501,6 +583,169 @@ unsafe fn avx2_mul_scale(dst: &mut [u8], t: &NibbleTables) {
     let base = unrolled * 64;
     ssse3_mul_scale(&mut dst[base..base + rem], t);
 }
+
+// ═══════════════════════════════════════════════════════════════
+// Sums over many symbols on x86-64 — 32 bytes/iter
+// ═══════════════════════════════════════════════════════════════
+
+/// Sources read side by side in one pass, as for NEON.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+const X86_MAX_SOURCES: usize = 32;
+
+/// `dst ^= Σ coef * src`, or `false` if there is no kernel for this CPU or
+/// length and nothing was done.  Entry `coef` of `tables` and of `matrices`
+/// multiplies by `coef`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+fn x86_mul_acc_many(
+    dst: &mut [u8],
+    sources: &[(&[u8], u8)],
+    tables: &[NibbleTables; 256],
+    matrices: &[u64; 256],
+) -> bool {
+    let dispatch = dispatch();
+    if dst.len() < 32 || !matches!(dispatch, Dispatch::Gfni | Dispatch::Avx2) {
+        return false;
+    }
+    for group in sources.chunks(X86_MAX_SOURCES) {
+        assert!(group.iter().all(|(src, _)| src.len() == dst.len()));
+        // SAFETY: the CPU has the features, `dst` has at least 32 bytes and all
+        // sources are as long as `dst`.
+        unsafe {
+            if dispatch == Dispatch::Gfni {
+                gfni_mul_acc_many(dst, group, matrices);
+            } else {
+                avx2_mul_acc_many(dst, group, tables);
+            }
+        }
+    }
+    true
+}
+
+/// Defines a function for `dst ^= Σ coef * src`, which loads and stores `dst`
+/// only once.  `$load` prepares the table entry of a coefficient, `$product`
+/// multiplies 32 bytes by it.
+///
+/// A macro, because a function with other target features could not be inlined.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+macro_rules! x86_mul_acc_many {
+    (
+        $name:ident, $entry:ty, $factor:ty,
+        |$e:ident| $load:expr, |$s:ident, $f:ident| $product:expr
+    ) => {
+        /// # Safety
+        /// The CPU must have the features of the kernel, `dst` must have at
+        /// least 32 bytes, and all sources must be as long as `dst`.
+        #[target_feature(enable = "avx2")]
+        unsafe fn $name(dst: &mut [u8], sources: &[(&[u8], u8)], table: &[$entry; 256]) {
+            use core::arch::x86_64::*;
+
+            #[inline]
+            #[target_feature(enable = "avx2")]
+            unsafe fn load($e: &$entry) -> $factor {
+                $load
+            }
+
+            #[inline]
+            #[target_feature(enable = "avx2")]
+            unsafe fn product($s: __m256i, $f: $factor) -> __m256i {
+                $product
+            }
+
+            /// The sum for `32 * N` bytes from `off` on.
+            #[inline]
+            #[target_feature(enable = "avx2")]
+            unsafe fn sum<const N: usize>(
+                sources: &[(&[u8], u8)],
+                table: &[$entry; 256],
+                off: usize,
+            ) -> [__m256i; N] {
+                let mut sum = [_mm256_setzero_si256(); N];
+                for (src, coef) in sources {
+                    let factor = load(&table[*coef as usize]);
+                    let src = src.as_ptr().add(off);
+                    for (i, sum) in sum.iter_mut().enumerate() {
+                        let s = _mm256_loadu_si256(src.add(32 * i) as *const __m256i);
+                        *sum = _mm256_xor_si256(*sum, product(s, factor));
+                    }
+                }
+                sum
+            }
+
+            #[inline]
+            #[target_feature(enable = "avx2")]
+            unsafe fn add(dst: *mut u8, sum: __m256i) {
+                let dst = dst as *mut __m256i;
+                _mm256_storeu_si256(dst, _mm256_xor_si256(_mm256_loadu_si256(dst), sum));
+            }
+
+            let len = dst.len();
+            let dp = dst.as_mut_ptr();
+            let mut off = 0;
+            while len - off >= 128 {
+                let s = sum::<4>(sources, table, off);
+                for (i, &s) in s.iter().enumerate() {
+                    add(dp.add(off + 32 * i), s);
+                }
+                off += 128;
+            }
+            while len - off >= 32 {
+                let [s] = sum::<1>(sources, table, off);
+                add(dp.add(off), s);
+                off += 32;
+            }
+            if off < len {
+                // The last 32 bytes, the first `done` of which are finished.
+                const MASK: [[u8; 32]; 2] = [[0; 32], [0xFF; 32]];
+                let done = 32 - (len - off);
+                let mask = (MASK.as_ptr() as *const u8).add(32 - done);
+                let todo = _mm256_loadu_si256(mask as *const __m256i);
+                let [s] = sum::<1>(sources, table, len - 32);
+                add(dp.add(len - 32), _mm256_and_si256(s, todo));
+            }
+        }
+    };
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+x86_mul_acc_many!(
+    avx2_mul_acc_many,
+    NibbleTables,
+    (__m256i, __m256i),
+    |t| (
+        _mm256_broadcastsi128_si256(_mm_loadu_si128(t.lo.as_ptr() as *const __m128i)),
+        _mm256_broadcastsi128_si256(_mm_loadu_si128(t.hi.as_ptr() as *const __m128i)),
+    ),
+    |s, tables| {
+        let mask_0f = _mm256_set1_epi8(0x0F);
+        let lo = _mm256_and_si256(s, mask_0f);
+        let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(s), mask_0f);
+        _mm256_xor_si256(
+            _mm256_shuffle_epi8(tables.0, lo),
+            _mm256_shuffle_epi8(tables.1, hi),
+        )
+    }
+);
+
+// The intrinsic for this instruction needs Rust 1.89, so it is written in
+// assembly.  Besides AVX2 the CPU must have GFNI.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+x86_mul_acc_many!(
+    gfni_mul_acc_many,
+    u64,
+    __m256i,
+    |matrix| _mm256_set1_epi64x(*matrix as i64),
+    |s, matrix| {
+        let product: __m256i;
+        core::arch::asm!(
+            "vgf2p8affineqb {product}, {s}, {matrix}, 0",
+            product = lateout(ymm_reg) product,
+            s = in(ymm_reg) s,
+            matrix = in(ymm_reg) matrix,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+        product
+    }
+);
 
 // ═══════════════════════════════════════════════════════════════
 // aarch64 NEON kernel — 16 bytes/iter via vqtbl1q_u8
@@ -755,8 +1000,10 @@ mod tests {
     use super::ops::*;
     use super::{
         dispatch, mul_acc_gf2_4_reference, mul_acc_gf2_8_reference, mul_scale_gf2_8_reference,
-        Dispatch,
+        Dispatch, GF2_4_MATRICES, GF2_8_MATRICES,
     };
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    use super::{GF2_4_TBL, GF2_8_TBL};
 
     fn payload(len: usize) -> Vec<u8> {
         (0..len).map(|i| ((i * 7 + 13) & 0xFF) as u8).collect()
@@ -768,6 +1015,10 @@ mod tests {
         // but we verify a level was selected and is sane.
         let d = dispatch();
         match d {
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Dispatch::Gfni => {
+                assert!(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("gfni"))
+            }
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             Dispatch::Avx2 => assert!(is_x86_feature_detected!("avx2")),
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -849,6 +1100,75 @@ mod tests {
                     mul_acc_gf2_8_reference(&mut want, src, *coef);
                 }
                 assert_eq!(got, want, "len={len} sources={n}");
+
+                let mut got = payload(len);
+                let mut want = got.clone();
+                mul_acc_many_gf2_4(&mut got, &sources);
+                for (src, coef) in &sources {
+                    mul_acc_gf2_4_reference(&mut want, src, *coef);
+                }
+                assert_eq!(got, want, "GF(2^4), len={len} sources={n}");
+            }
+        }
+    }
+
+    /// Computes in software what `vgf2p8affineqb` does with each byte, so that
+    /// the matrices are tested on every machine.
+    #[test]
+    fn bit_matrices_multiply() {
+        let apply = |matrix: u64, x: u8| {
+            (0..8).fold(0, |out, i| {
+                let row = matrix.to_le_bytes()[7 - i];
+                out | (((row & x).count_ones() & 1) as u8) << i
+            })
+        };
+        for coef in 0u8..=255 {
+            for x in 0u8..=255 {
+                let mut want = [0];
+                mul_acc_gf2_8_reference(&mut want, &[x], coef);
+                assert_eq!(apply(GF2_8_MATRICES[coef as usize], x), want[0]);
+                let mut want = [0];
+                mul_acc_gf2_4_reference(&mut want, &[x], coef);
+                assert_eq!(apply(GF2_4_MATRICES[coef as usize], x), want[0]);
+            }
+        }
+    }
+
+    /// Only one of the kernels is dispatched, so each is also tested directly.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[test]
+    fn x86_kernels_agree() {
+        type Reference = fn(&mut [u8], &[u8], u8);
+        let fields: [(_, _, Reference); 2] = [
+            (&GF2_8_TBL, &GF2_8_MATRICES, mul_acc_gf2_8_reference),
+            (&GF2_4_TBL, &GF2_4_MATRICES, mul_acc_gf2_4_reference),
+        ];
+        for (tables, matrices, reference) in fields {
+            for len in (32..=300).chain([1200, 1400]) {
+                for n in [1, 2, 3, 32] {
+                    let data: Vec<Vec<u8>> = (0..n)
+                        .map(|k| (0..len).map(|i| (i * 29 + k * 91) as u8).collect())
+                        .collect();
+                    let sources: Vec<(&[u8], u8)> = data
+                        .iter()
+                        .enumerate()
+                        .map(|(k, d)| (&d[..], (k * 53 + 7) as u8))
+                        .collect();
+                    let mut want = payload(len);
+                    for (src, coef) in &sources {
+                        reference(&mut want, src, *coef);
+                    }
+                    if is_x86_feature_detected!("avx2") {
+                        let mut got = payload(len);
+                        unsafe { super::avx2_mul_acc_many(&mut got, &sources, tables) };
+                        assert_eq!(got, want, "AVX2, len={len} sources={n}");
+                        if is_x86_feature_detected!("gfni") {
+                            let mut got = payload(len);
+                            unsafe { super::gfni_mul_acc_many(&mut got, &sources, matrices) };
+                            assert_eq!(got, want, "GFNI, len={len} sources={n}");
+                        }
+                    }
+                }
             }
         }
     }

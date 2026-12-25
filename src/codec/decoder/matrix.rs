@@ -6,7 +6,8 @@ use smallvec::SmallVec;
 use crate::config::Field;
 use crate::error::{DelpError, Result};
 use crate::gf::simd::ops::{
-    mul_acc_gf2_4, mul_acc_gf2_8, mul_acc_many_gf2_8, mul_scale_gf2_4, mul_scale_gf2_8,
+    mul_acc_gf2_4, mul_acc_gf2_8, mul_acc_many_gf2_4, mul_acc_many_gf2_8, mul_scale_gf2_4,
+    mul_scale_gf2_8,
 };
 use crate::policy::SourceSymbolId;
 use crate::wire::ev::{EncodingVector, MAX_ID_SPAN};
@@ -147,11 +148,7 @@ type Terms<'a> = SmallVec<[(&'a [u8], u8); 64]>;
 fn mul_acc_many(dst: &mut [u8], terms: &Terms<'_>, field: Field) {
     match field {
         Field::Gf2_8 => mul_acc_many_gf2_8(dst, terms),
-        Field::Gf2_4 => {
-            for &(src, coef) in terms {
-                mul_acc_gf2_4(dst, src, coef);
-            }
-        }
+        Field::Gf2_4 => mul_acc_many_gf2_4(dst, terms),
     }
 }
 
