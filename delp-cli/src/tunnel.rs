@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! programs ──► delp tunnel connect ══ lossy link ══► delp tunnel serve ──► service
+//! programs ──► delp tunnel connect ══ lossy link ══►
 //! ```
 //!
 //! Each datagram becomes one message of a delp session:
@@ -16,16 +17,18 @@
 //! sender is still there.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::io::ErrorKind;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{ensure, Context};
 use bytes::Bytes;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout, Instant};
 
 use delp::config::BackpressureMode;
@@ -56,6 +59,8 @@ const QUEUE: usize = 256;
 const FLOW_IDLE: Duration = Duration::from_secs(300);
 /// Above this, the one that was idle for longest makes room.
 const MAX_FLOWS: usize = 512;
+/// The same for the flows of all ends that are served together.
+const MAX_OUTLETS: usize = 4096;
 /// How long to try before saying what is wrong and starting over.
 const ATTEMPT: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(1);
@@ -80,7 +85,7 @@ pub enum Role {
         listen: SocketAddr,
         peer: SocketAddr,
     },
-    /// Wait for the other end at `bind` and pass its datagrams on to `forward`.
+    /// Wait for other ends at `bind` and pass their datagrams on to `forward`.
     Serve {
         bind: SocketAddr,
         forward: SocketAddr,
@@ -105,34 +110,34 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     );
     ensure!(!cfg.silence.is_zero(), "--timeout-secs must be at least 1");
 
-    let (tx, mut outgoing) = mpsc::channel(QUEUE);
-    let mut local = match cfg.role {
-        Role::Connect { listen, peer } => {
-            let socket = UdpSocket::bind(listen)
-                .await
-                .with_context(|| format!("binding {listen}"))?;
-            println!("delp tunnel  {} → {peer}, connecting", socket.local_addr()?);
-            Local::Entry(Entry::new(socket, tx))
-        }
-        Role::Serve { bind, forward } => {
-            println!("delp tunnel  {bind} → {forward}, waiting for the other end");
-            Local::Exit(Exit::new(forward, tx))
-        }
-    };
+    match cfg.role {
+        Role::Connect { listen, peer } => connect(&cfg, listen, peer).await,
+        Role::Serve { bind, forward } => serve(cfg, bind, forward).await,
+    }
+}
 
-    // Ends only if it cannot work.  What went wrong last, not to repeat it.
+/// Ends only if it cannot work.
+async fn connect(cfg: &Config, listen: SocketAddr, peer: SocketAddr) -> anyhow::Result<()> {
+    let socket = UdpSocket::bind(listen)
+        .await
+        .with_context(|| format!("binding {listen}"))?;
+    println!("delp tunnel  {} → {peer}, connecting", socket.local_addr()?);
+    let (tx, mut outgoing) = mpsc::channel(QUEUE);
+    let mut local = Local::Entry(Entry::new(socket, tx));
+
+    // What went wrong last, not to repeat it.
     let mut complaint = String::new();
     loop {
         let session = tokio::select! {
-            session = establish(&cfg) => session,
+            session = builder(cfg).connect(any_addr(peer), peer, ATTEMPT) => session,
             // Would be out of date by the time there is a session.
             () = async { while outgoing.recv().await.is_some() {} } => unreachable!(),
         };
         let error = match session {
             Ok(session) => {
-                println!("connected to {}", session.sender().remote());
+                println!("connected to {peer}");
                 complaint.clear();
-                carry(session, &mut local, &mut outgoing, &cfg).await
+                carry(session, &mut local, &mut outgoing, cfg).await
             }
             Err(TransportError::Io(e)) if is_permanent(e.kind()) => {
                 return Err(e).context("opening the tunnel's socket")
@@ -148,6 +153,49 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     }
 }
 
+/// Ends only if it cannot work.
+async fn serve(cfg: Config, bind: SocketAddr, forward: SocketAddr) -> anyhow::Result<()> {
+    let mut listener = builder(&cfg)
+        .listen(bind)
+        .await
+        .context("opening the tunnel's socket")?;
+    println!(
+        "delp tunnel  {} → {forward}, waiting for other ends",
+        listener.local_addr()?
+    );
+    let cfg = Arc::new(cfg);
+    let outlets = Outlets::new(forward);
+    // End with this function.
+    let mut sessions = JoinSet::new();
+    // Who could not connect last, not to repeat it.
+    let mut complaint = None;
+    loop {
+        let session = match timeout(ATTEMPT, listener.accept()).await {
+            Ok(session) => session.context("the tunnel's socket has failed")?,
+            Err(_) => {
+                if let Some((from, why)) = listener.take_refused() {
+                    let now = Some((from.ip(), why));
+                    if let Some((_, why)) = now.as_ref().filter(|_| now != complaint) {
+                        eprintln!("cannot connect to {from}: {why}");
+                    }
+                    complaint = now;
+                }
+                continue;
+            }
+        };
+        while sessions.try_join_next().is_some() {}
+        let (cfg, outlets) = (cfg.clone(), outlets.clone());
+        sessions.spawn(async move {
+            let remote = session.sender().remote();
+            println!("connected to {remote}");
+            let (tx, mut outgoing) = mpsc::channel(QUEUE);
+            let mut local = Local::Exit(Exit::new(outlets, remote.ip(), tx));
+            let error = carry(session, &mut local, &mut outgoing, &cfg).await;
+            eprintln!("not connected to {remote} any more: {error}");
+        });
+    }
+}
+
 /// Problems with the address given, which will not go away.
 fn is_permanent(kind: ErrorKind) -> bool {
     matches!(
@@ -156,8 +204,8 @@ fn is_permanent(kind: ErrorKind) -> bool {
     )
 }
 
-async fn establish(cfg: &Config) -> TransportResult<Session> {
-    let builder = SessionBuilder::new()
+fn builder(cfg: &Config) -> SessionBuilder {
+    SessionBuilder::new()
         .key(cfg.key)
         .symbol_size(cfg.symbol_size)
         .window_capacity(cfg.window)
@@ -168,11 +216,7 @@ async fn establish(cfg: &Config) -> TransportResult<Session> {
         // more than an old one.
         .unordered(true)
         .backpressure(BackpressureMode::EvictOldest)
-        .trim(true);
-    match cfg.role {
-        Role::Connect { peer, .. } => builder.connect(any_addr(peer), peer, ATTEMPT).await,
-        Role::Serve { bind, .. } => builder.accept(bind, ATTEMPT).await,
-    }
+        .trim(true)
 }
 
 /// Any local address from which `to` can be reached.
@@ -326,14 +370,14 @@ impl Local {
 /// Where programs send to.
 struct Entry {
     socket: Arc<UdpSocket>,
-    flows: Arc<std::sync::Mutex<Table<SocketAddr>>>,
+    flows: Arc<Mutex<Table<u32, SocketAddr>>>,
     reader: JoinHandle<()>,
 }
 
 impl Entry {
     fn new(socket: UdpSocket, outgoing: mpsc::Sender<Item>) -> Self {
         let socket = Arc::new(socket);
-        let flows = Arc::new(std::sync::Mutex::new(Table::default()));
+        let flows = Arc::new(Mutex::new(Table::new(MAX_FLOWS)));
         let reader = tokio::spawn(read_entry(socket.clone(), flows.clone(), outgoing));
         Self {
             socket,
@@ -358,7 +402,7 @@ impl Drop for Entry {
 
 async fn read_entry(
     socket: Arc<UdpSocket>,
-    flows: Arc<std::sync::Mutex<Table<SocketAddr>>>,
+    flows: Arc<Mutex<Table<u32, SocketAddr>>>,
     outgoing: mpsc::Sender<Item>,
 ) {
     // The other end keeps its flows if this one is restarted, so do not begin
@@ -394,19 +438,34 @@ async fn read_entry(
     }
 }
 
-/// Where the service is.
+/// Where the service is, as one of the other ends sees it.
 struct Exit {
-    forward: SocketAddr,
+    outlets: Outlets,
+    owner: Owner,
+}
+
+/// The session that a flow belongs to.
+#[derive(Clone)]
+struct Owner {
+    /// Distinguishes the sessions of this process.
+    session: u64,
+    ip: IpAddr,
+    /// Closed once the session has ended.
     outgoing: mpsc::Sender<Item>,
-    flows: Table<Outlet>,
-    /// Flows that the service has answered, which keeps them in use.
-    answered_tx: mpsc::Sender<u32>,
-    answered: mpsc::Receiver<u32>,
+}
+
+/// The sockets of all flows, whichever end they come from.  They outlive the
+/// sessions, so that the service does not notice when an end connects anew.
+#[derive(Clone)]
+struct Outlets {
+    forward: SocketAddr,
+    open: Arc<Mutex<Table<(u64, u32), Outlet>>>,
 }
 
 /// The socket of one flow.
 struct Outlet {
     socket: Arc<UdpSocket>,
+    owner: Arc<Mutex<Owner>>,
     reader: JoinHandle<()>,
 }
 
@@ -417,50 +476,73 @@ impl Drop for Outlet {
 }
 
 impl Exit {
-    fn new(forward: SocketAddr, outgoing: mpsc::Sender<Item>) -> Self {
-        let (answered_tx, answered) = mpsc::channel(QUEUE);
-        Self {
-            forward,
+    fn new(outlets: Outlets, ip: IpAddr, outgoing: mpsc::Sender<Item>) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let owner = Owner {
+            session: NEXT.fetch_add(1, Ordering::Relaxed),
+            ip,
             outgoing,
-            flows: Table::default(),
-            answered_tx,
-            answered,
-        }
+        };
+        Self { outlets, owner }
     }
 
-    async fn deliver(&mut self, flow: u32, datagram: &[u8]) {
-        while let Ok(flow) = self.answered.try_recv() {
-            self.flows.touch(flow);
-        }
-        if !self.flows.contains(flow) {
-            let mut opened = self.open(flow).await;
-            // There may be a limit on open sockets.
-            while opened.is_err() && self.flows.remove_oldest() {
-                opened = self.open(flow).await;
-            }
-            match opened {
-                Ok(outlet) => self.flows.insert(flow, outlet),
-                Err(e) => return eprintln!("cannot reach {}: {e}", self.forward),
-            }
-        }
-        if let Some(outlet) = self.flows.touch(flow) {
+    async fn deliver(&self, flow: u32, datagram: &[u8]) {
+        match self.outlets.get(flow, &self.owner) {
             // Fails if nobody listens there (yet).
-            let _ = outlet.socket.send(datagram).await;
+            Ok(socket) => drop(socket.send(datagram).await),
+            Err(e) => eprintln!("cannot reach {}: {e}", self.outlets.forward),
         }
     }
+}
 
-    async fn open(&self, flow: u32) -> std::io::Result<Outlet> {
-        let socket = UdpSocket::bind(any_addr(self.forward)).await?;
-        socket.connect(self.forward).await?;
-        let socket = Arc::new(socket);
-        let reader = read_outlet(
-            flow,
-            socket.clone(),
-            self.outgoing.clone(),
-            self.answered_tx.clone(),
-        );
+impl Outlets {
+    fn new(forward: SocketAddr) -> Self {
+        let open = Arc::new(Mutex::new(Table::new(MAX_OUTLETS)));
+        Self { forward, open }
+    }
+
+    /// The socket of a flow, a new one if necessary.
+    fn get(&self, flow: u32, owner: &Owner) -> std::io::Result<Arc<UdpSocket>> {
+        let mut open = self.open.lock().unwrap();
+        let key = (owner.session, flow);
+        if !open.contains(key) {
+            // An end numbers its flows starting at random, and goes on with the
+            // same ones when it has connected anew.
+            let before = open.flows.iter().find_map(|(&key, (outlet, _))| {
+                let owned = outlet.owner.lock().unwrap();
+                let left = owned.outgoing.is_closed() || owned.ip == owner.ip;
+                (key.1 == flow && left).then_some(key)
+            });
+            let outlet = match before.and_then(|key| open.flows.remove(&key)) {
+                Some((outlet, _)) => {
+                    *outlet.owner.lock().unwrap() = owner.clone();
+                    outlet
+                }
+                None => {
+                    let mut opened = self.open(flow, owner);
+                    // There may be a limit on open sockets.
+                    while opened.is_err() && open.remove_oldest() {
+                        opened = self.open(flow, owner);
+                    }
+                    opened?
+                }
+            };
+            open.insert(key, outlet);
+        }
+        let outlet = open.touch(key).expect("it is there now");
+        Ok(outlet.socket.clone())
+    }
+
+    fn open(&self, flow: u32, owner: &Owner) -> std::io::Result<Outlet> {
+        let socket = std::net::UdpSocket::bind(any_addr(self.forward))?;
+        socket.connect(self.forward)?;
+        socket.set_nonblocking(true)?;
+        let socket = Arc::new(UdpSocket::from_std(socket)?);
+        let owner = Arc::new(Mutex::new(owner.clone()));
+        let reader = read_outlet(flow, socket.clone(), owner.clone(), self.open.clone());
         Ok(Outlet {
             socket,
+            owner,
             reader: tokio::spawn(reader),
         })
     }
@@ -469,8 +551,8 @@ impl Exit {
 async fn read_outlet(
     flow: u32,
     socket: Arc<UdpSocket>,
-    outgoing: mpsc::Sender<Item>,
-    answered: mpsc::Sender<u32>,
+    owner: Arc<Mutex<Owner>>,
+    open: Arc<Mutex<Table<(u64, u32), Outlet>>>,
 ) {
     let mut buf = vec![0; MAX_DATAGRAM];
     loop {
@@ -479,45 +561,45 @@ async fn read_outlet(
             sleep(Duration::from_millis(1)).await;
             continue;
         };
-        // If this is full, others have been answered a lot lately.
-        let _ = answered.try_send(flow);
-        if outgoing.send((flow, buf[..n].to_vec())).await.is_err() {
-            return;
-        }
+        let owner = owner.lock().unwrap().clone();
+        // Answers keep a flow in use, too.
+        open.lock().unwrap().touch((owner.session, flow));
+        // Fails if the other end is gone.  It may come back.
+        let _ = owner.outgoing.send((flow, buf[..n].to_vec())).await;
     }
 }
 
-/// Flows in use, by number.
-struct Table<T> {
-    flows: HashMap<u32, (T, Instant)>,
+/// Flows in use.
+struct Table<K, T> {
+    flows: HashMap<K, (T, Instant)>,
+    most: usize,
 }
 
-impl<T> Default for Table<T> {
-    fn default() -> Self {
+impl<K: Copy + Eq + Hash, T> Table<K, T> {
+    fn new(most: usize) -> Self {
         Self {
             flows: HashMap::new(),
+            most,
         }
     }
-}
 
-impl<T> Table<T> {
-    fn contains(&self, flow: u32) -> bool {
+    fn contains(&self, flow: K) -> bool {
         self.flows.contains_key(&flow)
     }
 
     /// What belongs to `flow`, which stays in use.
-    fn touch(&mut self, flow: u32) -> Option<&T> {
+    fn touch(&mut self, flow: K) -> Option<&T> {
         let (value, used) = self.flows.get_mut(&flow)?;
         *used = Instant::now();
         Some(value)
     }
 
     /// Add a flow, and remove those that are not in use any more.
-    fn insert(&mut self, flow: u32, value: T) {
+    fn insert(&mut self, flow: K, value: T) {
         let now = Instant::now();
         self.flows
             .retain(|_, (_, used)| now.duration_since(*used) < FLOW_IDLE);
-        while self.flows.len() >= MAX_FLOWS && self.remove_oldest() {}
+        while self.flows.len() >= self.most && self.remove_oldest() {}
         self.flows.insert(flow, (value, now));
     }
 
@@ -558,7 +640,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn flows_that_are_not_used_make_room() {
-        let mut table = Table::default();
+        let mut table = Table::new(MAX_FLOWS);
         for flow in 0..MAX_FLOWS as u32 {
             table.insert(flow, ());
             tokio::time::advance(Duration::from_millis(1)).await;

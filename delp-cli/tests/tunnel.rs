@@ -1,170 +1,14 @@
 //! Runs two real `delp tunnel` processes with a lossy link between them.
 
+mod common;
+
 use std::collections::HashSet;
-use std::net::{SocketAddr, UdpSocket};
-use std::path::PathBuf;
-use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::net::UdpSocket;
+use std::process::Command;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_delp");
-/// Only reached if something hangs, also on a busy machine.
-const LIMIT: Duration = Duration::from_secs(30);
-
-/// Held while a process is started and while [`free_addr`] tries out a port.  On
-/// macOS a new process may inherit a socket that another thread is opening at
-/// that moment, and the port would stay taken for as long as the process runs.
-static STARTING: Mutex<()> = Mutex::new(());
-
-fn spawn(command: &mut Command) -> Child {
-    let _guard = STARTING.lock().unwrap();
-    command.spawn().unwrap()
-}
-
-fn output(command: &mut Command) -> Output {
-    let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    spawn(command).wait_with_output().unwrap()
-}
-
-/// Ends the process with the test.
-struct Tunnel(Child);
-
-impl Drop for Tunnel {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn tunnel(args: &[&str], addrs: [(&str, SocketAddr); 2], key: &str) -> Tunnel {
-    let mut command = Command::new(BIN);
-    command.arg("tunnel").args(args).args(["--key-file", key]);
-    command.args(["--timeout-secs", "2"]);
-    for (flag, addr) in addrs {
-        command.arg(flag).arg(addr.to_string());
-    }
-    Tunnel(spawn(command.stdout(Stdio::null())))
-}
-
-fn connect(listen: SocketAddr, peer: SocketAddr, key: &str) -> Tunnel {
-    tunnel(&["connect"], [("--listen", listen), ("--peer", peer)], key)
-}
-
-fn serve(bind: SocketAddr, forward: SocketAddr, key: &str) -> Tunnel {
-    tunnel(&["serve"], [("--bind", bind), ("--forward", forward)], key)
-}
-
-fn keygen(name: &str) -> String {
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    let _ = std::fs::remove_file(&path);
-    let out = output(Command::new(BIN).arg("keygen").arg(&path));
-    assert!(out.status.success(), "{out:?}");
-    path.into_os_string().into_string().unwrap()
-}
-
-/// An address for a process that is started later: below the ports that the
-/// system hands out, which might give it to another socket in the meantime.
-fn free_addr() -> SocketAddr {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let offset = std::process::id() * 97;
-    loop {
-        let port = 10_000 + (offset + NEXT.fetch_add(1, Ordering::Relaxed)) % 9_000;
-        let addr = SocketAddr::from(([127, 0, 0, 1], port as u16));
-        let _guard = STARTING.lock().unwrap();
-        if UdpSocket::bind(addr).is_ok() {
-            return addr;
-        }
-    }
-}
-
-/// A link to `dest` with a one-way delay of 10 ms that loses `percent` of the
-/// packets in each direction.  Its threads end with the test process.
-fn lossy_link(dest: SocketAddr, percent: u64) -> SocketAddr {
-    counting_link(dest, percent).0
-}
-
-/// Also counts the packets on their way to `dest`.
-fn counting_link(dest: SocketAddr, percent: u64) -> (SocketAddr, Arc<AtomicU32>) {
-    let count = Arc::new(AtomicU32::new(0));
-    let counter = count.clone();
-    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
-    let addr = socket.local_addr().unwrap();
-    let (tx, rx) = mpsc::channel::<(Instant, SocketAddr, Vec<u8>)>();
-    let output = socket.clone();
-    std::thread::spawn(move || {
-        for (at, to, raw) in rx {
-            std::thread::sleep(at.saturating_duration_since(Instant::now()));
-            let _ = output.send_to(&raw, to);
-        }
-    });
-    std::thread::spawn(move || {
-        let mut buf = [0; 65_536];
-        let mut client = None;
-        let mut rng = 1u64;
-        loop {
-            // Fails on some systems if nobody listens at `dest` yet.
-            let Ok((n, from)) = socket.recv_from(&mut buf) else {
-                continue;
-            };
-            if from != dest {
-                client = Some(from);
-                counter.fetch_add(1, Ordering::Relaxed);
-            }
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
-            if (rng >> 33) % 100 < percent {
-                continue;
-            }
-            let to = if from == dest { client } else { Some(dest) };
-            if let Some(to) = to {
-                let at = Instant::now() + Duration::from_millis(10);
-                let _ = tx.send((at, to, buf[..n].to_vec()));
-            }
-        }
-    });
-    (addr, count)
-}
-
-/// Answers each datagram with the port it came from, followed by the datagram.
-fn service() -> SocketAddr {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let addr = socket.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0; 65_536];
-        loop {
-            let Ok((n, from)) = socket.recv_from(&mut buf[2..]) else {
-                continue;
-            };
-            buf[..2].copy_from_slice(&from.port().to_be_bytes());
-            let _ = socket.send_to(&buf[..n + 2], from);
-        }
-    });
-    addr
-}
-
-fn program(tunnel: SocketAddr) -> UdpSocket {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket.connect(tunnel).unwrap();
-    socket
-}
-
-/// Send `datagram` until an answer to it comes, as the tunnel may not be there
-/// yet.  Returns the port that the service saw.
-fn ask(socket: &UdpSocket, datagram: &[u8], limit: Duration) -> Option<u16> {
-    let start = Instant::now();
-    let mut buf = [0; 65_536];
-    let pause = Duration::from_millis(200);
-    socket.set_read_timeout(Some(pause)).unwrap();
-    while start.elapsed() < limit {
-        let _ = socket.send(datagram);
-        match socket.recv(&mut buf) {
-            Ok(n) if &buf[2..n] == datagram => return Some(u16::from_be_bytes([buf[0], buf[1]])),
-            Ok(_) => {}
-            Err(_) => std::thread::sleep(Duration::from_millis(10)),
-        }
-    }
-    None
-}
+use common::*;
 
 /// 20 % loss each way would leave 64 % of the answers.
 #[test]
@@ -267,9 +111,23 @@ fn does_not_flood_the_link_with_repair() {
     // Only answers the first question, as the packets counted below include
     // those that acknowledge answers.
     let service = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let _serve = serve(far, service.local_addr().unwrap(), &key);
     let (link, packets) = counting_link(far, 60);
-    let _connect = connect(near, link, &key);
+    // At this loss, nothing may be heard for 2 s, and the tunnel sends nothing
+    // while it connects anew.
+    let patience = ["--timeout-secs", "10"];
+    let _serve = tunnel(
+        &[&["serve"][..], &patience].concat(),
+        [
+            ("--bind", far),
+            ("--forward", service.local_addr().unwrap()),
+        ],
+        &key,
+    );
+    let _connect = tunnel(
+        &[&["connect"][..], &patience].concat(),
+        [("--listen", near), ("--peer", link)],
+        &key,
+    );
     std::thread::spawn(move || {
         let mut buf = [0; 2000];
         let (n, from) = service.recv_from(&mut buf[2..]).unwrap();
@@ -284,6 +142,11 @@ fn does_not_flood_the_link_with_repair() {
     for _ in 0..N {
         socket.send(&[1; 200]).unwrap();
         std::thread::sleep(Duration::from_millis(2));
+    }
+    // The tunnel may be behind on a busy machine.
+    let start = Instant::now();
+    while packets.load(Ordering::Relaxed) - before < N && start.elapsed() < LIMIT {
+        std::thread::sleep(Duration::from_millis(10));
     }
     let sent = packets.load(Ordering::Relaxed) - before;
     assert!((N..N * 17 / 10).contains(&sent), "{sent} packets for {N}");

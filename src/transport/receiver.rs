@@ -120,8 +120,8 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
     async fn process_one(&mut self) -> TransportResult<()> {
         let deadline = self.deadline();
         let feedback = tokio::select! {
-            (raw, _src) = demux::recv(&mut self.link) => self.ingest(&raw),
-            res = self.channel.socket.recv_from(&mut self.rx_buf) => {
+            res = demux::recv(&mut self.link) => self.ingest(&res?.0),
+            res = self.channel.recv_from(&mut self.rx_buf) => {
                 let (n, src) = res?;
                 self.ingest_from_socket(n, src)
             }
@@ -351,11 +351,14 @@ impl<P: FeedbackPolicy + Unpin> futures_core::Stream for FecReceiver<P> {
                 return Poll::Ready(Some(Ok(sym)));
             }
 
-            let feedback = if let Poll::Ready((raw, _src)) = demux::poll_recv(&mut this.link, cx) {
-                this.ingest(&raw)
+            let feedback = if let Poll::Ready(res) = demux::poll_recv(&mut this.link, cx) {
+                match res {
+                    Ok((raw, _src)) => this.ingest(&raw),
+                    Err(e) => return Poll::Ready(Some(Err(TransportError::Io(e)))),
+                }
             } else {
                 let mut buf = ReadBuf::new(&mut this.rx_buf);
-                match this.channel.socket.poll_recv_from(cx, &mut buf) {
+                match this.channel.poll_recv_from(cx, &mut buf) {
                     Poll::Pending => {
                         ready!(this.poll_deadline(cx));
                         this.on_deadline()
