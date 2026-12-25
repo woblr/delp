@@ -276,7 +276,7 @@ impl HybridFecRate {
     /// Packets to send so that `needed` arrive with some certainty: the number
     /// expected to arrive exceeds `needed` by two standard deviations, taking
     /// losses as independent.
-    fn repair_size(needed: usize, loss: f64) -> usize {
+    pub(crate) fn repair_size(needed: usize, loss: f64) -> usize {
         let most = needed.saturating_mul(Self::MAX_REPAIR_FACTOR);
         (needed..most)
             .find(|&n| {

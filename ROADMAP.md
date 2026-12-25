@@ -6,13 +6,12 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 
 1. **Measure CI against `delp sim`.** Fail when residual loss in a few fixed scenarios gets worse. CI already sends a file through an emulated 10 Mbit/s bottleneck (`slow_link_is_not_flooded`).
 2. **Size the proactive rate by burst length as well as loss.** The receiver knows the burst lengths but feedback does not carry them, so this needs a place in the wire format or an estimate from the selective acknowledgments.
-3. **Repair the end of a stream in the async transport.** `HybridFecRate` sends repair along with source packets only. When the application stops sending, a lost tail stays lost unless it calls `send_coded`.
-4. **Congestion control for library users.** `delp send` has it (`delp-cli/src/pace.rs`), but the `CongestionControl` trait has no notion of time, so the async transport cannot use it. It also has not been tested for fairness against TCP or other flows, or on a real network.
-5. **GF(2⁴) over long distances.** Its Vandermonde coefficients repeat every 15 IDs, so symbols that far apart cannot be told apart by packets that cover both. GF(2⁸) avoids this by choosing which symbols share a packet; with 15 per packet that costs too much. Seeded random coefficients may be the answer here.
-6. **Session handshake, variable-length payloads.** Both ends must be configured identically today.
-7. **Packet authentication**, using an established crate.
-8. **AVX2 in CI, GFNI / AVX-512 kernels.**
-9. **C and WebAssembly bindings.**
+3. **Congestion control for library users.** `delp send` has it (`delp-cli/src/pace.rs`), but the `CongestionControl` trait has no notion of time, so the async transport cannot use it. It also has not been tested for fairness against TCP or other flows, or on a real network.
+4. **GF(2⁴) over long distances.** Its Vandermonde coefficients repeat every 15 IDs, so symbols that far apart cannot be told apart by packets that cover both. GF(2⁸) avoids this by choosing which symbols share a packet; with 15 per packet that costs too much. Seeded random coefficients may be the answer here.
+5. **Session handshake, variable-length payloads.** Both ends must be configured identically today.
+6. **Packet authentication**, using an established crate.
+7. **AVX2 in CI, GFNI / AVX-512 kernels.**
+8. **C and WebAssembly bindings.**
 
 ## Done
 
@@ -34,9 +33,25 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 
   Without a deadline there is nothing to gain in residual loss. `delp send` does without the allowance: at 30 % loss it cost 43 % more coded packets and made a 20 MB file no faster.
 - `SessionBuilder::build_adaptive`, for `HybridFecRate` and `LossAwareFeedbackPolicy` without assembling the encoder and decoder by hand. `build` keeps its constant rate: the adaptive one depends on the application processing feedback while it sends.
+- `FecSender::flush` repairs the end of a stream, and `FecReceiver` answers a coded packet within 10 ms even if the feedback policy stays silent. 1500 streams each with `build_adaptive`, one symbol per ms, over an emulated 25 ms one-way delay with the loss below in both directions (500 streams for "no repair"). "Loop" is `send_coded` every 20 ms until the window is empty, which was the only way before. Latency is from the last `send_source` to the delivery of the last symbol:
+
+  | Loss, burst, symbols | Incomplete, no repair | p99, loop | p99, `flush` | Packets, loop | Packets, `flush` |
+  |---|---|---|---|---|---|
+  | 0 %, –, 20 | 0 % | 28 ms | 26 ms | 24.1 | 22.3 |
+  | 2 %, 2, 20 | 17 % | 90 ms | 82 ms | 24.3 | 24.2 |
+  | 10 %, 1, 20 | 92 % | 91 ms | 78 ms | 26.5 | 27.1 |
+  | 10 %, 5, 20 | 34 % | 383 ms | 485 ms | 26.6 | 27.5 |
+  | 30 %, 3, 20 | 95 % | 514 ms | 373 ms | 33.4 | 40.1 |
+  | 2 %, 2, 200 | 18 % | 91 ms | 76 ms | 225.9 | 223.4 |
+  | 10 %, 1, 200 | 44 % | 58 ms | 70 ms | 251.1 | 249.7 |
+  | 10 %, 5, 200 | 37 % | 371 ms | 218 ms | 258.5 | 260.2 |
+  | 30 %, 3, 200 | 67 % | 436 ms | 260 ms | 335.9 | 337.2 |
+
+  Both completed every stream. A `flush` only starts sending at intervals after a round trip if no loss was reported, which saves packets on a clean link. That is probably also why it is slower for short streams with bursts of 5, but this was not tested separately.
 
 ## Tried or considered, not worth it for now
 
 - **Random (RLNC) coefficients.** Cauchy guarantees recovery of a full block and Vandermonde does not, but in `delp sim` their residual loss is the same to within 0.002 percentage points across eight scenarios. What limits recovery is the window and the redundancy, not the coefficients.
 - **Dropping the equations of symbols given up on by `max_wait`.** Coded packets still cover those symbols until the encoder hears about it. Without the old equations, the 0.37 % above becomes 1.87 %, and the 1.7 % becomes 3.9 %.
 - **Evicting symbols from the encoder's window by age,** so that no repair is spent on symbols past their deadline. With `max_wait` the receiver reports them as done, which removes them already: windows of 128, 256 and 512 symbols, one symbol per ms, all lose or delay 0.39 % at the same overhead.
+- **One probe per round trip with exponential back-off in `flush`,** as TCP does. A few answers lost in a row cost seconds: at 10 % loss in bursts of 5, the p99 latency of the last of 20 symbols was 1738 ms, against 400 ms for a coded packet every 20 ms.

@@ -473,6 +473,10 @@ where
     pub fn next_source_id(&self) -> u32 {
         self.window.next_id
     }
+    /// Loss rate the receiver reported last (0.0..=1.0).
+    pub fn loss_rate(&self) -> f64 {
+        self.loss_rate
+    }
     pub fn config(&self) -> &EncoderConfig {
         &self.config
     }
