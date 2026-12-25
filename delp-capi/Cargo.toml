@@ -2,7 +2,7 @@
 name         = "delp-capi"
 version      = "1.0.0"
 edition      = "2021"
-rust-version = "1.82"
+rust-version = "1.85"
 license      = "Apache-2.0"
 description  = "C interface to delp, a sliding-window erasure code for lossy networks."
 

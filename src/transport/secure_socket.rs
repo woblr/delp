@@ -12,7 +12,7 @@ use crate::config::EncoderConfig;
 use super::channel::Channel;
 use super::demux::Datagram;
 use super::handshake::{self, Envelope};
-use super::secure::{SharedKey, DATA_HEADER, OVERHEAD};
+use super::secure::{SharedKey, OVERHEAD};
 use super::TransportResult;
 
 /// A UDP socket connected to one peer that has the same key.  Datagrams are
@@ -27,6 +27,8 @@ pub struct SecureSocket {
     remote: SocketAddr,
     /// What arrived during the handshake.
     early: VecDeque<Datagram>,
+    /// Not the caller's, which may be too short for a late handshake packet.
+    rx_buf: Vec<u8>,
 }
 
 impl SecureSocket {
@@ -69,6 +71,7 @@ impl SecureSocket {
             channel,
             remote,
             early: early.into(),
+            rx_buf: vec![0; 65536],
         }
     }
 
@@ -86,53 +89,48 @@ impl SecureSocket {
         Ok(())
     }
 
-    /// Receive the next datagram from the peer and return its length.  Can be
-    /// cancelled at any time without losing anything.
-    ///
-    /// `buf` has to have room for [`Self::OVERHEAD`] bytes more than the datagram.
+    /// Receive the next datagram from the peer and return its length.  What does
+    /// not fit into `buf` is cut off.  Can be cancelled at any time without losing
+    /// anything.
     pub async fn recv(&mut self, buf: &mut [u8]) -> Result<usize> {
-        if let Some(n) = self.recv_early(buf) {
-            return Ok(n);
+        if let Some((raw, _)) = self.early.pop_front() {
+            return Ok(copy(&raw, buf));
         }
         loop {
-            let (n, from) = self.channel.socket.recv_from(buf).await?;
-            if let Some(n) = self.open(buf, n, from) {
-                return Ok(n);
+            let (n, from) = self.channel.socket.recv_from(&mut self.rx_buf).await?;
+            if let Some(raw) = self.open(n, from) {
+                return Ok(copy(raw, buf));
             }
         }
     }
 
-    /// Like [`Self::recv`], but fails with [`WouldBlock`](std::io::ErrorKind::WouldBlock) if nothing has
-    /// arrived.
+    /// Like [`Self::recv`], but fails with
+    /// [`WouldBlock`](std::io::ErrorKind::WouldBlock) if nothing has arrived.
     pub fn try_recv(&mut self, buf: &mut [u8]) -> Result<usize> {
-        if let Some(n) = self.recv_early(buf) {
-            return Ok(n);
+        if let Some((raw, _)) = self.early.pop_front() {
+            return Ok(copy(&raw, buf));
         }
         loop {
-            let (n, from) = self.channel.socket.try_recv_from(buf)?;
-            if let Some(n) = self.open(buf, n, from) {
-                return Ok(n);
+            let (n, from) = self.channel.socket.try_recv_from(&mut self.rx_buf)?;
+            if let Some(raw) = self.open(n, from) {
+                return Ok(copy(raw, buf));
             }
         }
     }
 
-    fn recv_early(&mut self, buf: &mut [u8]) -> Option<usize> {
-        let (raw, _) = self.early.pop_front()?;
-        // A longer one would be cut off by a socket as well.
-        let n = raw.len().min(buf.len());
-        buf[..n].copy_from_slice(&raw[..n]);
-        Some(n)
-    }
-
-    /// Decrypt the first `n` bytes of `buf` in place.
-    fn open(&self, buf: &mut [u8], n: usize, from: SocketAddr) -> Option<usize> {
+    /// Decrypt the first `n` bytes of `rx_buf`.
+    fn open(&mut self, n: usize, from: SocketAddr) -> Option<&[u8]> {
         if from != self.remote {
             return None;
         }
-        let len = self.channel.open(&mut buf[..n], from)?.len();
-        buf.copy_within(DATA_HEADER..DATA_HEADER + len, 0);
-        Some(len)
+        self.channel.open(&mut self.rx_buf[..n], from)
     }
+}
+
+fn copy(raw: &[u8], buf: &mut [u8]) -> usize {
+    let n = raw.len().min(buf.len());
+    buf[..n].copy_from_slice(&raw[..n]);
+    n
 }
 
 /// The handshake announces parameters of an encoder.  Here there is none, and

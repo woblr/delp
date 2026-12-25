@@ -5,11 +5,15 @@
 //! handshake: [0x10, 0, 7, 0x05][nonce: 24 bytes][ciphertext][tag: 16 bytes]
 //! ```
 //!
-//! The handshake packets carry the [`HelloPacket`], 16 random bytes ("salt") of
-//! the end that sends it and those it got from the other end.  Each direction of
-//! a session has a key of its own, derived with HKDF-SHA256 from the shared key
-//! and both salts, so a counter that starts at 0 never repeats under one key, and
-//! nothing recorded from an earlier session is accepted.
+//! The handshake packets carry the [`HelloPacket`], a fresh X25519 public key of
+//! the end that sends it and the one it got from the other end.  They are sealed
+//! with the shared key, which is what authenticates the public keys.
+//!
+//! Each direction of a session has a key of its own, derived with HKDF-SHA256 from
+//! the shared key, the X25519 secret and both public keys.  So a counter that
+//! starts at 0 never repeats under one key, nothing recorded from an earlier
+//! session is accepted, and the shared key alone does not decrypt a recording: that
+//! takes an [`Ephemeral`], which is gone once the handshake is over.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -19,14 +23,15 @@ use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit, OsRng, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Tag, XChaCha20Poly1305};
 use hkdf::Hkdf;
 use sha2::Sha256;
+use x25519_dalek::ReusableSecret;
 
 use crate::wire::HelloPacket;
 
-use super::handshake::{Hello, Salt};
+use super::handshake::{Hello, PublicKey};
 
 const DATA: [u8; 4] = [0x10, 0, 3, 0x04];
 const HELLO: [u8; 4] = [0x10, 0, 7, 0x05];
-pub(super) const DATA_HEADER: usize = 12;
+const DATA_HEADER: usize = 12;
 const HELLO_HEADER: usize = 28;
 const TAG: usize = 16;
 /// Bytes that sealing adds to a datagram.
@@ -43,29 +48,44 @@ pub(super) fn random<const N: usize>() -> [u8; N] {
     bytes
 }
 
-pub(super) fn random_salt() -> Salt {
-    random()
+/// Our secret of one handshake.  Overwritten when dropped.
+pub(super) struct Ephemeral(ReusableSecret);
+
+impl Ephemeral {
+    pub(super) fn new() -> Self {
+        Self(ReusableSecret::random())
+    }
+
+    pub(super) fn public(&self) -> PublicKey {
+        x25519_dalek::PublicKey::from(&self.0).to_bytes()
+    }
 }
 
 /// What the shared key is used for.
 #[derive(Clone)]
 pub(super) struct SharedKey {
-    derive: Hkdf<Sha256>,
+    /// Goes into the keys of each session.
+    data: [u8; 32],
     hello: XChaCha20Poly1305,
 }
 
 impl SharedKey {
     pub(super) fn new(key: &[u8; 32]) -> Self {
         let derive = Hkdf::new(None, key);
-        let hello = XChaCha20Poly1305::new(&expand(&derive, &[b"delp hello"]).into());
-        Self { derive, hello }
+        // Another name than in the version without X25519, whose handshake packets
+        // look the same from outside.
+        let hello = expand(&derive, &[b"delp hello x25519"]);
+        Self {
+            data: expand(&derive, &[b"delp data x25519"]),
+            hello: XChaCha20Poly1305::new(&hello.into()),
+        }
     }
 
     pub(super) fn seal_hello(&self, hello: &Hello) -> Vec<u8> {
         let nonce: [u8; 24] = random();
         let mut msg = hello.packet.serialise();
-        msg.extend_from_slice(&hello.salt);
-        msg.extend_from_slice(&hello.peer_salt);
+        msg.extend_from_slice(&hello.key);
+        msg.extend_from_slice(&hello.peer_key);
         let sealed = self
             .hello
             .encrypt(
@@ -90,26 +110,33 @@ impl SharedKey {
             aad: &HELLO,
         };
         let plain = self.hello.decrypt(&nonce.into(), payload).ok()?;
-        let (salts, _) = plain.get(HelloPacket::SIZE..)?.split_at_checked(32)?;
+        let (keys, _) = plain.get(HelloPacket::SIZE..)?.split_at_checked(64)?;
         Some(HelloPacket::parse(&plain).map(|packet| Hello {
             packet,
-            salt: salts[..16].try_into().unwrap(),
-            peer_salt: salts[16..].try_into().unwrap(),
+            key: keys[..32].try_into().unwrap(),
+            peer_key: keys[32..].try_into().unwrap(),
         }))
     }
 
-    /// The keys of the session between two ends with these salts.
-    pub(super) fn session(&self, ours: &Salt, theirs: &Salt) -> SessionKeys {
-        let cipher = |from: &Salt, to: &Salt| {
-            ChaCha20Poly1305::new(&expand(&self.derive, &[b"delp data", from, to]).into())
+    /// The keys of the session with the end that has this public key.  `None` if
+    /// that is one of the few for which everybody knows the X25519 secret.
+    pub(super) fn session(&self, ours: &Ephemeral, theirs: &PublicKey) -> Option<SessionKeys> {
+        let secret = ours.0.diffie_hellman(&(*theirs).into());
+        if !secret.was_contributory() {
+            return None;
+        }
+        let derive = Hkdf::new(Some(&self.data), secret.as_bytes());
+        let cipher = |from: &PublicKey, to: &PublicKey| {
+            ChaCha20Poly1305::new(&expand(&derive, &[b"delp data", from, to]).into())
         };
-        SessionKeys {
-            sealing: cipher(ours, theirs),
-            opening: cipher(theirs, ours),
+        let ours = ours.public();
+        Some(SessionKeys {
+            sealing: cipher(&ours, theirs),
+            opening: cipher(theirs, &ours),
             counter: AtomicU64::new(0),
             seen: Mutex::new(Seen::default()),
             rejected: AtomicU64::new(0),
-        }
+        })
     }
 }
 
@@ -224,8 +251,54 @@ mod tests {
 
     fn pair() -> (SessionKeys, SessionKeys) {
         let shared = SharedKey::new(&[7; 32]);
-        let (a, b) = (random_salt(), random_salt());
-        (shared.session(&a, &b), shared.session(&b, &a))
+        let (a, b) = (Ephemeral::new(), Ephemeral::new());
+        (
+            shared.session(&a, &b.public()).unwrap(),
+            shared.session(&b, &a.public()).unwrap(),
+        )
+    }
+
+    /// Neither the shared key with all that was sent, nor the X25519 secrets are
+    /// enough to read a session.
+    #[test]
+    fn keys_depend_on_both_secrets() {
+        let shared = SharedKey::new(&[7; 32]);
+        let (a, b) = (Ephemeral::new(), Ephemeral::new());
+        let sealed = shared.session(&a, &b.public()).unwrap().seal(b"packet");
+        let opens = |mut keys: SessionKeys| {
+            // The public keys are known, so only the secrets may matter.
+            let forwards = keys.open(&mut sealed.clone()).is_some();
+            std::mem::swap(&mut keys.sealing, &mut keys.opening);
+            forwards || keys.open(&mut sealed.clone()).is_some()
+        };
+        assert!(opens(shared.session(&b, &a.public()).unwrap()));
+
+        let other = SharedKey::new(&[8; 32]);
+        assert!(!opens(other.session(&b, &a.public()).unwrap()));
+
+        // As `session` would do it with a guess for the X25519 secret.
+        let with_secret = |secret: &[u8; 32]| {
+            let derive = Hkdf::new(Some(&shared.data), secret);
+            let info: [&[u8]; 3] = [b"delp data", &a.public(), &b.public()];
+            let mut keys = pair().0;
+            keys.opening = ChaCha20Poly1305::new(&expand(&derive, &info).into());
+            keys
+        };
+        let secret = a.0.diffie_hellman(&b.public().into()).to_bytes();
+        assert!(opens(with_secret(&secret)));
+        for guess in [[0; 32], [7; 32], shared.data, a.public(), b.public()] {
+            assert!(!opens(with_secret(&guess)));
+        }
+    }
+
+    #[test]
+    fn refuses_public_keys_that_give_no_secret() {
+        let shared = SharedKey::new(&[7; 32]);
+        let mut one = [0; 32];
+        one[0] = 1;
+        for bad in [[0; 32], one] {
+            assert!(shared.session(&Ephemeral::new(), &bad).is_none());
+        }
     }
 
     #[test]
@@ -291,8 +364,8 @@ mod tests {
                 field: crate::Field::Gf2_8,
                 confirmed: false,
             },
-            salt: random_salt(),
-            peer_salt: random_salt(),
+            key: random(),
+            peer_key: random(),
         };
         let raw = key.seal_hello(&hello);
         assert_eq!(key.open_hello(&raw).unwrap().unwrap(), hello);
