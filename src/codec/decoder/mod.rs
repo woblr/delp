@@ -301,6 +301,9 @@ impl<P: FeedbackPolicy> Decoder<P> {
     ///
     /// The feedback policy only runs when a packet arrives.  Use this to report
     /// at other times, such as when the sender has gone quiet.
+    ///
+    /// Its congestion control information is the number of packets received so
+    /// far, modulo 2³², in network byte order.
     pub fn feedback(&self) -> Vec<u8> {
         let next = self.buffer.next_delivery_id;
         let acked: Vec<u32> = self
@@ -310,14 +313,15 @@ impl<P: FeedbackPolicy> Decoder<P> {
             .collect();
         let nb_missing = self.count_missing();
 
-        FeedbackPacket::build(
+        let mut pkt = FeedbackPacket::build(
             next,
             nb_missing,
             self.matrix.row_count() as u32,
             self.loss.loss_rate(),
             &acked,
-        )
-        .serialise()
+        );
+        pkt.cci = (self.packets_received as u32).to_be_bytes().to_vec();
+        pkt.serialise()
     }
 
     fn count_missing(&self) -> u32 {
