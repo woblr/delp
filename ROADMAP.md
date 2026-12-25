@@ -5,7 +5,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 ## Next
 
 1. **Size the proactive rate by burst length as well as loss.** The receiver knows the burst lengths but feedback does not carry them, so this needs a place in the wire format or an estimate from the selective acknowledgments.
-2. **Fairness of the pacing.** `delp send` and `FecSender::pacing` have only been tested alone on emulated links, not next to TCP or other flows, nor on a real network. That has to come before turning pacing on by default.
+2. **Pacing on shared links.** Up to four paced flows share a link evenly in simulation; eight still overload some links and lose half or more of their packets. Next to a modelled TCP flow a paced one gets only 1–12 % of a link with a long queue. Real networks and real TCP are untested. All of that has to come before turning pacing on by default.
 3. **GF(2⁴) over long distances.** Its Vandermonde coefficients repeat every 15 IDs, so symbols that far apart cannot be told apart by packets that cover both. GF(2⁸) avoids this by choosing which symbols share a packet; with 15 per packet that costs too much. Seeded random coefficients may be the answer here.
 4. **Session handshake, variable-length payloads.** Both ends must be configured identically today.
 5. **Packet authentication**, using an established crate.
@@ -42,6 +42,14 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | same, queue 64, window 1024 | stalls | 3.2 s, 2 % |
   | 6000 packets/s, 50 ms RTT, queue 300, window 1024 | stalls | 3.4 s, 1 % |
   | 250 packets/s, 50 ms RTT, queue 32, window 128 | 3.5 s, 71 % | 3.5 s, 9 % |
+- Pacing that tells congestion from other loss by sending at half the speed for a moment. Before, a sender alone on a link with a short queue (6000 packets/s, 20 ms RTT, queue 60) lost half its packets for good once it had forgotten the round-trip time without a queue. Simulated for 60 s, packets dropped by the queue:
+
+  | Link | 1 flow | 2 flows | 4 flows |
+  |---|---|---|---|
+  | 6000/s, 20 ms, queue 60 | 50 % → 0 % | 51 % → 1 % | 72 % → 2 % |
+  | 1200/s, 50 ms, queue 16 | 1 % → 1 % | 2 % → 2 % | 58 % → 4 % |
+
+  Over a link with random loss a 3 s transfer takes 4–8 % longer.
 - `FecSender::flush` repairs the end of a stream, and `FecReceiver` answers a coded packet within 10 ms even if the feedback policy stays silent. 1500 streams each with `build_adaptive`, one symbol per ms, over an emulated 25 ms one-way delay with the loss below in both directions (500 streams for "no repair"). "Loop" is `send_coded` every 20 ms until the window is empty, which was the only way before. Latency is from the last `send_source` to the delivery of the last symbol:
 
   | Loss, burst, symbols | Incomplete, no repair | p99, loop | p99, `flush` | Packets, loop | Packets, `flush` |

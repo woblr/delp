@@ -5,9 +5,11 @@
 //! short the round trip can be, and keeps the sending rate near the former and
 //! the amount in flight near the product of both.
 //!
-//! Unlike BBR it takes a growing round-trip time as the only sign that the link
-//! is full.  Without a queue, packets that do not arrive were lost for other
-//! reasons, and slowing down would not save them.
+//! A growing round-trip time shows that the link is full.  Loss does not, but
+//! more loss than usual may: a short queue fills up and overflows with hardly
+//! any delay.  In that case the sender goes at half the speed for a moment.  If
+//! the loss stays, it has other reasons, and slowing down would not save
+//! anything.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -24,6 +26,12 @@ const QUEUE_GAIN: f64 = 0.85;
 /// The rate never drops below this many packets per round trip.
 const MIN_PER_ROUND_TRIP: f64 = 4.0;
 const MIN_RTT_LIFETIME: Duration = Duration::from_secs(10);
+/// Loss beyond the usual that calls for a [`Phase::Probe`].
+const EXCESS_LOSS: f64 = 0.1;
+/// Shortest time between two of them because of loss.
+const PROBE_PAUSE: Duration = Duration::from_secs(1);
+/// Packets it takes at least to tell how much gets lost.
+const PROBE_PACKETS: u64 = 20;
 /// Shortest time over which a delivery rate is measured.
 const MIN_INTERVAL: Duration = Duration::from_millis(5);
 /// Round trips to look at to tell a queue from single late reports.
@@ -42,6 +50,18 @@ enum Phase {
     Drain,
     Cruise {
         step: usize,
+    },
+    /// Send at half the rate at which packets arrived, to see how short the
+    /// round trip is and how much gets lost without congestion.
+    Probe {
+        /// Rate at which packets arrived before, per second.
+        delivery: f64,
+        /// Number of packets sent before.
+        sent: u64,
+        /// Set once the first packet since then was reported: the time, packets
+        /// delivered and packets due.
+        from: Option<(Instant, u32, u64)>,
+        min_rtt: Option<Duration>,
     },
 }
 
@@ -64,8 +84,13 @@ pub struct Pacer {
     /// Estimates of the bandwidth in packets per second, descending.
     /// The flag tells those measured while the link was full.
     rates: VecDeque<(Instant, f64, bool)>,
-    /// Fraction of packets lost while there is no queue.
+    /// Fraction of packets lost without congestion.
     random_loss: f64,
+    /// Fraction of packets lost lately.
+    recent_loss: f64,
+    /// Rate at which packets arrived lately, per second.
+    delivery: f64,
+    probed_at: Option<Instant>,
     /// Whether packets are waiting in a queue somewhere.
     queueing: bool,
     min_rtt: Option<(Instant, Duration)>,
@@ -89,6 +114,9 @@ impl Pacer {
             recent_rtts: VecDeque::new(),
             rates: VecDeque::new(),
             random_loss: 0.0,
+            recent_loss: 0.0,
+            delivery: 0.0,
+            probed_at: None,
             queueing: false,
             min_rtt: None,
             smoothed_rtt: None,
@@ -96,7 +124,7 @@ impl Pacer {
         }
     }
 
-    /// Shortest round trip in the last ten seconds.
+    /// Shortest round trip lately.
     pub fn min_rtt(&self) -> Option<Duration> {
         self.min_rtt.map(|(_, rtt)| rtt)
     }
@@ -128,7 +156,18 @@ impl Pacer {
             Phase::Drain => 1.0 / STARTUP_GAIN,
             Phase::Cruise { .. } if self.queueing => QUEUE_GAIN,
             Phase::Cruise { step } => CYCLE[step],
+            Phase::Probe { .. } => 0.5,
         }
+    }
+
+    /// Packets per second to send now.
+    fn rate(&self) -> Option<f64> {
+        let base = match self.phase {
+            Phase::Probe { delivery, .. } => delivery,
+            _ => self.bandwidth()?,
+        };
+        let least = MIN_PER_ROUND_TRIP / self.smoothed_rtt?.as_secs_f64().max(1e-3);
+        Some((base * self.gain()).max(least))
     }
 
     /// When the next packet may be sent.
@@ -138,10 +177,10 @@ impl Pacer {
 
     /// A packet is being sent.
     pub fn on_send(&mut self, now: Instant) {
-        let Some(bandwidth) = self.bandwidth() else {
+        let Some(rate) = self.rate() else {
             return;
         };
-        let gap = Duration::from_secs_f64((1.0 / (bandwidth * self.gain())).min(0.1));
+        let gap = Duration::from_secs_f64((1.0 / rate).min(0.1));
         let earliest = now.checked_sub(CATCH_UP).unwrap_or(now);
         self.next_send = self.next_send.max(earliest) + gap;
     }
@@ -161,27 +200,41 @@ impl Pacer {
         sent: u64,
     ) {
         if let Some(rtt) = rtt {
-            if self
-                .min_rtt
-                .is_none_or(|(at, min)| rtt <= min || now - at > MIN_RTT_LIFETIME)
-            {
-                self.min_rtt = Some((now, rtt));
-            }
+            self.min_rtt = Some(match self.min_rtt {
+                Some((at, min)) if rtt > min + min / 8 => (at, min),
+                // Close enough to show that it is still true.
+                Some((_, min)) => (now, min.min(rtt)),
+                None => (now, rtt),
+            });
             self.recent_rtts.push_back(rtt);
             if self.recent_rtts.len() > RTT_SAMPLES {
                 self.recent_rtts.pop_front();
             }
             self.smoothed_rtt = Some(self.smoothed_rtt.map_or(rtt, |s| (s * 7 + rtt) / 8));
         }
-        let Some(min_rtt) = self.min_rtt() else {
+        let Some((min_rtt_at, min_rtt)) = self.min_rtt else {
             return;
         };
 
+        if let Phase::Probe { .. } = self.phase {
+            self.probe(now, delivered, rtt, due);
+            return;
+        }
         self.measure(now, delivered, due, min_rtt);
 
         let round_over = now - self.phase_since >= min_rtt;
         let bandwidth = self.bandwidth().unwrap_or(0.0);
+        let excess_loss = self.recent_loss > self.random_loss + EXCESS_LOSS
+            && self.probed_at.is_none_or(|at| now - at >= PROBE_PAUSE);
         let next = match self.phase {
+            Phase::Cruise { .. } if excess_loss || now - min_rtt_at > MIN_RTT_LIFETIME => {
+                Phase::Probe {
+                    delivery: self.delivery,
+                    sent,
+                    from: None,
+                    min_rtt: None,
+                }
+            }
             Phase::Startup { best, stalled } if round_over => {
                 if bandwidth >= best * 1.25 {
                     Phase::Startup {
@@ -208,6 +261,57 @@ impl Pacer {
             _ => return,
         };
         self.phase = next;
+        self.phase_since = now;
+    }
+
+    /// Handle feedback during a [`Phase::Probe`].
+    fn probe(&mut self, now: Instant, delivered: u32, rtt: Option<Duration>, due: u64) {
+        let Phase::Probe {
+            delivery,
+            sent,
+            from,
+            min_rtt,
+        } = &mut self.phase
+        else {
+            return;
+        };
+        if due <= *sent {
+            return;
+        }
+        let &mut (since, delivered_before, due_before) = from.get_or_insert((now, delivered, due));
+        if let Some(rtt) = rtt {
+            *min_rtt = Some(min_rtt.map_or(rtt, |min| min.min(rtt)));
+        }
+        let (Some(min_rtt), Some(smoothed)) = (*min_rtt, self.smoothed_rtt) else {
+            return;
+        };
+        let due = due - due_before;
+        if now - since < smoothed.max(4 * MIN_INTERVAL) || due < PROBE_PACKETS {
+            return;
+        }
+        let delivery = *delivery;
+        let delivered = f64::from(delivered.wrapping_sub(delivered_before));
+        let loss = (1.0 - delivered / due as f64).clamp(0.0, 0.9);
+        if self.recent_loss > loss + EXCESS_LOSS {
+            // Sending less lost less: the link took no more than what arrived.
+            self.rates.clear();
+            self.rates.push_back((now, delivery / (1.0 - loss), true));
+        }
+        self.random_loss = loss;
+        self.recent_loss = loss;
+        self.min_rtt = Some(match self.min_rtt {
+            Some((at, old)) if min_rtt > old && now - at <= MIN_RTT_LIFETIME => (at, old),
+            // Others may be keeping the queue full.  Do not forget too soon how
+            // short the round trip is without it.
+            Some((_, old)) if min_rtt > old && loss > EXCESS_LOSS => {
+                (now, old + (min_rtt - old) / 4)
+            }
+            _ => (now, min_rtt),
+        });
+        self.recent_rtts.clear();
+        self.progress.clear();
+        self.probed_at = Some(now);
+        self.phase = Phase::Cruise { step: 2 };
         self.phase_since = now;
     }
 
@@ -244,10 +348,15 @@ impl Pacer {
             return;
         }
         let ratio = f64::from(delivered) / ((due - due_before) as f64).max(1.0);
-        if !queueing && matches!(self.phase, Phase::Cruise { .. }) {
-            self.random_loss += ((1.0 - ratio).clamp(0.0, 0.9) - self.random_loss) / 16.0;
+        let loss = (1.0 - ratio).clamp(0.0, 0.9);
+        self.delivery = f64::from(delivered) / (now - since).as_secs_f64();
+        let cruising = matches!(self.phase, Phase::Cruise { .. });
+        if cruising {
+            self.recent_loss += (loss - self.recent_loss) / 16.0;
+            // It may only rise after a probe, or congestion would pass for it.
+            self.random_loss = self.random_loss.min(self.recent_loss);
         }
-        let count = if queueing {
+        let count = if queueing || cruising && loss > self.random_loss + EXCESS_LOSS {
             f64::from(delivered) / (1.0 - self.random_loss)
         } else {
             // The link took everything.  Do not trust that without limit: a
@@ -353,6 +462,238 @@ mod tests {
             let (max_dropped, max_queue) = if loss > 0.3 { (0.1, 0.75) } else { (0.05, 0.5) };
             assert!(dropped < max_dropped, "{case}");
             assert!(waited.as_secs_f64() * rate < queue * max_queue, "{case}");
+        }
+    }
+
+    /// A flow in [`share`].
+    enum Flow {
+        Paced(Box<Pacer>),
+        /// A model of TCP: a window that grows until a packet is lost.
+        Tcp {
+            cubic: bool,
+            cwnd: f64,
+            slow_start: bool,
+            max: f64,
+            reduced_at: Instant,
+            /// Losses up to this packet belong to the same event.
+            recover: u64,
+        },
+    }
+
+    struct State {
+        flow: Flow,
+        start: Instant,
+        sent: u64,
+        settled: u64,
+        received: u32,
+        delivered: u32,
+        last_send: Instant,
+    }
+
+    struct Share {
+        /// Fraction of the link each flow used.
+        used: Vec<f64>,
+        dropped: f64,
+        queue: f64,
+    }
+
+    /// Flows that share one queue, in virtual time.  `kinds` has a kind and a
+    /// start in seconds for each.  Measured over the last two thirds.
+    fn share(rate: f64, rtt_ms: u64, queue: f64, secs: u64, kinds: &[(char, u64)]) -> Share {
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(rtt_ms);
+        let mut flows: Vec<State> = kinds
+            .iter()
+            .map(|&(kind, at)| {
+                let start = t0 + Duration::from_secs(at);
+                State {
+                    flow: match kind {
+                        'p' => Flow::Paced(Box::new(Pacer::new(start, Duration::from_millis(5)))),
+                        _ => Flow::Tcp {
+                            cubic: kind == 'c',
+                            cwnd: 10.0,
+                            slow_start: true,
+                            max: 0.0,
+                            reduced_at: start,
+                            recover: 0,
+                        },
+                    },
+                    start,
+                    sent: 0,
+                    settled: 0,
+                    received: 0,
+                    delivered: 0,
+                    last_send: start,
+                }
+            })
+            .collect();
+        // (time the sender hears of it, sent at, flow, number, lost)
+        let mut events: VecDeque<(Instant, Instant, usize, u64, bool)> = VecDeque::new();
+        let mut free_at = t0;
+        let (mut offered, mut dropped, mut waited) = (0u32, 0u32, 0.0);
+        let from = t0 + Duration::from_secs(secs) / 3;
+        let end = t0 + Duration::from_secs(secs);
+        let mut now = t0;
+        while now < end {
+            now += Duration::from_micros(100);
+            while events.front().is_some_and(|e| e.0 <= now) {
+                let (_, sent_at, i, nr, lost) = events.pop_front().unwrap();
+                let f = &mut flows[i];
+                let took = now - sent_at;
+                f.received += u32::from(!lost);
+                f.delivered += u32::from(!lost && now >= from);
+                match &mut f.flow {
+                    Flow::Paced(p) => {
+                        if !lost && f.received % 4 == 0 {
+                            f.settled = nr;
+                            p.on_feedback(now, f.received, Some(took), nr, f.sent);
+                        }
+                    }
+                    Flow::Tcp {
+                        cubic,
+                        cwnd,
+                        slow_start,
+                        max,
+                        reduced_at,
+                        recover,
+                    } => {
+                        f.settled = nr;
+                        if lost {
+                            if nr > *recover {
+                                *recover = f.sent;
+                                *slow_start = false;
+                                *max = *cwnd;
+                                *cwnd = (*cwnd * if *cubic { 0.7 } else { 0.5 }).max(2.0);
+                                *reduced_at = now;
+                            }
+                        } else if *slow_start {
+                            *cwnd += 1.0;
+                        } else if *cubic {
+                            let t = (now - *reduced_at).as_secs_f64();
+                            let k = (*max * 0.3 / 0.4).cbrt();
+                            let target = 0.4 * (t + took.as_secs_f64() - k).powi(3) + *max;
+                            // No slower than Reno would be.
+                            let reno = *max * 0.7 + 0.53 * t / took.as_secs_f64();
+                            let target = target.max(reno).min(*cwnd * 1.5);
+                            *cwnd += ((target - *cwnd) / *cwnd).max(0.01 / *cwnd);
+                        } else {
+                            *cwnd += 1.0 / *cwnd;
+                        }
+                    }
+                }
+            }
+            // Take turns, so that no flow always finds the free place first.
+            for turn in 0..flows.len() {
+                let i = (turn + (now - t0).as_micros() as usize / 100) % flows.len();
+                let f = &mut flows[i];
+                if now < f.start {
+                    continue;
+                }
+                loop {
+                    let in_flight = (f.sent - f.settled) as f64;
+                    match &mut f.flow {
+                        Flow::Paced(p) => {
+                            if in_flight >= p.max_in_flight() {
+                                let wait = p
+                                    .smoothed_rtt()
+                                    .map_or(100, |rtt| 2 * rtt.as_millis() as u64 + 20);
+                                if now < f.last_send + Duration::from_millis(wait) {
+                                    break;
+                                }
+                                f.settled = f.sent;
+                            }
+                            if p.next_send() > now {
+                                break;
+                            }
+                            p.on_send(now);
+                            f.last_send = now;
+                        }
+                        Flow::Tcp { cwnd, .. } => {
+                            if in_flight >= *cwnd {
+                                break;
+                            }
+                        }
+                    }
+                    f.sent += 1;
+                    let wait = free_at.saturating_duration_since(now);
+                    let lost = wait.as_secs_f64() * rate >= queue;
+                    if now >= from {
+                        offered += 1;
+                        dropped += u32::from(lost);
+                        waited += wait.as_secs_f64() * rate;
+                    }
+                    if !lost {
+                        free_at = free_at.max(now) + Duration::from_secs_f64(1.0 / rate);
+                    }
+                    events.push_back((free_at + rtt, now, i, f.sent, lost));
+                }
+            }
+        }
+        let measured = (end - from).as_secs_f64();
+        Share {
+            used: flows
+                .iter()
+                .map(|f| f64::from(f.delivered) / (rate * measured))
+                .collect(),
+            dropped: f64::from(dropped) / f64::from(offered.max(1)),
+            queue: waited / f64::from(offered.max(1)),
+        }
+    }
+
+    const LINKS: [(f64, u64, f64); 5] = [
+        (1200.0, 50, 16.0),
+        (1200.0, 50, 64.0),
+        (1200.0, 50, 250.0),
+        (6000.0, 50, 300.0),
+        // So short a queue that its delay hardly shows.
+        (6000.0, 20, 60.0),
+    ];
+
+    /// Sends for longer than a round-trip time is remembered.
+    #[test]
+    fn shares_a_link_evenly_with_its_own_kind() {
+        let together = [('p', 0); 4];
+        let one_by_one = [('p', 0), ('p', 3), ('p', 6), ('p', 9)];
+        for (rate, rtt, queue) in LINKS {
+            for flows in [&together[..1], &together[..2], &together, &one_by_one] {
+                let r = share(rate, rtt, queue, 60, flows);
+                let case = format!(
+                    "{rate}/s {rtt}ms q={queue}: {:.2?} dropped {:.3} queue {:.0}",
+                    r.used, r.dropped, r.queue
+                );
+                println!("{case}");
+                let even = 1.0 / flows.len() as f64;
+                assert!(r.used.iter().all(|&u| u > even * 0.7), "{case}");
+                assert!(r.used.iter().sum::<f64>() > 0.9, "{case}");
+                assert!(r.dropped < 0.05, "{case}");
+            }
+        }
+    }
+
+    /// It may get less than its share next to TCP, which fills the queue, but
+    /// must not take the link away from it.
+    #[test]
+    fn leaves_room_for_tcp() {
+        for (rate, rtt, queue) in LINKS {
+            for flows in [
+                [('r', 0), ('p', 5)],
+                [('p', 0), ('r', 5)],
+                [('c', 0), ('p', 5)],
+                [('p', 0), ('c', 5)],
+            ] {
+                let r = share(rate, rtt, queue, 60, &flows);
+                let tcp = usize::from(flows[0].0 == 'p');
+                let case = format!(
+                    "{rate}/s {rtt}ms q={queue}: {} got {:.2}, paced {:.2}, dropped {:.3}",
+                    if flows[tcp].0 == 'c' { "CUBIC" } else { "Reno" },
+                    r.used[tcp],
+                    r.used[1 - tcp],
+                    r.dropped
+                );
+                println!("{case}");
+                assert!(r.used[tcp] > 0.12, "{case}");
+                assert!(r.dropped < 0.05, "{case}");
+            }
         }
     }
 }
