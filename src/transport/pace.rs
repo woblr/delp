@@ -23,8 +23,9 @@ const CYCLE: [f64; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
 const MIN_IN_FLIGHT: f64 = 32.0;
 /// Gain while packets are queueing, to let the queue drain.
 const QUEUE_GAIN: f64 = 0.85;
-/// The rate never drops below this many packets per round trip.
-const MIN_PER_ROUND_TRIP: f64 = 4.0;
+/// The rate never drops below this many packets per round trip.  More would be
+/// too much for a slow link with several senders.
+const MIN_PER_ROUND_TRIP: f64 = 2.0;
 const MIN_RTT_LIFETIME: Duration = Duration::from_secs(10);
 /// Loss beyond the usual that calls for a [`Phase::Probe`].
 const EXCESS_LOSS: f64 = 0.1;
@@ -667,6 +668,22 @@ mod tests {
                 assert!(r.used.iter().sum::<f64>() > 0.9, "{case}");
                 assert!(r.dropped < 0.05, "{case}");
             }
+        }
+    }
+
+    /// Each of them has only two to four packets on the way at a time.
+    #[test]
+    fn several_senders_do_not_flood_a_slow_link() {
+        for (rate, rtt, queue) in [(1000.0, 17, 12.0), (1300.0, 8, 41.0), (1000.0, 20, 49.0)] {
+            let flows: Vec<_> = (0..5).map(|i| ('p', i)).collect();
+            let r = share(rate, rtt, queue, 60, &flows);
+            let case = format!(
+                "{rate}/s {rtt}ms q={queue}: {:.2?} dropped {:.3}",
+                r.used, r.dropped
+            );
+            println!("{case}");
+            assert!(r.dropped < 0.15, "{case}");
+            assert!(r.used.iter().sum::<f64>() > 0.9, "{case}");
         }
     }
 
