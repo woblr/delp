@@ -82,6 +82,8 @@ Most useful flags:
     delp sim --loss 0.1 --burst 5 --hybrid 1.5 --feedback-every 32 --feedback-busy 4 --window 128
     delp sim --loss 0.1 --burst 5 --fec 1:4 --window 128 --max-wait-ms 125 --playout-ms 150
 
+`--unordered` delivers each symbol as soon as it is there instead of in order.
+
 `--field gf16` simulates GF(2⁴) instead of GF(2⁸).
 
 `--playout-ms` also reports the symbols that were lost or came later than that, which is what a player with a fixed delay cares about.
@@ -106,6 +108,7 @@ Library:
 - Pluggable strategy traits for window eviction, congestion control, FEC rate, and feedback scheduling.
 - Late recovery: a symbol that has left the sender's window is given up only when the equations already received can no longer yield it. `DecoderConfig::late_recovery` turns this off for applications that prefer a gap over a delay.
 - Deadline-aware delivery: `DecoderConfig::max_wait` limits how long a symbol that has arrived is held back by a missing one, for real-time media with a fixed playout delay. `FecReceiver` keeps the time by itself; a `Decoder` used directly is told the time by the caller.
+- Unordered delivery: with `DecoderConfig::unordered` or `SessionBuilder::unordered`, each symbol or message is delivered as soon as it is there, so a lost one delays only itself. For datagrams, games and other data whose parts are useful on their own. The sender and the packets are the same as with ordered delivery, which is the default.
 - `HybridFecRate`: redundancy sized by the measured loss, plus repair for what the receiver reports missing, with an allowance for repair packets that get lost too. Use it with a window that covers more than one round trip.
 - `LossAwareFeedbackPolicy`: feedback as soon as symbols go missing and often until they are recovered, rarely otherwise. `SessionBuilder::build_adaptive` sets up an async session with both.
 - `FecSender::flush`: repairs the end of a stream, which no further packets would, until the receiver has acknowledged everything or a time limit passes. Closing a `SinkSender` does the same.
@@ -192,6 +195,7 @@ Encoding is dominated by the SIMD multiply-accumulate and scales with the window
 - Async UDP transport on loopback, including full-duplex sessions and backpressure.
 - Property tests over random loss patterns and SIMD kernels (proptest).
 - Hostile input: random and mutated datagrams, and loss combined with reordering and duplication.
+- Unordered delivery against ordered delivery of the same packets, and messages completed in every possible order.
 - Regression tests for bugs fixed so far.
 - Stress tests with random, bursty, and head-of-stream loss patterns.
 - A 1 200-packet Cauchy session that crosses the per-cycle boundary.

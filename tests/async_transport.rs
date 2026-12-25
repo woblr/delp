@@ -467,6 +467,47 @@ mod tests {
         }
     }
 
+    /// Without order, what has arrived does not wait for symbol 1: not as symbols
+    /// and not as messages, of which one needs symbols 3 and 4.
+    #[tokio::test]
+    async fn unordered_does_not_wait_for_a_lost_symbol() {
+        use delp::message;
+        use delp::wire::SourcePacket;
+
+        const SYM: usize = 64;
+        let long = [7u8; 100];
+        let mut symbols = Vec::new();
+        for text in [&b"zero"[..], b"one", b"two", &long] {
+            symbols.extend(message::split(text, SYM).unwrap());
+        }
+        assert_eq!(symbols.len(), 5);
+
+        for as_messages in [false, true] {
+            let (tx_sock, rx_sock, tx_addr, rx_addr) = loopback_pair().await;
+            let cfg = DecoderConfig::builder(SYM).unordered(true).build().unwrap();
+            let decoder = Decoder::new(cfg, ConstantFeedbackPolicy::new(4));
+            let mut receiver = FecReceiver::new(decoder, rx_sock, tx_addr).max_message_len(100);
+            for id in [0, 2, 3, 4, 1] {
+                let raw = SourcePacket::serialise(id, &symbols[id as usize], &[], None);
+                if id == 1 {
+                    // Only once the others have been delivered.
+                    assert_eq!(receiver.decoder().next_delivery_id(), 1);
+                }
+                tx_sock.send_to(&raw, rx_addr).await.unwrap();
+                let limit = Duration::from_secs(5);
+                if !as_messages {
+                    let got = timeout(limit, receiver.recv_source()).await;
+                    assert_eq!(got.unwrap().unwrap(), (id, symbols[id as usize].clone()));
+                } else if id != 3 {
+                    let expected = [&b"zero"[..], b"one", b"two", b"", &long][id as usize];
+                    let got = timeout(limit, receiver.recv_message()).await;
+                    assert_eq!(got.unwrap().unwrap(), expected);
+                }
+            }
+            assert_eq!(receiver.decoder().next_delivery_id(), 5);
+        }
+    }
+
     /// Junk and wrongly sized packets are counted, not returned as errors.
     #[tokio::test]
     async fn bad_datagrams_do_not_end_the_session() {

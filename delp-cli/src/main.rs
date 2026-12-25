@@ -187,6 +187,9 @@ enum Command {
         /// this many milliseconds (default: wait as long as they are recoverable).
         #[arg(long, value_name = "MS")]
         max_wait_ms: Option<f64>,
+        /// Deliver each symbol as soon as it is there instead of in order.
+        #[arg(long)]
+        unordered: bool,
         /// Also report the symbols not delivered within this many milliseconds
         /// of being submitted, as a player with that much delay would see it.
         #[arg(long, value_name = "MS")]
@@ -302,6 +305,7 @@ async fn main() -> anyhow::Result<()> {
             delay_ms,
             jitter_ms,
             max_wait_ms,
+            unordered,
             playout_ms,
             seed,
             strategy,
@@ -326,6 +330,7 @@ async fn main() -> anyhow::Result<()> {
                 delay_us: us(delay_ms),
                 jitter_us: us(jitter_ms),
                 max_wait_us: max_wait_ms.map(us),
+                unordered,
                 seed,
             };
             let strategies = strategy.map_or(Strategy::value_variants().to_vec(), |s| vec![s]);

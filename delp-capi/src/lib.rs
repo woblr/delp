@@ -109,6 +109,7 @@ pub struct delp_config {
     pub pacing: c_int,
     pub max_wait_us: u64,
     pub max_message_len: usize,
+    pub unordered: c_int,
 }
 
 impl delp_config {
@@ -135,6 +136,7 @@ pub unsafe extern "C" fn delp_config_init(config: *mut delp_config) {
             pacing: 0,
             max_wait_us: 0,
             max_message_len: Reassembler::DEFAULT_MAX_LEN,
+            unordered: 0,
         };
         // SAFETY: valid, but maybe not initialised yet.
         unsafe { config.write(defaults) };
@@ -506,7 +508,8 @@ impl delp_decoder {
     fn new(config: &delp_config) -> Result<Self, c_int> {
         let mut codec_config = DecoderConfig::builder(config.symbol_size)
             .field(config.field()?)
-            .max_matrix_rows(config.window.clamp(512, delp::config::MAX_WINDOW));
+            .max_matrix_rows(config.window.clamp(512, delp::config::MAX_WINDOW))
+            .unordered(config.unordered != 0);
         if config.max_wait_us != 0 {
             codec_config = codec_config.max_wait(Duration::from_micros(config.max_wait_us));
         }
@@ -514,7 +517,11 @@ impl delp_decoder {
         Ok(Self {
             codec: Decoder::new(codec_config, LossAwareFeedbackPolicy::default()),
             ready: VecDeque::new(),
-            messages: Reassembler::new(config.max_message_len),
+            messages: if config.unordered != 0 {
+                Reassembler::unordered(config.max_message_len)
+            } else {
+                Reassembler::new(config.max_message_len)
+            },
             feedback: VecDeque::new(),
             current: Bytes::new(),
             report_at: None,
@@ -669,7 +676,11 @@ pub unsafe extern "C" fn delp_decoder_poll_message(
         // SAFETY: the caller passes NULL or valid pointers.
         let decoder = unsafe { decoder.as_mut() }?;
         decoder.current = loop {
-            let (id, symbol) = decoder.ready.pop_front()?;
+            let Some((id, symbol)) = decoder.ready.pop_front() else {
+                let next = decoder.codec.next_delivery_id();
+                decoder.messages.settle(next);
+                return None;
+            };
             if let Some(message) = decoder.messages.push(id, &symbol) {
                 break message;
             }

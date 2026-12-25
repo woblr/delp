@@ -73,6 +73,10 @@ export interface DecoderOptions extends CommonOptions {
   maxWait?: number;
   /** Longest message to accept, in bytes (default: 16 MiB). */
   maxMessageLength?: number;
+  /** Whether to deliver each message or symbol as soon as it is there, even if
+   * earlier ones are missing (default: false).  With `maxWait`, missing ones are
+   * given up on that long after a later one has arrived. */
+  unordered?: boolean;
 }
 
 export interface Encoder {
@@ -118,11 +122,12 @@ export interface Decoder {
   /** Get the next packet to send back to the sender, or null.  Call this until it
    * returns null after `receive()` and `timeout()`. */
   pollFeedback(): Uint8Array | null;
-  /** Get the next message, or null.  Messages come in order; those that could not
-   * be recovered or are too long are left out. */
+  /** Get the next message, or null.  Messages come in order unless `unordered` is
+   * set; those that could not be recovered or are too long are left out. */
   pollMessage(): Uint8Array | null;
   /** Get the next symbol, or null, if the sender uses `sendSymbol()`.  They are
-   * numbered from 0; a jump means that those in between could not be recovered. */
+   * numbered from 0; a jump means that those in between could not be recovered,
+   * or with `unordered` that they may still come. */
   pollSymbol(): { id: number; data: Uint8Array } | null;
   /** Symbols given up on so far. */
   readonly symbolsLost: number;

@@ -44,4 +44,5 @@ const _: () = {
     assert!(offset_of!(delp_config, pacing) == 28);
     assert!(offset_of!(delp_config, max_wait_us) == 32);
     assert!(offset_of!(delp_config, max_message_len) == 40);
+    assert!(offset_of!(delp_config, unordered) == 44);
 };

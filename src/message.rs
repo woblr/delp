@@ -13,7 +13,7 @@
 //! `FecSender::send_message` and `FecReceiver::recv_message` use this by
 //! themselves.
 
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, vec::Vec};
 
 use bytes::Bytes;
 
@@ -57,6 +57,32 @@ pub fn split(message: &[u8], symbol_size: usize) -> Result<impl Iterator<Item = 
     }))
 }
 
+fn head(symbol: &Bytes) -> u16 {
+    match symbol.get(..OVERHEAD) {
+        Some(head) => u16::from_be_bytes([head[0], head[1]]),
+        None => 0,
+    }
+}
+
+/// The first symbol with `flag` in `symbols`, whose IDs start at `id`.  `None` if
+/// one before it is missing (they differ by `step`, modulo 2³²) or was used
+/// already.
+fn run_end<'a>(
+    symbols: impl Iterator<Item = (&'a SourceSymbolId, &'a Option<Bytes>)>,
+    mut id: SourceSymbolId,
+    step: u32,
+    flag: u16,
+) -> Option<SourceSymbolId> {
+    for (&key, symbol) in symbols {
+        let symbol = symbol.as_ref().filter(|_| key == id)?;
+        if head(symbol) & flag != 0 {
+            return Some(id);
+        }
+        id = id.wrapping_add(step);
+    }
+    None
+}
+
 /// Puts messages together from the symbols a decoder delivers.
 #[derive(Debug)]
 pub struct Reassembler {
@@ -64,6 +90,17 @@ pub struct Reassembler {
     partial: Option<(Vec<u8>, SourceSymbolId)>,
     max_len: usize,
     dropped: u64,
+    /// Only if symbols come in any order.
+    ahead: Option<Ahead>,
+}
+
+/// Symbols that arrived before an earlier one.
+#[derive(Debug, Default)]
+struct Ahead {
+    /// The first symbol that is still missing.
+    next: SourceSymbolId,
+    /// Later ones.  `None` if the message they belong to is complete.
+    symbols: BTreeMap<SourceSymbolId, Option<Bytes>>,
 }
 
 impl Default for Reassembler {
@@ -82,17 +119,99 @@ impl Reassembler {
             partial: None,
             max_len,
             dropped: 0,
+            ahead: None,
+        }
+    }
+
+    /// For a decoder with
+    /// [`unordered`](crate::config::DecoderConfigBuilder::unordered) delivery:
+    /// return each message as soon as all of its symbols are there, whatever is
+    /// missing before it.
+    ///
+    /// Call [`Self::settle`] too, or symbols that are lost for good make this
+    /// keep all that follow.
+    pub fn unordered(max_len: usize) -> Self {
+        Self {
+            ahead: Some(Ahead::default()),
+            ..Self::new(max_len)
         }
     }
 
     /// Take the next symbol, in the order in which the decoder delivers them.
     /// Returns the message if it completes one.
     pub fn push(&mut self, id: SourceSymbolId, symbol: &Bytes) -> Option<Bytes> {
-        let partial = self.partial.take();
-        let head = match symbol.get(..OVERHEAD) {
-            Some(head) => u16::from_be_bytes([head[0], head[1]]),
-            None => 0,
+        let Some(ahead) = &mut self.ahead else {
+            return self.append(id, symbol);
         };
+        if id < ahead.next {
+            return None;
+        }
+        ahead.symbols.entry(id).or_insert(Some(symbol.clone()));
+        let early = self.complete_ahead(id);
+        // At most one of them is a message: it has to contain this symbol.
+        let in_order = self.advance();
+        early.or(in_order)
+    }
+
+    /// With [`Self::unordered`]: no symbol before `next` will come any more.
+    /// Give up on the messages that need one.
+    ///
+    /// `next` is the decoder's
+    /// [`next_delivery_id`](crate::codec::Decoder::next_delivery_id), once
+    /// everything it has delivered was passed to [`Self::push`].
+    pub fn settle(&mut self, next: SourceSymbolId) {
+        while let Some(ahead) = self.ahead.as_mut().filter(|ahead| ahead.next < next) {
+            let first = ahead.symbols.first_key_value();
+            ahead.next = first.map_or(next, |(&id, _)| id.min(next));
+            // The rest of it is lost.
+            self.dropped += u64::from(self.partial.take().is_some());
+            // Whatever is complete has been returned already.
+            self.advance();
+        }
+    }
+
+    /// Return the message that symbol `id` belongs to, if all of it is there and
+    /// no symbol before it is needed.
+    fn complete_ahead(&mut self, id: SourceSymbolId) -> Option<Bytes> {
+        let symbols = &mut self.ahead.as_mut()?.symbols;
+        // Forwards first: new symbols mostly arrive in order, so for all but the
+        // last of a message this ends at once.
+        let last = run_end(symbols.range(id..), id, 1, LAST)?;
+        let first = run_end(symbols.range(..=id).rev(), id, u32::MAX, FIRST)?;
+
+        let mut message = Self::new(self.max_len);
+        let mut complete = None;
+        for (&id, symbol) in symbols.range_mut(first..=last) {
+            complete = message.append(id, &symbol.take()?);
+        }
+        self.dropped += message.dropped;
+        complete
+    }
+
+    /// Process the symbols up to the first missing one in order.
+    fn advance(&mut self) -> Option<Bytes> {
+        let mut message = None;
+        while let Some(ahead) = &mut self.ahead {
+            let Some(entry) = ahead.symbols.first_entry() else {
+                break;
+            };
+            let id = *entry.key();
+            if id != ahead.next {
+                break;
+            }
+            let symbol = entry.remove();
+            ahead.next = id.saturating_add(1);
+            if let Some(symbol) = symbol {
+                message = message.or(self.append(id, &symbol));
+            }
+        }
+        message
+    }
+
+    /// Take the next symbol in order.
+    fn append(&mut self, id: SourceSymbolId, symbol: &Bytes) -> Option<Bytes> {
+        let partial = self.partial.take();
+        let head = head(symbol);
         let len = usize::from(head & LENGTH);
         let Some(data) = symbol.get(OVERHEAD..OVERHEAD + len) else {
             // Not from `split`.
@@ -205,6 +324,96 @@ mod tests {
             }
             let expected = messages.iter().zip(&intact).filter(|(_, &ok)| ok);
             assert!(got.iter().eq(expected.map(|(m, _)| m)), "{lost:b}");
+        }
+    }
+
+    /// Every order in which a few symbols can arrive, and every subset of them
+    /// lost: each intact message is returned once, by its last symbol, and
+    /// nothing is kept.
+    #[test]
+    fn unordered_messages_come_as_soon_as_they_are_complete() {
+        let messages: Vec<_> = [25, 0, 14].map(|n| message(n, n)).to_vec();
+        let mut symbols = Vec::new();
+        for (i, m) in messages.iter().enumerate() {
+            symbols.extend(split(m, 12).unwrap().map(|s| (i, s)));
+        }
+        let n = symbols.len();
+        assert_eq!(n, 6);
+        let mut order: Vec<usize> = (0..n).collect();
+        // Heap's algorithm.
+        let mut counters = vec![0; n];
+        let mut k = 0;
+        loop {
+            for arriving in 0..=n {
+                let mut missing: Vec<_> = (0..messages.len())
+                    .map(|i| symbols.iter().filter(|s| s.0 == i).count())
+                    .collect();
+                let mut r = Reassembler::unordered(100);
+                for &id in &order[..arriving] {
+                    let (i, symbol) = &symbols[id];
+                    missing[*i] -= 1;
+                    let expected = (missing[*i] == 0).then(|| &messages[*i][..]);
+                    assert_eq!(r.push(id as u32, symbol).as_deref(), expected, "{order:?}");
+                    // A repeated one is ignored.
+                    assert_eq!(r.push(id as u32, symbol), None, "{order:?}");
+                }
+                r.settle(n as u32);
+                assert!(r.ahead.as_ref().unwrap().symbols.is_empty());
+                // What follows is not affected.
+                let next = split(b"next", 12).unwrap().next().unwrap();
+                assert_eq!(r.push(n as u32, &next).unwrap(), &b"next"[..]);
+                assert!(r.partial.is_none());
+            }
+            while k < n && counters[k] >= k {
+                counters[k] = 0;
+                k += 1;
+            }
+            if k == n {
+                break;
+            }
+            order.swap(if k % 2 == 0 { 0 } else { counters[k] }, k);
+            counters[k] += 1;
+            k = 0;
+        }
+    }
+
+    #[test]
+    fn unordered_messages_that_are_too_long_are_dropped() {
+        let long = split(&message(45, 0), 12).unwrap().collect::<Vec<_>>();
+        assert_eq!(long.len(), 5);
+        let short = split(b"hi", 12).unwrap().next().unwrap();
+        for first in 0..5 {
+            let mut r = Reassembler::unordered(20);
+            for i in (first..5).chain(0..first) {
+                assert_eq!(r.push(i as u32, &long[i]), None);
+            }
+            assert_eq!(r.dropped(), 1, "{first}");
+            assert_eq!(r.push(5, &short).unwrap(), &b"hi"[..]);
+        }
+    }
+
+    /// Whatever the symbols contain, nothing below the first missing one stays.
+    #[test]
+    fn unordered_survives_symbols_that_are_not_messages() {
+        let mut rng = 1u64;
+        let mut next = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (rng >> 33) as u32
+        };
+        for _ in 0..2000 {
+            let mut r = Reassembler::unordered(30);
+            for _ in 0..40 {
+                let id = next() % 32;
+                let len = next() % 12;
+                let head = (next() as u16 & (FIRST | LAST)) | len as u16;
+                let mut symbol = head.to_be_bytes().to_vec();
+                symbol.resize(next() as usize % 12, 7);
+                if let Some(message) = r.push(id, &symbol.into()) {
+                    assert!(message.len() <= 30);
+                }
+            }
+            r.settle(32);
+            assert!(r.ahead.as_ref().unwrap().symbols.is_empty());
         }
     }
 

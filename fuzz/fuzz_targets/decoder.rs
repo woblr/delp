@@ -1,27 +1,39 @@
 //! Feeds a decoder a sequence of arbitrary datagrams.
 //!
-//! Input: `max_wait`, then datagrams, each preceded by one length byte and
+//! Input: `max_wait`, whether delivery is unordered, then datagrams, each preceded by one length byte and
 //! arriving one time unit after the other.
 #![no_main]
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use delp::codec::{DecoderEvent, DefaultDecoder};
 use delp::config::DecoderConfig;
+use delp::message::Reassembler;
 use delp::wire::DelpPacket;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let Some((&max_wait, data)) = data.split_first() else {
+    let [max_wait, unordered, data @ ..] = data else {
         return;
     };
-    let mut cfg = DecoderConfig::builder(4).feedback_every(1);
+    let (max_wait, unordered) = (*max_wait, unordered % 2 == 1);
+    let mut cfg = DecoderConfig::builder(4)
+        .feedback_every(1)
+        .unordered(unordered);
     if max_wait < 128 {
         cfg = cfg.max_wait(Duration::from_secs(max_wait.into()));
     }
     let mut dec = DefaultDecoder::with_defaults(cfg.build().unwrap());
     let mut now = Duration::ZERO;
     let mut expected = 0u32;
+    // Those delivered before an earlier one.
+    let mut ahead = BTreeSet::new();
+    let mut messages = if unordered {
+        Reassembler::unordered(20)
+    } else {
+        Reassembler::new(20)
+    };
 
     let mut rest = data;
     while let Some((&len, tail)) = rest.split_first() {
@@ -36,9 +48,12 @@ fuzz_target!(|data: &[u8]| {
         };
         for ev in events.unwrap_or_default() {
             match ev {
-                DecoderEvent::SourceReady { id, .. } => {
-                    assert_eq!(id, expected);
-                    expected = expected.wrapping_add(1);
+                DecoderEvent::SourceReady { id, data } => {
+                    assert!(id >= expected);
+                    assert!(unordered || id == expected);
+                    assert!(ahead.insert(id));
+                    let message = messages.push(id, &data);
+                    assert!(message.is_none_or(|m| m.len() <= 20));
                 }
                 DecoderEvent::UnrecoverableGap {
                     first_missing,
@@ -46,11 +61,17 @@ fuzz_target!(|data: &[u8]| {
                 } => {
                     assert_eq!(first_missing, expected);
                     expected += count;
+                    assert!(ahead.first().is_none_or(|&id| id >= expected));
                 }
                 DecoderEvent::SendFeedback(raw) => {
                     DelpPacket::parse(&raw).unwrap();
                 }
             }
+            while ahead.remove(&expected) {
+                expected += 1;
+            }
         }
+        assert_eq!(dec.next_delivery_id(), expected);
+        messages.settle(expected);
     }
 });

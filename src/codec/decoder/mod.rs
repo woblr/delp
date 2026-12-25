@@ -26,13 +26,16 @@ use matrix::DecodingMatrix;
 
 /// Events emitted by the decoder after each packet is processed.
 ///
-/// The caller must handle `SourceReady` in delivery order and should
+/// The caller must handle them in the order in which they are returned and should
 /// transmit `SendFeedback` packets back to the encoder promptly.
 #[derive(Debug, Clone)]
 pub enum DecoderEvent {
     /// A source symbol is ready for delivery.
     ///
-    /// IDs are emitted in strictly ascending order.
+    /// IDs are emitted in strictly ascending order, unless delivery is
+    /// [`unordered`](crate::config::DecoderConfigBuilder::unordered).
+    /// Either way each ID is emitted at most once, and never after having been
+    /// part of an `UnrecoverableGap`.
     SourceReady { id: SourceSymbolId, data: Bytes },
     /// The decoder requests that the caller send this feedback packet
     /// to the encoder (usually via the reverse path of the same transport).
@@ -123,6 +126,9 @@ pub struct Decoder<P: FeedbackPolicy> {
     /// Symbols in `buffer` in order of arrival, for `max_wait`.  May contain
     /// delivered ones, but not at the front.
     held: VecDeque<(Duration, SourceSymbolId)>,
+    /// With unordered delivery: new symbols in `buffer` that are yet to be
+    /// delivered.  `buffer` then only keeps track of what is still missing.
+    fresh: Vec<(SourceSymbolId, Bytes)>,
 }
 
 impl<P: FeedbackPolicy> Decoder<P> {
@@ -142,6 +148,7 @@ impl<P: FeedbackPolicy> Decoder<P> {
             packets_received: 0,
             now: Duration::ZERO,
             held: VecDeque::new(),
+            fresh: Vec::new(),
             config,
         }
     }
@@ -212,8 +219,8 @@ impl<P: FeedbackPolicy> Decoder<P> {
     }
 
     /// When [`Self::handle_timeout`] has to be called next, on the clock used
-    /// for [`Self::set_time`].  `None` if no symbol is being held back or there
-    /// is no limit on that.  Changes with every packet.
+    /// for [`Self::set_time`].  `None` if no symbol is waiting for an earlier one
+    /// or there is no limit on that.  Changes with every packet.
     pub fn next_deadline(&self) -> Option<Duration> {
         let &(arrival, _) = self.held.front()?;
         Some(arrival.saturating_add(self.config.max_wait?))
@@ -233,6 +240,11 @@ impl<P: FeedbackPolicy> Decoder<P> {
 
     // ── Accessors ─────────────────────────────────────────────────────────
 
+    pub fn config(&self) -> &DecoderConfig {
+        &self.config
+    }
+    /// The first symbol that is neither here nor given up on.  With ordered
+    /// delivery that is the next one to be delivered.
     pub fn next_delivery_id(&self) -> SourceSymbolId {
         self.buffer.next_delivery_id
     }
@@ -252,7 +264,11 @@ impl<P: FeedbackPolicy> Decoder<P> {
 
     fn store(&mut self, id: SourceSymbolId, data: Bytes) {
         self.known.insert(id, data.clone());
-        self.buffer.insert(id, data);
+        if !self.config.unordered {
+            self.buffer.insert(id, data);
+        } else if self.buffer.insert(id, data.clone()) {
+            self.fresh.push((id, data));
+        }
         if self.config.max_wait.is_some() && self.buffer.contains(id) {
             self.held.push_back((self.now, id));
         }
@@ -278,7 +294,11 @@ impl<P: FeedbackPolicy> Decoder<P> {
     }
 
     fn drain_to_events(&mut self, events: &mut Vec<DecoderEvent>) {
-        for (id, data) in self.buffer.drain_deliverable() {
+        let mut deliverable = self.buffer.drain_deliverable();
+        if self.config.unordered {
+            deliverable = core::mem::take(&mut self.fresh);
+        }
+        for (id, data) in deliverable {
             events.push(DecoderEvent::SourceReady { id, data });
         }
     }

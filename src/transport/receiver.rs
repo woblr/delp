@@ -1,4 +1,5 @@
-//! [`FecReceiver`] — receives UDP packets, decodes FEC, delivers symbols in order.
+//! [`FecReceiver`] — receives UDP packets, decodes FEC, delivers symbols, by
+//! default in order.
 //!
 //! Each datagram is dispatched through the [`crate::codec::decoder::Decoder`]
 //! state machine.  Recovered source symbols are queued internally and exposed
@@ -73,11 +74,11 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
     /// the remote sender; feedback packets are sent there.
     pub fn new(decoder: Decoder<P>, socket: Arc<UdpSocket>, encoder_addr: SocketAddr) -> Self {
         Self {
+            messages: reassembler(&decoder, Reassembler::DEFAULT_MAX_LEN),
             decoder,
             channel: Channel::new(socket),
             encoder_addr,
             ready: VecDeque::new(),
-            messages: Reassembler::default(),
             rx_buf: vec![0u8; 65536],
             link: None,
             epoch: Instant::now(),
@@ -230,7 +231,9 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
     ///
     /// Symbols are delivered in strictly ascending ID order.  A jump in the IDs
     /// means the symbols in between could not be recovered; see also
-    /// [`Self::symbols_lost`].
+    /// [`Self::symbols_lost`].  Unless the decoder is
+    /// [`unordered`](crate::config::DecoderConfigBuilder::unordered): then they
+    /// may still come.
     pub async fn recv_source(&mut self) -> TransportResult<(SourceSymbolId, Bytes)> {
         loop {
             if let Some(sym) = self.ready.pop_front() {
@@ -244,22 +247,26 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
     /// [`send_message`](super::FecSender::send_message), waiting as long as
     /// necessary.
     ///
-    /// Messages arrive in order.  One that lacks a symbol that could not be
+    /// Messages arrive in order, or each as soon as it is complete if the decoder
+    /// is [`unordered`](crate::config::DecoderConfigBuilder::unordered).  One that lacks a symbol that could not be
     /// recovered is left out.  Can be cancelled at any time without losing
     /// anything.
     pub async fn recv_message(&mut self) -> TransportResult<Bytes> {
         loop {
-            let (id, symbol) = self.recv_source().await?;
-            if let Some(message) = self.messages.push(id, &symbol) {
-                return Ok(message);
+            while let Some((id, symbol)) = self.ready.pop_front() {
+                if let Some(message) = self.messages.push(id, &symbol) {
+                    return Ok(message);
+                }
             }
+            self.messages.settle(self.decoder.next_delivery_id());
+            self.process_one().await?;
         }
     }
 
     /// Longest message to accept, in bytes (default: 16 MiB).  Longer ones are
     /// left out.
     pub fn max_message_len(mut self, len: usize) -> Self {
-        self.messages = Reassembler::new(len);
+        self.messages = reassembler(&self.decoder, len);
         self
     }
 
@@ -318,6 +325,14 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
         ready!(timer.as_mut().poll(cx));
         self.timer = None;
         Poll::Ready(())
+    }
+}
+
+fn reassembler<P: FeedbackPolicy>(decoder: &Decoder<P>, max_len: usize) -> Reassembler {
+    if decoder.config().unordered() {
+        Reassembler::unordered(max_len)
+    } else {
+        Reassembler::new(max_len)
     }
 }
 

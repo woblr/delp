@@ -258,6 +258,8 @@ pub struct DecoderConfig {
     pub(crate) late_recovery: bool,
     /// See [`DecoderConfigBuilder::max_wait`].
     pub(crate) max_wait: Option<Duration>,
+    /// See [`DecoderConfigBuilder::unordered`].
+    pub(crate) unordered: bool,
 }
 
 impl DecoderConfig {
@@ -283,6 +285,9 @@ impl DecoderConfig {
     pub fn max_wait(&self) -> Option<Duration> {
         self.max_wait
     }
+    pub fn unordered(&self) -> bool {
+        self.unordered
+    }
 }
 
 /// Builder for [`DecoderConfig`].
@@ -294,6 +299,7 @@ pub struct DecoderConfigBuilder {
     feedback_every: u32,
     late_recovery: bool,
     max_wait: Option<Duration>,
+    unordered: bool,
 }
 
 impl DecoderConfigBuilder {
@@ -305,6 +311,7 @@ impl DecoderConfigBuilder {
             feedback_every: 16,
             late_recovery: true,
             max_wait: None,
+            unordered: false,
         }
     }
 
@@ -353,6 +360,27 @@ impl DecoderConfigBuilder {
         self
     }
 
+    /// Deliver each symbol as soon as it is there, even if earlier ones are
+    /// missing (default: `false`).
+    ///
+    /// Then a lost symbol only delays itself.  For data whose parts are of use
+    /// independently of each other, such as datagrams or the positions of
+    /// players in a game.  The [IDs] tell the order in which the symbols were
+    /// sent.  Nothing changes for the sender.
+    ///
+    /// Symbols that cannot be recovered are still reported, in ascending order,
+    /// as [`DecoderEvent::UnrecoverableGap`].  With [`Self::max_wait`] a missing
+    /// symbol is given up on that long after a later one has arrived, so set it
+    /// if the sender should not go on repairing what comes too late to be of
+    /// use.
+    ///
+    /// [IDs]: crate::policy::SourceSymbolId
+    /// [`DecoderEvent::UnrecoverableGap`]: crate::codec::DecoderEvent::UnrecoverableGap
+    pub fn unordered(mut self, on: bool) -> Self {
+        self.unordered = on;
+        self
+    }
+
     pub fn build(self) -> Result<DecoderConfig> {
         if self.symbol_size == 0 || self.symbol_size > 65_535 {
             return Err(DelpError::InvalidSymbolSize(self.symbol_size));
@@ -364,6 +392,7 @@ impl DecoderConfigBuilder {
             feedback_every: self.feedback_every,
             late_recovery: self.late_recovery,
             max_wait: self.max_wait,
+            unordered: self.unordered,
         })
     }
 }

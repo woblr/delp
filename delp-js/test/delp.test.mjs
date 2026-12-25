@@ -215,6 +215,29 @@ test("acknowledgments empty the window", () => {
   assert.equal(encoder.lossRate, 0);
 });
 
+test("unordered messages do not wait for a lost one", () => {
+  const { Encoder, Decoder } = simd;
+  const encoder = new Encoder({ symbolSize: 50, fec: [0, 1] });
+  for (const length of [1, 120, 2]) {
+    encoder.sendMessage(new Uint8Array(length));
+  }
+  const packets = [...drain(() => encoder.pollPacket(0))];
+  assert.equal(packets.length, 5);
+  for (const [unordered, expected] of [
+    [true, [[], [2], [], [120], [1]]],
+    [false, [[], [], [], [], [1, 120, 2]]],
+  ]) {
+    const decoder = new Decoder({ symbolSize: 50, unordered });
+    const got = [1, 4, 3, 2, 0].map((i) => {
+      decoder.receive(packets[i], 0);
+      return [...drain(() => decoder.pollMessage())].map((m) => m.length);
+    });
+    assert.deepEqual(got, expected);
+    decoder.free();
+  }
+  encoder.free();
+});
+
 test("wrong arguments", () => {
   const { Encoder, Decoder } = simd;
   assert.throws(() => new Encoder({ symbolSize: 0 }), code("INVALID_ARGUMENT"));

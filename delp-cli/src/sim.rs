@@ -52,6 +52,8 @@ pub struct Scenario {
     pub jitter_us: u64,
     /// Longest time the decoder holds a symbol back for a missing one.
     pub max_wait_us: Option<u64>,
+    /// Deliver symbols as they come instead of in order.
+    pub unordered: bool,
     pub seed: u64,
 }
 
@@ -81,6 +83,10 @@ impl Report {
     }
     pub fn overhead(&self) -> f64 {
         (self.sent - self.source_sent) as f64 / self.source_sent.max(1) as f64
+    }
+    pub fn mean_latency_ms(&self) -> f64 {
+        let sum: u64 = self.latency_us.iter().sum();
+        sum as f64 / self.latency_us.len().max(1) as f64 / 1000.0
     }
     pub fn latency_ms(&self, quantile: f64) -> f64 {
         let last = self.latency_us.len().saturating_sub(1);
@@ -225,7 +231,9 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
         NoCongestionControl,
         rate,
     );
-    let mut dec_cfg = DecoderConfig::builder(SYMBOL_SIZE).field(sc.field);
+    let mut dec_cfg = DecoderConfig::builder(SYMBOL_SIZE)
+        .field(sc.field)
+        .unordered(sc.unordered);
     if let Some(us) = sc.max_wait_us {
         dec_cfg = dec_cfg.max_wait(Duration::from_micros(us));
     }
@@ -350,17 +358,18 @@ pub fn run(
         sc.jitter_us as f64 / 1000.0,
     );
     println!(
-        "  strategy      channel loss  residual loss  overhead  feedback   latency p50 / p99 / max"
+        "  strategy      channel loss  residual loss  overhead  feedback   latency mean / p50 / p99 / max"
     );
     for &s in strategies {
         let r = simulate_many(sc, s.into_delp(), runs)?;
         println!(
-            "  {:<12}  {:>11.2}%  {:>12.4}%  {:>7.1}%  {:>7.1}%   {:.1} / {:.1} / {:.1} ms",
+            "  {:<12}  {:>11.2}%  {:>12.4}%  {:>7.1}%  {:>7.1}%   {:.1} / {:.1} / {:.1} / {:.1} ms",
             format!("{s:?}"),
             r.channel_loss() * 100.0,
             r.residual_loss() * 100.0,
             r.overhead() * 100.0,
             r.feedback_sent as f64 / r.source_sent.max(1) as f64 * 100.0,
+            r.mean_latency_ms(),
             r.latency_ms(0.5),
             r.latency_ms(0.99),
             r.latency_ms(1.0),
@@ -395,6 +404,7 @@ mod tests {
             delay_us: 20_000,
             jitter_us: 0,
             max_wait_us: None,
+            unordered: false,
             seed: 1,
         }
     }
@@ -501,6 +511,30 @@ mod tests {
         let late = r.unusable(150_000);
         assert!(late < 0.0025, "{late}");
         assert!(r.overhead() < 0.27, "{}", r.overhead());
+    }
+
+    /// The same packets, but only the lost symbols are late.
+    #[test]
+    fn unordered_delivery_delays_lost_symbols_only() {
+        let run = |unordered| {
+            let sc = Scenario {
+                window: 128,
+                burst: 5.0,
+                rate: Rate::Hybrid(1.25),
+                feedback_every: 32,
+                feedback_busy: Some(4),
+                unordered,
+                ..scenario()
+            };
+            simulate_many(&sc, MatrixStrategy::Vandermonde, 5).unwrap()
+        };
+        let (ordered, unordered) = (run(false), run(true));
+        assert_eq!(ordered.sent, unordered.sent);
+        assert_eq!(ordered.undelivered, unordered.undelivered);
+        // The delay of the link is 20 ms, and 10 % are lost.
+        assert_eq!(unordered.latency_ms(0.85), 20.0);
+        assert!(ordered.latency_ms(0.85) > 40.0);
+        assert!(unordered.unusable(50_000) < ordered.unusable(50_000) / 2.0);
     }
 
     #[test]
