@@ -8,7 +8,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 2. **An independent review of the encryption.** The primitives are established ones, the handshake around them is delp's own. An established protocol such as Noise would replace it, but it needs the two ends to agree on who starts.
 3. **AVX-512, and GF(2⁴) sums on aarch64.** The GFNI kernel uses 32-byte vectors; 64-byte ones need Rust 1.89 for the target feature. On aarch64 GF(2⁴) still goes through the symbols one by one. CI has no guaranteed GFNI: some of its x86-64 runners have it and some do not, and the kernel is only tested on those that do.
 4. **JavaScript in real browsers.** `delp-js` is only tested in Node.js, over a simulated link. Missing are a run in browsers over WebRTC or WebTransport, where timers are coarser than pacing would like, and a package on npm. Rust's own tests do not run on WebAssembly either; a test compares the SIMD code with the portable one instead.
-5. **A UDP tunnel in the CLI,** so that programs that know nothing of delp (games, calls, a VPN) can use it over a lossy link. Unordered delivery, messages, and packets as short as the datagrams in them (`trim`) are there, so what remains is the tunnel itself. Pacing counts packets, not bytes; whether that is good enough when their sizes differ is untested.
+5. **More for `delp tunnel`.** One serving end takes only one other end at a time. Sparse traffic is repaired late: at 60 datagrams per second and 10 % loss, 9 % still take longer than 100 ms, about as many as were lost. Repair packets sent between the datagrams, and not only along with them, should help. On a full link, coded packets of up to 1758 bytes were seen for datagrams of 1200, as the list of symbols that they do not cover grows; that is more than an Ethernet frame holds. Real VPNs, games and links are untested.
 
 ## Done
 
@@ -159,9 +159,24 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   Packet counts, losses and latencies are the same. Symbols of 200 bytes, just large enough for the first kind of data, take 258 bytes in full packets at 10 % loss and 187 trimmed. Off by default, as earlier versions drop such packets and their length gives away that of the data.
 
   Encoding also stops where the data of all covered symbols ends, with or without `trim`. A symbol of 1200 bytes and a coded packet over a window of 64, on an Apple M1 that was also used by other programs, best of 25 interleaved runs: 2.81 → 1.26 µs with 100 bytes of data, 2.93 → 1.99 µs with 600, and 2.85 → 2.86 µs with 1200. Decoding is as fast as before; adding the zeros again costs up to 0.1 µs per symbol.
+- A UDP tunnel in the CLI (`delp tunnel`), with `SessionBuilder::accept` for an end that does not know the other's address. Through an emulated link with a 25 ms one-way delay, 40 s each, both directions lossy; datagrams lost, those lost or later than 100 ms, p99 latency, and packets sent per datagram (acknowledgements included, IP and UDP headers and encryption in the bytes):
+
+  | Datagrams, loss, burst | Lost, direct | Lost, tunnel | Late or lost, tunnel | p99, tunnel | Packets | Bytes per datagram |
+  |---|---|---|---|---|---|---|
+  | 400/s of 1200 bytes, 2 %, 2 | 1.94 % | 0 % | 0.16 % | 83 ms | 1.05 | 1228 → 1334 |
+  | 400/s of 1200 bytes, 10 %, 3 | 10.05 % | 0 % | 1.62 % | 110 ms | 1.27 | 1228 → 1609 |
+  | 400/s of 1200 bytes, 20 %, 3 | 20.13 % | 0 % | 3.82 % | 146 ms | 1.47 | 1228 → 1862 |
+  | 60/s of 100 bytes, 10 %, 3 | 10.17 % | 0 % | 9.12 % | 326 ms | 1.32 | 128 → 226 |
+  | 10/s of 100 bytes, 10 %, 3 | 14.00 % (of 450) | 0 % | 6.00 % | 277 ms | 4.92 | 128 → 857 |
+
+  The median latency is that of the link. With 10 datagrams per second each one is a stream of its own, whose end is repaired until it is acknowledged.
+
+  These were measured with a window of 256. The default is 1024, with the same results within the variation between runs, because of busy machines: with 6 other busy processes on 8 cores, 4 of 12 test runs at 20 % loss lost datagrams for good with 256, up to a quarter of them, as symbols left the window before the feedback on them was read. With 1024 none of 12 did.
+- `HybridFecRate::max_overhead`, which the tunnel sets to 0.5. 400 datagrams per second over a link that takes 300 packets per second, with a queue of 50; the link alone drops 25 %. Without the limit the tunnel took the losses for noise and sent 4.7 packets per datagram, or 8.2 with a window of 512, most of which were dropped, along with those of anyone else on the link. With it, it is 1.5, and 25–27 % of the datagrams are lost (three runs). Up to 20 % loss, limits of 0.5 and 1 made no measurable difference. Off by default elsewhere.
 
 ## Tried or considered, not worth it for now
 
+- **Pacing in `delp tunnel`.** On the full link above nothing was dropped by its queue any more, but the datagrams waited 3.1 s in front of the tunnel instead; and at 400 datagrams per second on a link that takes 450, with 2 % loss, 21 % came later than 100 ms instead of 0.4 %. It would have to drop what has waited for too long, and to find a link's capacity from a sender that does not fill it.
 - **Random (RLNC) coefficients.** Cauchy guarantees recovery of a full block and Vandermonde does not, but in `delp sim` their residual loss is the same to within 0.002 percentage points across eight scenarios. What limits recovery is the window and the redundancy, not the coefficients.
 - **Fully random coefficients for GF(2⁴),** without the Vandermonde structure within 15 symbols. The same for large windows, but worse for small ones: over five million symbols, 0.0070 % residual loss instead of 0.0055 % (2 % loss, FEC 1:10, window 32) and 0.0090 % instead of 0.0075 % (5 %, 1:4, window 15).
 - **Dropping the equations of symbols given up on by `max_wait`.** Coded packets still cover those symbols until the encoder hears about it. Without the old equations, the 0.37 % above becomes 1.87 %, and the 1.7 % becomes 3.9 %.

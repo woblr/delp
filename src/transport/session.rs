@@ -30,7 +30,7 @@ use crate::policy::{CongestionControl, FecRateController, FeedbackPolicy, Window
 
 use super::channel::Channel;
 use super::demux;
-use super::handshake::{shake_hands, Envelope};
+use super::handshake::{shake_hands, Envelope, Established};
 use super::{FecReceiver, FecSender, TransportResult};
 
 // ── DelpSession ───────────────────────────────────────────────────────────
@@ -163,6 +163,7 @@ pub struct SessionBuilder {
     max_wait: Option<Duration>,
     unordered: bool,
     trim: bool,
+    max_overhead: Option<f64>,
     envelope: Envelope,
 }
 
@@ -180,6 +181,7 @@ impl Default for SessionBuilder {
             max_wait: None,
             unordered: false,
             trim: false,
+            max_overhead: None,
             envelope: Envelope::Plain,
         }
     }
@@ -205,6 +207,14 @@ impl SessionBuilder {
     pub fn fec_rate(mut self, numer: usize, denom: usize) -> Self {
         self.fec_numer = numer;
         self.fec_denom = denom;
+        self
+    }
+    /// Limit the redundancy that an adaptive session adds as data is sent, in coded
+    /// packets per source packet (default: no limit).  See
+    /// [`HybridFecRate::max_overhead`].  Not used by [`Self::build`], and
+    /// [`FecSender::flush`] is not subject to it.
+    pub fn max_overhead(mut self, limit: f64) -> Self {
+        self.max_overhead = Some(limit);
         self
     }
     pub fn field(mut self, f: Field) -> Self {
@@ -346,10 +356,49 @@ impl SessionBuilder {
     ) -> TransportResult<
         DelpSession<AnyAckPolicy, NoCongestionControl, HybridFecRate, LossAwareFeedbackPolicy>,
     > {
-        let (mut enc_cfg, _) = self.configs(128, 32)?;
+        let (enc_cfg, _) = self.configs(128, 32)?;
         let socket = UdpSocket::bind(bind_addr).await?;
         let established =
             shake_hands(socket, remote, &enc_cfg, limit, self.envelope.clone()).await?;
+        self.establish(enc_cfg, established, remote)
+    }
+
+    /// Like [`connect`](Self::connect), but with the first peer that calls that
+    /// for this end's address and has the same key, wherever it is.
+    /// [`FecSender::remote`] tells its address.
+    ///
+    /// For an end that cannot know the other's address beforehand, for example
+    /// because that is behind a NAT.  Fails without a [`key`](Self::key), which is
+    /// what tells the peer from strangers.  Waits for at most `limit`, then fails
+    /// with [`ErrorKind::TimedOut`](std::io::ErrorKind::TimedOut).
+    #[cfg(feature = "secure")]
+    pub async fn accept(
+        self,
+        bind_addr: SocketAddr,
+        limit: Duration,
+    ) -> TransportResult<
+        DelpSession<AnyAckPolicy, NoCongestionControl, HybridFecRate, LossAwareFeedbackPolicy>,
+    > {
+        let Envelope::Sealed(key) = self.envelope.clone() else {
+            let reason = "accepting a session from any address requires a key";
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, reason).into());
+        };
+        let (enc_cfg, _) = self.configs(128, 32)?;
+        let socket = UdpSocket::bind(bind_addr).await?;
+        let (established, remote) = super::handshake::accept(socket, &enc_cfg, limit, key).await?;
+        self.establish(enc_cfg, established, remote)
+    }
+
+    /// The session after a handshake.
+    #[allow(clippy::type_complexity)]
+    fn establish(
+        &self,
+        mut enc_cfg: EncoderConfig,
+        established: Established,
+        remote: SocketAddr,
+    ) -> TransportResult<
+        DelpSession<AnyAckPolicy, NoCongestionControl, HybridFecRate, LossAwareFeedbackPolicy>,
+    > {
         let peer = &established.peer;
         enc_cfg.trim &= peer.takes_trimmed;
         let mut dec_cfg = DecoderConfig::builder(usize::from(peer.symbol_size))
@@ -379,12 +428,11 @@ impl SessionBuilder {
             Some(idle) => LossAwareFeedbackPolicy::new(idle.min(4), idle),
             None => LossAwareFeedbackPolicy::default(),
         };
-        let encoder = Encoder::new(
-            enc_cfg,
-            AnyAckPolicy,
-            NoCongestionControl,
-            HybridFecRate::default(),
-        );
+        let mut rate = HybridFecRate::default();
+        if let Some(limit) = self.max_overhead {
+            rate = rate.max_overhead(limit);
+        }
+        let encoder = Encoder::new(enc_cfg, AnyAckPolicy, NoCongestionControl, rate);
         (encoder, Decoder::new(dec_cfg, feedback))
     }
 

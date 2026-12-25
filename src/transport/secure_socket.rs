@@ -61,9 +61,9 @@ impl SecureSocket {
         limit: Duration,
     ) -> TransportResult<Self> {
         let key = SharedKey::new(key);
-        let (channel, remote, early) =
+        let (established, remote) =
             handshake::accept(socket, &no_parameters()?, limit, key).await?;
-        Ok(Self::new(channel, remote, early))
+        Ok(Self::new(established.channel, remote, established.early))
     }
 
     fn new(channel: Channel, remote: SocketAddr, early: Vec<Datagram>) -> Self {

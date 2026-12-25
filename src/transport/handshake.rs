@@ -307,6 +307,8 @@ const REPEAT_ANSWER: u32 = 10;
 #[cfg(feature = "secure")]
 struct Candidate {
     addr: SocketAddr,
+    /// What it announced.
+    packet: HelloPacket,
     /// Our answer.
     ours: Hello,
     channel: Channel,
@@ -317,14 +319,14 @@ struct Candidate {
 }
 
 /// Like [`shake_hands`], but with the first end that calls it for this one and
-/// has the same key.  Returns the way to it, its address and early data.
+/// has the same key.  Returns its address too.
 #[cfg(feature = "secure")]
 pub(super) async fn accept(
     socket: UdpSocket,
     config: &EncoderConfig,
     limit: Duration,
     key: SharedKey,
-) -> TransportResult<(Channel, SocketAddr, Vec<Datagram>)> {
+) -> TransportResult<(Established, SocketAddr)> {
     let envelope = Envelope::Sealed(key.clone());
     // Dropped at the end, so that nobody can derive the keys again.
     let secret = Ephemeral::new();
@@ -394,6 +396,7 @@ pub(super) async fn accept(
                     channel.keys = Some(Arc::new(keys));
                     candidates.push_back(Candidate {
                         addr: from,
+                        packet: theirs.packet,
                         ours,
                         channel,
                         next: now + FIRST_PAUSE,
@@ -436,7 +439,12 @@ pub(super) async fn accept(
                 ours,
                 remote,
             }));
-            return Ok((channel, remote, early));
+            let established = Established {
+                peer: c.packet,
+                channel,
+                early,
+            };
+            return Ok((established, remote));
         }
     }
 }
