@@ -15,7 +15,7 @@ use bytes::Bytes;
 use delp::codec::{Decoder, DecoderEvent, Encoder, EncoderOutput};
 use delp::config::{BackpressureMode, DecoderConfig, EncoderConfig, Field, MatrixStrategy};
 use delp::policy::{FecRateController, FeedbackPolicy};
-use delp::wire::DelpPacket;
+use delp::wire::{CommonHeader, DelpPacket};
 use delp::{
     AnyAckPolicy, ConstantFecRate, ConstantFeedbackPolicy, HybridFecRate, LossAwareFeedbackPolicy,
     NoCongestionControl,
@@ -74,6 +74,10 @@ pub struct Report {
     pub data_bytes: u64,
     pub sent_bytes: u64,
     pub source_sent: u64,
+    /// Bytes in front of the payload of all coded packets, and of the one that
+    /// has the most.
+    pub coded_header_bytes: u64,
+    pub max_coded_header: usize,
     pub feedback_sent: u64,
     pub symbols: u64,
     pub undelivered: u64,
@@ -96,6 +100,9 @@ impl Report {
     pub fn overhead(&self) -> f64 {
         (self.sent - self.source_sent) as f64 / self.source_sent.max(1) as f64
     }
+    pub fn mean_coded_header(&self) -> f64 {
+        self.coded_header_bytes as f64 / (self.sent - self.source_sent).max(1) as f64
+    }
     pub fn mean_latency_ms(&self) -> f64 {
         let sum: u64 = self.latency_us.iter().sum();
         sum as f64 / self.latency_us.len().max(1) as f64 / 1000.0
@@ -111,6 +118,8 @@ impl Report {
         self.data_bytes += other.data_bytes;
         self.sent_bytes += other.sent_bytes;
         self.source_sent += other.source_sent;
+        self.coded_header_bytes += other.coded_header_bytes;
+        self.max_coded_header = self.max_coded_header.max(other.max_coded_header);
         self.feedback_sent += other.feedback_sent;
         self.symbols += other.symbols;
         self.undelivered += other.undelivered;
@@ -324,7 +333,12 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
                     report.source_sent += 1;
                     b
                 }
-                EncoderOutput::Coded(b) => b,
+                EncoderOutput::Coded(b) => {
+                    let header = CommonHeader::parse(&b)?.hdr_len_bytes();
+                    report.coded_header_bytes += header as u64;
+                    report.max_coded_header = report.max_coded_header.max(header);
+                    b
+                }
             };
             report.sent += 1;
             report.sent_bytes += raw.len() as u64;
@@ -425,6 +439,12 @@ pub fn run(
             r.latency_ms(0.5),
             r.latency_ms(0.99),
             r.latency_ms(1.0),
+        );
+        println!(
+            "  {:<12}  {:.1} bytes of header per coded packet, {} at most",
+            "",
+            r.mean_coded_header(),
+            r.max_coded_header,
         );
         if sc.data != (sc.symbol_size, sc.symbol_size) {
             println!(

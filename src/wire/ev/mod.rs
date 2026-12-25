@@ -18,6 +18,8 @@ pub const MAX_ID_SPAN: u32 = 1 << 16;
 
 /// `CCGI` of GF(2⁴) with seeded coefficients.
 const CCGI_SEEDED: u8 = 2;
+/// Added to `CCGI` if the source IDs are in [`IdStorageFormat::Compact`].
+const CCGI_COMPACT_IDS: u8 = 8;
 
 /// Delp Encoding Vector.
 ///
@@ -45,6 +47,10 @@ const CCGI_SEEDED: u8 = 2;
 /// 2 is a delp extension: GF(2⁴) with the coefficients of
 /// [`seeded_coef_gf2_4`](coef_gen::seeded_coef_gf2_4), always with C=0.
 /// Versions that do not know it reject the packet.
+///
+/// 8 is added to `CCGI` if the source IDs are in [`IdStorageFormat::Compact`],
+/// with I=0.  Versions that do not know that reject the packet, too, so the
+/// encoder only uses it for receivers whose feedback says that they do.
 #[derive(Debug, Clone)]
 pub struct EncodingVector {
     pub field: Field,
@@ -139,6 +145,19 @@ impl EncodingVector {
         self
     }
 
+    /// Store the source IDs in [`IdStorageFormat::Compact`] if that is shorter.
+    pub fn with_compact_ids(mut self) -> Self {
+        let (Some(first), Some(last)) = (self.source_ids.first(), self.source_ids.last()) else {
+            return self;
+        };
+        let len = |format| pad32(id_storage::encoded_len(&self.source_ids, format));
+        // No receiver takes IDs that are farther apart.
+        if last - first < MAX_ID_SPAN && len(IdStorageFormat::Compact) < len(self.id_format) {
+            self.id_format = IdStorageFormat::Compact;
+        }
+        self
+    }
+
     pub fn has_explicit_coefs(&self) -> bool {
         !self.coefficients.is_empty()
     }
@@ -199,11 +218,14 @@ impl EncodingVector {
         let body_len = 8 + gen_block + id_padded + coef_bytes.len();
         let ev_len_words = body_len.div_ceil(4) as u8;
 
-        let ccgi_bit: u8 = match self.field {
+        let mut ccgi_bit: u8 = match self.field {
             Field::Gf2_4 if self.seeded => CCGI_SEEDED,
             Field::Gf2_4 => 0,
             Field::Gf2_8 => 1,
         };
+        if self.id_format == IdStorageFormat::Compact {
+            ccgi_bit |= CCGI_COMPACT_IDS;
+        }
         let i_bits: u8 = self.id_format.wire_value();
         let c_bit: u8 = self.has_explicit_coefs() as u8;
         let g_bit: u8 = has_gen as u8;
@@ -256,7 +278,8 @@ impl EncodingVector {
         let buf = &buf[..ev_bytes];
 
         let byte1 = buf[1];
-        let ccgi_bit = (byte1 >> 4) & 0xF;
+        let compact_ids = (byte1 >> 4) & CCGI_COMPACT_IDS != 0;
+        let ccgi_bit = (byte1 >> 4) & !CCGI_COMPACT_IDS;
         let i_bits = (byte1 >> 2) & 0x3;
         let c_bit = (byte1 >> 1) & 0x1;
         let g_bit = byte1 & 0x1;
@@ -302,7 +325,15 @@ impl EncodingVector {
             (0u8, 8)
         };
 
-        let id_format = IdStorageFormat::from_wire(i_bits)?;
+        let id_format = match (compact_ids, i_bits) {
+            (false, _) => IdStorageFormat::from_wire(i_bits)?,
+            (true, 0) => IdStorageFormat::Compact,
+            (true, _) => {
+                return Err(DelpError::MalformedEncodingVector {
+                    reason: "two source ID formats",
+                })
+            }
+        };
         let (source_ids, id_bytes_consumed) =
             id_storage::decode(&buf[body_off..], nb_ids, first_src_id, id_format)?;
 
@@ -436,6 +467,45 @@ mod tests {
         bytes[1] |= 1 << 1;
         bytes[3] = bytes[2];
         assert!(EncodingVector::parse(&bytes, 70_000).is_err());
+    }
+
+    #[test]
+    fn compact_ids_round_trip() {
+        let ids: SmallVec<[u32; 64]> = (100..300).filter(|id| id % 7 != 3).collect();
+        let coefs: SmallVec<[u8; 64]> = ids.iter().map(|&id| id as u8 & 15).collect();
+        for ev in [
+            EncodingVector::vandermonde(Field::Gf2_8, 9, ids.clone()),
+            EncodingVector::seeded(9, ids.clone()),
+            EncodingVector::explicit(Field::Gf2_4, 9, ids.clone(), coefs).with_generation(3),
+        ] {
+            let plain = ev.serialise();
+            let mut bytes = ev.clone().with_compact_ids().serialise();
+            assert!(bytes.len() + 80 < plain.len());
+            // Versions that do not know the format must reject it, and they
+            // only accept a CCGI of up to 2.
+            assert!(bytes[1] >> 4 > 2);
+
+            let (parsed, consumed) = EncodingVector::parse(&bytes, 9).unwrap();
+            assert_eq!(consumed, bytes.len());
+            assert_eq!(parsed.id_format, IdStorageFormat::Compact);
+            assert_eq!(parsed.source_ids, ev.source_ids);
+            assert_eq!(parsed.coefficients, ev.coefficients);
+            assert_eq!(parsed.generation, ev.generation);
+            assert_eq!(
+                (parsed.field, parsed.is_seeded()),
+                (ev.field, ev.is_seeded())
+            );
+
+            bytes[1] |= 1 << 2;
+            assert!(EncodingVector::parse(&bytes, 9).is_err());
+        }
+    }
+
+    /// Without gaps the IDs take no space at all.
+    #[test]
+    fn compact_ids_only_if_shorter() {
+        let ev = EncodingVector::vandermonde(Field::Gf2_8, 3, contiguous_ids(10, 200));
+        assert_eq!(ev.with_compact_ids().id_format, IdStorageFormat::None);
     }
 
     #[test]

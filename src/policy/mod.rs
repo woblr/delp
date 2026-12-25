@@ -63,11 +63,14 @@ struct ReceiverEntry {
     cumulative_ack: SourceSymbolId,
     /// Selective ACK: IDs ≥ cumulative_ack that are individually ACKed.
     sack: BTreeSet<SourceSymbolId>,
+    /// [`FeedbackPacket::compact_ids`] of the latest packet.
+    compact_ids: bool,
 }
 
 impl ReceiverAckState {
     pub fn update(&mut self, receiver_id: ReceiverId, pkt: &FeedbackPacket) {
         let entry = self.receivers.entry(receiver_id).or_default();
+        entry.compact_ids = pkt.compact_ids;
 
         // Advance cumulative ACK from first_src_id
         if pkt.first_src_id > entry.cumulative_ack {
@@ -94,6 +97,11 @@ impl ReceiverAckState {
         self.receivers
             .get(&receiver_id)
             .is_some_and(|e| id < e.cumulative_ack || e.sack.contains(&id))
+    }
+
+    /// Whether all receivers heard from so far know compact ID lists.
+    pub(crate) fn all_know_compact_ids(&self) -> bool {
+        !self.receivers.is_empty() && self.receivers.values().all(|e| e.compact_ids)
     }
 
     /// All known receiver IDs.

@@ -31,6 +31,11 @@ pub struct FeedbackPacket {
     /// SACK bit vector — each bit acknowledges one source symbol ID.
     /// At most [`FeedbackPacket::MAX_SACK_BYTES`] long.
     pub sack: Vec<u8>,
+    /// Whether the receiver knows [`IdStorageFormat::Compact`], so that coded
+    /// packets for it may use it.
+    ///
+    /// [`IdStorageFormat::Compact`]: super::ev::id_storage::IdStorageFormat::Compact
+    pub compact_ids: bool,
 }
 
 impl FeedbackPacket {
@@ -73,6 +78,7 @@ impl FeedbackPacket {
             first_src_id,
             plr_raw: Self::encode_plr(loss_rate),
             sack,
+            compact_ids: true,
         }
     }
 
@@ -93,12 +99,16 @@ impl FeedbackPacket {
         let hdr_words = 1 + cci_words + tsi_words + 4 + (sack_padded / 4) as u8;
         let total = hdr_words as usize * 4;
 
-        let hdr = CommonHeader::new(
+        let mut hdr = CommonHeader::new(
             PacketType::Feedback,
             CciLength::from_words(cci_words),
             self.tsi.is_some(),
             hdr_words,
         );
+
+        if self.compact_ids {
+            hdr.reserved |= CommonHeader::FLAG_COMPACT_IDS;
+        }
 
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(&hdr.to_bytes());
@@ -168,6 +178,7 @@ impl FeedbackPacket {
             first_src_id,
             plr_raw,
             sack,
+            compact_ids: header.reserved & CommonHeader::FLAG_COMPACT_IDS != 0,
         })
     }
 
