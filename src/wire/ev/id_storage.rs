@@ -102,9 +102,9 @@ fn encode_uncompressed_edges(ids: &[u32]) -> Vec<u8> {
     let blocks = to_blocks(ids);
     let mut out = Vec::with_capacity(blocks.len() * 8);
     let base = ids[0];
-    for (start, end) in blocks {
+    for (start, len) in blocks {
         out.extend_from_slice(&(start - base).to_be_bytes());
-        out.extend_from_slice(&(end - base).to_be_bytes());
+        out.extend_from_slice(&(start - base + len).to_be_bytes());
     }
     out
 }
@@ -114,12 +114,11 @@ fn encode_compressed_edges(ids: &[u32]) -> Vec<u8> {
     let mut writer = BitWriter::new();
     let base = ids[0];
     let mut prev = 0u32;
-    for (start, end) in blocks {
+    for (start, len) in blocks {
         let d_start = (start - base) - prev;
-        let d_len = end - start;
         writer.write_bits(d_start, 16);
-        writer.write_bits(d_len, 16);
-        prev = end - base;
+        writer.write_bits(len, 16);
+        prev = start - base + len;
     }
     writer.finish()
 }
@@ -253,22 +252,17 @@ fn is_contiguous(ids: &[u32]) -> bool {
     ids.windows(2).all(|w| w[0].checked_add(1) == Some(w[1]))
 }
 
-/// Split a sorted ID slice into contiguous blocks of (start, end_exclusive).
+/// Split an ascending ID slice into contiguous blocks of (start, length).
+///
+/// Not (start, end): the end of a block with the last ID does not fit in a u32.
 fn to_blocks(ids: &[u32]) -> Vec<(u32, u32)> {
-    if ids.is_empty() {
-        return Vec::new();
-    }
-    let mut blocks = Vec::new();
-    let mut start = ids[0];
-    let mut prev = ids[0];
-    for &id in ids.iter().skip(1) {
-        if id != prev + 1 {
-            blocks.push((start, prev + 1));
-            start = id;
+    let mut blocks: Vec<(u32, u32)> = Vec::new();
+    for &id in ids {
+        match blocks.last_mut() {
+            Some((start, len)) if id - *start == *len => *len += 1,
+            _ => blocks.push((id, 1)),
         }
-        prev = id;
     }
-    blocks.push((start, prev + 1));
     blocks
 }
 
@@ -388,6 +382,17 @@ mod tests {
     fn compressed_edges() {
         let ids = vec![0u32, 1, 2, 5, 6, 7, 20];
         round_trip(&ids, IdStorageFormat::CompressedEdges);
+    }
+
+    /// The block that ends with the last ID has no exclusive end in a u32.
+    #[test]
+    fn blocks_up_to_the_last_id() {
+        const MAX: u32 = u32::MAX;
+        for ids in [&[MAX - 9, MAX - 8, MAX - 1, MAX][..], &[MAX - 5, MAX]] {
+            round_trip(ids, IdStorageFormat::UncompressedEdges);
+            round_trip(ids, IdStorageFormat::CompressedEdges);
+            round_trip(ids, IdStorageFormat::best_for(ids));
+        }
     }
 
     #[test]
