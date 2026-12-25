@@ -236,8 +236,10 @@ impl SessionBuilder {
     /// are derived in the handshake; the other functions then fail.
     ///
     /// The key must be 32 bytes from a cryptographic random number generator, not
-    /// a password.  Whoever has it can read and forge everything, sessions
-    /// recorded before they got it included: there is no forward secrecy.
+    /// a password.  Whoever has it can pose as either end from then on, and so read
+    /// and forge everything.  They cannot decrypt sessions that were recorded
+    /// before they got it: that takes secrets that each end makes for one session
+    /// and discards.
     ///
     /// Each packet grows by 28 bytes.  Forged, damaged and repeated ones are
     /// dropped.  An observer still sees the times and sizes of packets, and
@@ -303,6 +305,10 @@ impl SessionBuilder {
     ///
     /// The ends may start in any order.  Waits for the peer for at most `limit`,
     /// then fails with [`ErrorKind::TimedOut`](std::io::ErrorKind::TimedOut).
+    ///
+    /// The peer may still be waiting when this returns, if the last packet to it
+    /// got lost.  It is answered while this end sends or receives, so do not wait
+    /// for the peer by other means before that.
     ///
     /// Without a key (`key`, with the `secure` feature) neither the exchange nor
     /// the session is authenticated: they trust whoever can send from the peer's

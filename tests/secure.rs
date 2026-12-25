@@ -19,7 +19,8 @@ use tokio::time::timeout;
 
 use common::free_addr;
 
-const LIMIT: Duration = Duration::from_secs(10);
+/// Only reached if something hangs, also on a busy machine.
+const LIMIT: Duration = Duration::from_secs(30);
 const SHORT: Duration = Duration::from_millis(300);
 const KEY: [u8; 32] = [42; 32];
 
@@ -128,7 +129,8 @@ async fn nothing_is_readable_on_the_way() {
 }
 
 /// Loses, damages, repeats, reflects and forges packets, from the first one on.
-#[tokio::test]
+/// Unoptimised encryption takes a while, hence the threads.
+#[tokio::test(flavor = "multi_thread")]
 async fn an_attacker_cannot_do_more_than_drop_packets() {
     let mut runs = Vec::new();
     for seed in 1..=8u64 {
@@ -168,11 +170,13 @@ async fn an_attacker_cannot_do_more_than_drop_packets() {
                 out
             })
             .await;
-            let (one, other) = tokio::join!(
-                builder().key(KEY).connect(a, link, LIMIT),
-                builder().key(KEY).connect(b, link, LIMIT)
-            );
-            let rejected = tokio::join!(exchange(one.unwrap(), 150), exchange(other.unwrap(), 150));
+            // Each uses its session as soon as it has it: the other may need an
+            // answer.
+            let run = |local| async move {
+                let session = builder().key(KEY).connect(local, link, LIMIT).await;
+                exchange(session.unwrap(), 150).await
+            };
+            let rejected = tokio::join!(run(a), run(b));
             assert!(rejected.0 > 0 && rejected.1 > 0, "{rejected:?}");
         }));
     }
@@ -195,7 +199,7 @@ async fn needs_the_same_key_at_both_ends() {
             builder().key(KEY).connect(a, b, SHORT),
             other.connect(b, a, SHORT)
         );
-        assert_refused(one, "another key or none");
+        assert_refused(one, "another key or version, or no key");
         assert_refused(other, why);
     }
 }
@@ -271,8 +275,8 @@ async fn socket_pair(
     let accepting = tokio::spawn(SecureSocket::accept(other, &KEY, LIMIT));
     let mut one = SecureSocket::connect(one, to_b, &KEY, LIMIT).await.unwrap();
     // The last packet of the handshake may have been lost, so the first end has
-    // to go on using its socket.
-    let mut buf = [0; 100];
+    // to go on using its socket.  However short its buffer is.
+    let mut buf = [0; 1];
     while !accepting.is_finished() {
         let received = timeout(Duration::from_millis(5), one.recv(&mut buf)).await;
         assert!(received.is_err(), "nothing was sent yet");
@@ -283,66 +287,72 @@ async fn socket_pair(
 /// Over a link that loses, damages and repeats packets.
 #[tokio::test]
 async fn secure_socket_delivers_only_genuine_datagrams() {
+    let mut runs = Vec::new();
     for seed in 1..=10u64 {
-        let (a, b) = (free_addr(), free_addr());
-        let mut rng = seed;
-        let mut random = move |n: usize| {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
-            (rng >> 33) as usize % n
-        };
-        let (link, _) = between(a, b, move |from_a, raw, log| match random(5) {
-            0 => vec![],
-            1 => {
-                let mut bad = raw.to_vec();
-                let i = random(bad.len());
-                bad[i] ^= 1 << random(8);
-                vec![(!from_a, bad), (!from_a, raw.to_vec())]
-            }
-            2 if !log.is_empty() => {
-                let (old_from_a, old) = log[random(log.len())].clone();
-                vec![(!old_from_a, old), (!from_a, raw.to_vec())]
-            }
-            _ => vec![(!from_a, raw.to_vec())],
-        })
-        .await;
-        let (mut one, mut other) = socket_pair(a, b, link).await;
-        assert_eq!((one.remote(), other.remote()), (link, link));
-
-        let mut buf = [0; 2048];
-        // Of the first end and the other.
-        let mut seen = [HashSet::new(), HashSet::new()];
-        for (from, to) in [(true, 0), (false, 1), (true, 2)] {
-            let (tx, rx) = if from {
-                (&mut one, &mut other)
-            } else {
-                (&mut other, &mut one)
+        runs.push(tokio::spawn(async move {
+            let (a, b) = (free_addr(), free_addr());
+            let mut rng = seed;
+            let mut random = move |n: usize| {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (rng >> 33) as usize % n
             };
-            let mut got = Vec::new();
-            for i in 0..200u32 {
-                tx.send(&message(i + to * 1000)).await.unwrap();
-                // Leaves time for all that arrives to do so.
-                while let Ok(n) = timeout(Duration::from_millis(2), rx.recv(&mut buf)).await {
-                    got.push(buf[..n.unwrap()].to_vec());
+            let (link, _) = between(a, b, move |from_a, raw, log| match random(5) {
+                0 => vec![],
+                1 => {
+                    let mut bad = raw.to_vec();
+                    let i = random(bad.len());
+                    bad[i] ^= 1 << random(8);
+                    vec![(!from_a, bad), (!from_a, raw.to_vec())]
+                }
+                2 if !log.is_empty() => {
+                    let (old_from_a, old) = log[random(log.len())].clone();
+                    vec![(!old_from_a, old), (!from_a, raw.to_vec())]
+                }
+                _ => vec![(!from_a, raw.to_vec())],
+            })
+            .await;
+            let (mut one, mut other) = socket_pair(a, b, link).await;
+            assert_eq!((one.remote(), other.remote()), (link, link));
+
+            let mut buf = [0; 2048];
+            // Of the first end and the other.
+            let mut seen = [HashSet::new(), HashSet::new()];
+            for (from, to) in [(true, 0), (false, 1), (true, 2)] {
+                let (tx, rx) = if from {
+                    (&mut one, &mut other)
+                } else {
+                    (&mut other, &mut one)
+                };
+                let mut got = Vec::new();
+                for i in 0..200u32 {
+                    tx.send(&message(i + to * 1000)).await.unwrap();
+                    // Leaves time for all that arrives to do so.
+                    while let Ok(n) = timeout(Duration::from_millis(2), rx.recv(&mut buf)).await {
+                        got.push(buf[..n.unwrap()].to_vec());
+                    }
+                }
+                assert!(got.len() > 120, "only {} arrived", got.len());
+                for m in got {
+                    let id = u32::from_be_bytes(m[..4].try_into().unwrap());
+                    assert!(m == message(id), "message {id}");
+                    // Those of the first round may come late, but none comes twice
+                    // or back to where it is from.
+                    assert_eq!(id / 1000 % 2, to % 2);
+                    assert!(seen[usize::from(from)].insert(id), "{id} repeated");
                 }
             }
-            assert!(got.len() > 120, "only {} arrived", got.len());
-            for m in got {
-                let id = u32::from_be_bytes(m[..4].try_into().unwrap());
-                assert!(m == message(id), "message {id}");
-                // Those of the first round may come late, but none comes twice
-                // or back to where it is from.
-                assert_eq!(id / 1000 % 2, to % 2);
-                assert!(seen[usize::from(from)].insert(id), "{id} repeated");
+            assert!(one.rejected() > 0 && other.rejected() > 0);
+            // Lost ones may still have been delivered since the second round.
+            while let Ok(n) = one.try_recv(&mut buf) {
+                let id = u32::from_be_bytes(buf[..4].try_into().unwrap());
+                assert!(buf[..n] == message(id), "message {id}");
+                assert_eq!(id / 1000, 1);
+                assert!(seen[0].insert(id), "{id} repeated");
             }
-        }
-        assert!(one.rejected() > 0 && other.rejected() > 0);
-        // Lost ones may still have been delivered since the second round.
-        while let Ok(n) = one.try_recv(&mut buf) {
-            let id = u32::from_be_bytes(buf[..4].try_into().unwrap());
-            assert!(buf[..n] == message(id), "message {id}");
-            assert_eq!(id / 1000, 1);
-            assert!(seen[0].insert(id), "{id} repeated");
-        }
+        }));
+    }
+    for run in runs {
+        run.await.unwrap();
     }
 }
 
@@ -381,9 +391,12 @@ async fn accepts_the_genuine_peer_among_recordings() {
 
     let (one, mut other) = socket_pair(free_addr(), victim, victim).await;
     one.send(b"new").await.unwrap();
-    let mut buf = [0; 100];
+    let mut buf = [0; 3];
     let n = timeout(LIMIT, other.recv(&mut buf)).await.unwrap().unwrap();
     assert_eq!(&buf[..n], b"new");
+    one.send(b"longer").await.unwrap();
+    let n = timeout(LIMIT, other.recv(&mut buf)).await.unwrap().unwrap();
+    assert_eq!(&buf[..n], b"lon");
     replay.abort();
 }
 

@@ -5,8 +5,8 @@
 //! negotiate: the two directions are independent, and a decoder can follow
 //! whatever the encoder at the other end uses.
 //!
-//! If the ends share a key, the announcements are sealed with it, and the random
-//! numbers in them make the keys of the session.
+//! If the ends share a key, the announcements are sealed with it, and the public
+//! keys in them make the keys of the session.
 
 use std::collections::hash_map::RandomState;
 #[cfg(feature = "secure")]
@@ -26,7 +26,7 @@ use crate::wire::HelloPacket;
 use super::channel::Channel;
 use super::demux::Datagram;
 #[cfg(feature = "secure")]
-use super::secure::{self, SharedKey};
+use super::secure::{self, Ephemeral, SharedKey};
 use super::TransportResult;
 
 /// Time between two announcements at first, and at most.
@@ -35,21 +35,21 @@ const MAX_PAUSE: Duration = Duration::from_millis(500);
 /// Datagrams kept that arrive before the handshake is over.
 const MAX_EARLY: usize = 1024;
 
-/// Random bytes that make the keys of a session unique.  Zero without a key.
-pub(super) type Salt = [u8; 16];
+/// Of X25519, made for one handshake.  Zero without a shared key.
+pub(super) type PublicKey = [u8; 32];
 
 /// An announcement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Hello {
     pub packet: HelloPacket,
-    pub salt: Salt,
+    pub key: PublicKey,
     /// The one received from the other end, zero if none was yet.
-    pub peer_salt: Salt,
+    pub peer_key: PublicKey,
 }
 
 impl Hello {
     /// The first one of a session.
-    fn first(config: &EncoderConfig, envelope: &Envelope) -> Self {
+    fn first(config: &EncoderConfig, key: PublicKey) -> Self {
         Self {
             packet: HelloPacket {
                 nonce: nonce(),
@@ -59,22 +59,18 @@ impl Hello {
                 field: config.field(),
                 confirmed: false,
             },
-            salt: match envelope {
-                Envelope::Plain => Salt::default(),
-                #[cfg(feature = "secure")]
-                Envelope::Sealed(_) => secure::random_salt(),
-            },
-            peer_salt: Salt::default(),
+            key,
+            peer_key: PublicKey::default(),
         }
     }
 
     /// Identifies the session of the end that sent this.
-    fn id(&self) -> (u32, Salt) {
-        (self.packet.nonce, self.salt)
+    fn id(&self) -> (u32, PublicKey) {
+        (self.packet.nonce, self.key)
     }
 
-    fn peer_id(&self) -> (u32, Salt) {
-        (self.packet.peer_nonce, self.peer_salt)
+    fn peer_id(&self) -> (u32, PublicKey) {
+        (self.packet.peer_nonce, self.peer_key)
     }
 }
 
@@ -108,8 +104,8 @@ impl Envelope {
             Self::Plain if HelloPacket::matches(raw) => {
                 HelloPacket::parse(raw).map(|packet| Hello {
                     packet,
-                    salt: Salt::default(),
-                    peer_salt: Salt::default(),
+                    key: PublicKey::default(),
+                    peer_key: PublicKey::default(),
                 })
             }
             #[cfg(feature = "secure")]
@@ -121,7 +117,7 @@ impl Envelope {
             Self::Sealed(key) => match key.open_hello(raw) {
                 Some(hello) => hello,
                 None if secure::is_hello(raw) || HelloPacket::matches(raw) => {
-                    return Opened::Unusable("it has another key or none".into())
+                    return Opened::Unusable("it has another key or version, or no key".into())
                 }
                 None => return Opened::Other,
             },
@@ -184,7 +180,14 @@ pub(super) async fn shake_hands(
     limit: Duration,
     envelope: Envelope,
 ) -> TransportResult<Established> {
-    let mut ours = Hello::first(config, &envelope);
+    // Dropped at the end, so that nobody can derive the keys again.
+    #[cfg(feature = "secure")]
+    let secret = matches!(envelope, Envelope::Sealed(_)).then(Ephemeral::new);
+    #[cfg(feature = "secure")]
+    let public = secret.as_ref().map_or([0; 32], Ephemeral::public);
+    #[cfg(not(feature = "secure"))]
+    let public = PublicKey::default();
+    let mut ours = Hello::first(config, public);
     let mut channel = Channel::new(Arc::new(socket));
     let socket = Arc::clone(&channel.socket);
     let mut peer = None;
@@ -232,14 +235,18 @@ pub(super) async fn shake_hands(
             Opened::Hello(theirs) if theirs.id() == ours.id() => continue,
             Opened::Hello(theirs) => {
                 if ours.peer_id() != theirs.id() {
+                    #[cfg(feature = "secure")]
+                    if let (Envelope::Sealed(key), Some(secret)) = (&envelope, &secret) {
+                        let Some(keys) = key.session(secret, &theirs.key) else {
+                            unusable = Some(BAD_KEY.into());
+                            continue;
+                        };
+                        channel.keys = Some(Arc::new(keys));
+                    }
                     // What came before was from an earlier session of the peer.
                     early.clear();
-                    (ours.packet.peer_nonce, ours.peer_salt) = theirs.id();
+                    (ours.packet.peer_nonce, ours.peer_key) = theirs.id();
                     pause = FIRST_PAUSE;
-                    #[cfg(feature = "secure")]
-                    if let Envelope::Sealed(key) = &envelope {
-                        channel.keys = Some(Arc::new(key.session(&ours.salt, &theirs.salt)));
-                    }
                 }
                 peer = Some(theirs.packet);
                 ours.packet.confirmed = theirs.peer_id() == ours.id();
@@ -284,6 +291,9 @@ pub(super) async fn shake_hands(
     }
 }
 
+#[cfg(feature = "secure")]
+const BAD_KEY: &str = "its public key is unusable";
+
 /// Peers whose handshake may be under way at once.  One that is pushed out only
 /// has to announce itself again.
 #[cfg(feature = "secure")]
@@ -315,11 +325,13 @@ pub(super) async fn accept(
     key: SharedKey,
 ) -> TransportResult<(Channel, SocketAddr, Vec<Datagram>)> {
     let envelope = Envelope::Sealed(key.clone());
-    let first = Hello::first(config, &envelope);
+    // Dropped at the end, so that nobody can derive the keys again.
+    let secret = Ephemeral::new();
+    let first = Hello::first(config, secret.public());
     let socket = Arc::new(socket);
     let give_up = Instant::now().checked_add(limit);
     // Those that announced themselves, with the answer and the keys.  They may
-    // be recordings: only one that has used our salt is known to be genuine.
+    // be recordings: only one that has used our public key is known to be genuine.
     let mut candidates: VecDeque<Candidate> = VecDeque::new();
     let mut unusable = None;
     let mut buf = vec![0u8; 65536];
@@ -365,14 +377,20 @@ pub(super) async fn accept(
             Opened::Hello(theirs) if theirs.id() == first.id() => continue,
             Opened::Hello(theirs) => {
                 let known = |c: &Candidate| c.addr == from && c.ours.peer_id() == theirs.id();
-                let i = candidates.iter().position(known).unwrap_or_else(|| {
+                let i = if let Some(i) = candidates.iter().position(known) {
+                    i
+                } else {
+                    let Some(keys) = key.session(&secret, &theirs.key) else {
+                        unusable = Some((from, BAD_KEY.into()));
+                        continue;
+                    };
                     if candidates.len() == MAX_CANDIDATES {
                         candidates.pop_front();
                     }
                     let mut ours = first;
-                    (ours.packet.peer_nonce, ours.peer_salt) = theirs.id();
+                    (ours.packet.peer_nonce, ours.peer_key) = theirs.id();
                     let mut channel = Channel::new(Arc::clone(&socket));
-                    channel.keys = Some(Arc::new(key.session(&ours.salt, &theirs.salt)));
+                    channel.keys = Some(Arc::new(keys));
                     candidates.push_back(Candidate {
                         addr: from,
                         ours,
@@ -382,7 +400,7 @@ pub(super) async fn accept(
                         repeats: REPEAT_ANSWER,
                     });
                     candidates.len() - 1
-                });
+                };
                 let ours = &mut candidates[i].ours;
                 ours.packet.confirmed = theirs.peer_id() == ours.id();
                 if !(ours.packet.confirmed && theirs.packet.confirmed) {
@@ -394,7 +412,7 @@ pub(super) async fn accept(
                 unusable = Some((from, why));
                 continue;
             }
-            // Data shows as well that the peer has our salt.
+            // Data shows as well that the peer has our public key.
             Opened::Other => {
                 let opened = candidates.iter().enumerate().find_map(|(i, c)| {
                     if c.addr != from {

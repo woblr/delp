@@ -6,7 +6,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 
 1. **Pacing on shared links.** Up to four paced flows share the links in the tests evenly. On 960 random links (500–10 000 packets/s, 8–200 ms RTT, queues from 12 packets to 4 round trips, 1–8 flows, simulated) more than 20 % of the packets are dropped in 0 of 160 cases with one flow, 7 with two, 13 with three and 81 with eight: with several flows a queue that never empties hides what the round trip would be without it. Next to a modelled TCP flow a paced one gets only 1–12 % of a link with a long queue. Real networks and real TCP are untested. All of that has to come before turning pacing on by default.
 2. **GF(2⁴) over long distances.** Its Vandermonde coefficients repeat every 15 IDs, so symbols that far apart cannot be told apart by packets that cover both. GF(2⁸) avoids this by choosing which symbols share a packet; with 15 per packet that costs too much. Seeded random coefficients may be the answer here.
-3. **Forward secrecy.** Sessions with a key derive theirs from the shared key alone, so whoever gets it can decrypt what was recorded before. An established protocol such as Noise would replace delp's own handshake, but it needs the two ends to agree on who starts.
+3. **An independent review of the encryption.** The primitives are established ones, the handshake around them is delp's own. An established protocol such as Noise would replace it, but it needs the two ends to agree on who starts.
 4. **AVX2 in CI, GFNI / AVX-512 kernels.**
 5. **WebAssembly bindings, and the pacer in the C interface.**
 
@@ -48,7 +48,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | 1200/s, 50 ms, queue 16 | 1 % → 1 % | 2 % → 2 % | 58 % → 4 % |
 
   Over a link with random loss a 3 s transfer takes 4–8 % longer.
-- Encryption and authentication with a shared key (`SessionBuilder::key` and `SecureSocket`, feature `secure`; `--key-file` of `delp send` and `delp recv`).
+- Encryption and authentication with a shared key (`SessionBuilder::key` and `SecureSocket`, feature `secure`; `--key-file` of `delp send` and `delp recv`), with forward secrecy (X25519).
 - Messages of any length (`send_message` / `recv_message`). Each starts in a symbol of its own, which wastes the rest of the last symbol but keeps a lost symbol from damaging a second message. Packing several short messages into one symbol is not done.
 - Session handshake (`SessionBuilder::connect`). Each end announces what it sends and the decoder at the other end follows, so there is nothing to negotiate. A new session does not connect to an old one at the other end, whose decoder would take its symbols for repetitions.
 - `FecSender::flush` repairs the end of a stream, and `FecReceiver` answers a coded packet within 10 ms even if the feedback policy stays silent. 1500 streams each with `build_adaptive`, one symbol per ms, over an emulated 25 ms one-way delay with the loss below in both directions (500 streams for "no repair"). "Loop" is `send_coded` every 20 ms until the window is empty, which was the only way before. Latency is from the last `send_source` to the delivery of the last symbol:
