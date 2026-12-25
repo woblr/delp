@@ -151,6 +151,7 @@ export async function load(source) {
       config.setBigUint64(OUT + 32, micros("maxWait", options.maxWait), true);
     }
     int(40, "maxMessageLength");
+    flag(44, "unordered");
     check(construct(OUT, NEW));
     return view().getUint32(NEW, true);
   }

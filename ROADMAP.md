@@ -8,6 +8,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 2. **An independent review of the encryption.** The primitives are established ones, the handshake around them is delp's own. An established protocol such as Noise would replace it, but it needs the two ends to agree on who starts.
 3. **AVX-512, and GF(2⁴) sums on aarch64.** The GFNI kernel uses 32-byte vectors; 64-byte ones need Rust 1.89 for the target feature. On aarch64 GF(2⁴) still goes through the symbols one by one. CI has no guaranteed GFNI: some of its x86-64 runners have it and some do not, and the kernel is only tested on those that do.
 4. **JavaScript in real browsers.** `delp-js` is only tested in Node.js, over a simulated link. Missing are a run in browsers over WebRTC or WebTransport, where timers are coarser than pacing would like, and a package on npm. Rust's own tests do not run on WebAssembly either; a test compares the SIMD code with the portable one instead.
+5. **A UDP tunnel in the CLI,** so that programs that know nothing of delp (games, calls, a VPN) can use it over a lossy link. Unordered delivery and messages are there. Missing is a way to send short datagrams without padding each to a full symbol.
 
 ## Done
 
@@ -135,6 +136,17 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | 64, 64, 0 % | 14 → 32 | 36 → 37 |
 
   Three later runs, with other programs using the machine, were slower overall, but encoding with a window of 64 and 1024-byte symbols always gained about a factor of 9.
+- Unordered delivery (`unordered`), for symbols, messages, C and JavaScript. A lost symbol no longer holds up those after it. `HybridFecRate` with a margin of 1.25 unless noted, a window of 128, a 25 ms one-way delay, one symbol per ms, a million symbols each. The packets sent and the residual loss are exactly the same in both cases:
+
+  | Loss, burst | Mean latency | p99 latency | Later than 60 ms or lost |
+  |---|---|---|---|
+  | 1 %, 1 | 29.1 → 25.3 ms | 71 → 25 ms | 3.24 % → 0.35 % |
+  | 5 %, 3 | 36.3 → 27.3 ms | 109 → 83 ms | 13.3 % → 3.4 % |
+  | 10 %, 5 | 40.5 → 29.9 ms | 129 → 106 ms | 18.3 % → 6.8 % |
+  | 20 %, 5 | 45.8 → 33.7 ms | 148 → 129 ms | 23.5 % → 10.7 % |
+  | 5 %, 3, FEC 1:4, one symbol per 5 ms | 41.2 → 30.7 ms | 290 → 205 ms | 11.8 % → 3.8 % |
+
+  The longest latency stays the same: it is that of the last symbol to be recovered.
 
 ## Tried or considered, not worth it for now
 

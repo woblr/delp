@@ -93,6 +93,10 @@ typedef struct delp_config {
     uint64_t max_wait_us;
     /* Longest message to accept, in bytes (default: 16 MiB). */
     size_t max_message_len;
+    /* If not 0, deliver each message or symbol as soon as it is there, even if
+     * earlier ones are missing (default: 0).  With `max_wait_us`, missing ones
+     * are given up on that long after a later one has arrived. */
+    int unordered;
 } delp_config;
 
 void delp_config_init(delp_config *config);
@@ -165,10 +169,12 @@ int delp_decoder_timeout(delp_decoder *decoder, uint64_t now_us);
 int delp_decoder_poll_feedback(delp_decoder *decoder, const uint8_t **packet, size_t *len);
 
 /* Get the next message.  Returns 1, or 0 if there is none.  Messages come in
- * order; those that could not be recovered or are too long are left out. */
+ * order unless `unordered` is set; those that could not be recovered or are too
+ * long are left out. */
 int delp_decoder_poll_message(delp_decoder *decoder, const uint8_t **data, size_t *len);
 /* Get the next symbol, if the sender uses delp_encoder_send_symbol().  They are
- * numbered from 0; a jump means that those in between could not be recovered. */
+ * numbered from 0; a jump means that those in between could not be recovered,
+ * or with `unordered` that they may still come. */
 int delp_decoder_poll_symbol(delp_decoder *decoder, uint32_t *id, const uint8_t **data,
                              size_t *len);
 

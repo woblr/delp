@@ -161,6 +161,7 @@ pub struct SessionBuilder {
     backpressure: BackpressureMode,
     feedback_every: Option<u32>,
     max_wait: Option<Duration>,
+    unordered: bool,
     envelope: Envelope,
 }
 
@@ -176,6 +177,7 @@ impl Default for SessionBuilder {
             backpressure: BackpressureMode::Reject,
             feedback_every: None,
             max_wait: None,
+            unordered: false,
             envelope: Envelope::Plain,
         }
     }
@@ -228,6 +230,14 @@ impl SessionBuilder {
     /// [`DecoderConfigBuilder::max_wait`](crate::config::DecoderConfigBuilder::max_wait).
     pub fn max_wait(mut self, limit: Duration) -> Self {
         self.max_wait = Some(limit);
+        self
+    }
+
+    /// Deliver each symbol, and each message, as soon as it is there, even if
+    /// earlier ones are missing (default: `false`).  See
+    /// [`DecoderConfigBuilder::unordered`](crate::config::DecoderConfigBuilder::unordered).
+    pub fn unordered(mut self, on: bool) -> Self {
+        self.unordered = on;
         self
     }
 
@@ -300,8 +310,8 @@ impl SessionBuilder {
     ///
     /// The two ends need not be configured alike: what is set here applies to
     /// what this end sends, and its decoder follows the symbol size, the field
-    /// and the window that the peer announces.  Only `feedback_every` and
-    /// `max_wait` apply to what it receives.
+    /// and the window that the peer announces.  Only `feedback_every`,
+    /// `max_wait` and `unordered` apply to what it receives.
     ///
     /// The ends may start in any order.  Waits for the peer for at most `limit`,
     /// then fails with [`ErrorKind::TimedOut`](std::io::ErrorKind::TimedOut).
@@ -328,7 +338,8 @@ impl SessionBuilder {
         let peer = &established.peer;
         let mut dec_cfg = DecoderConfig::builder(usize::from(peer.symbol_size))
             .field(peer.field)
-            .max_matrix_rows(usize::from(peer.window).max(512));
+            .max_matrix_rows(usize::from(peer.window).max(512))
+            .unordered(self.unordered);
         if let Some(limit) = self.max_wait {
             dec_cfg = dec_cfg.max_wait(limit);
         }
@@ -378,7 +389,8 @@ impl SessionBuilder {
 
         let mut dec_cfg = DecoderConfig::builder(self.symbol_size)
             .field(self.field)
-            .feedback_every(self.feedback_every.unwrap_or(feedback_every));
+            .feedback_every(self.feedback_every.unwrap_or(feedback_every))
+            .unordered(self.unordered);
         if let Some(limit) = self.max_wait {
             dec_cfg = dec_cfg.max_wait(limit);
         }

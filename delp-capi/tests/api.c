@@ -102,6 +102,7 @@ static void settings(void) {
     CHECK(c.strategy == DELP_VANDERMONDE && c.evict_oldest == 0);
     CHECK(c.fec_numer == 0 && c.fec_denom == 0 && c.pacing == 0);
     CHECK(c.max_wait_us == 0 && c.max_message_len == 16 << 20);
+    CHECK(c.unordered == 0);
 }
 
 static void window_and_rate(delp_config c) {
@@ -203,6 +204,47 @@ static void lose_one(delp_config c, uint64_t max_wait_us, int repair) {
     delp_decoder_free(d);
 }
 
+/* The first packet of a message of three symbols arrives last, after one of a
+ * single symbol. */
+static void unordered(delp_config c) {
+    static const int order[] = {1, 3, 2, 0};
+    uint8_t message[120], packets[4][100];
+    size_t lens[4];
+    uint32_t id;
+    for (size_t i = 0; i < sizeof message; i++) message[i] = (uint8_t)i;
+    c.symbol_size = 50;
+    c.fec_numer = 0;
+    c.fec_denom = 1;
+    c.unordered = 1;
+    delp_encoder *e = encoder(&c);
+    CHECK(delp_encoder_send_message(e, message, sizeof message) == DELP_OK);
+    CHECK(delp_encoder_send_message(e, "short", 5) == DELP_OK);
+    for (int i = 0; i < 4; i++) {
+        CHECK(delp_encoder_poll_packet(e, 0, &data, &len) == 1 && len <= 100);
+        memcpy(packets[i], data, len);
+        lens[i] = len;
+    }
+    delp_decoder *d = decoder(&c);
+    for (int i = 0; i < 4; i++) {
+        CHECK(delp_decoder_receive(d, packets[order[i]], lens[order[i]], 0) == DELP_OK);
+        CHECK(delp_decoder_poll_message(d, &data, &len) == (i == 1 || i == 3));
+        if (i == 1) CHECK(len == 5 && memcmp(data, "short", 5) == 0);
+        if (i == 3) CHECK(len == sizeof message && memcmp(data, message, len) == 0);
+    }
+    CHECK(delp_decoder_poll_message(d, &data, &len) == 0);
+    delp_decoder_free(d);
+
+    d = decoder(&c);
+    for (int i = 0; i < 4; i++) {
+        CHECK(delp_decoder_receive(d, packets[order[i]], lens[order[i]], 0) == DELP_OK);
+        CHECK(delp_decoder_poll_symbol(d, &id, &data, &len) == 1);
+        CHECK(id == (uint32_t)order[i] && len == 50);
+        CHECK(delp_decoder_poll_symbol(d, &id, &data, &len) == 0);
+    }
+    delp_encoder_free(e);
+    delp_decoder_free(d);
+}
+
 static void long_messages(delp_config c) {
     static uint8_t message[50000];
     for (size_t i = 0; i < sizeof message; i++) message[i] = (uint8_t)(i * 31 % 251);
@@ -299,6 +341,7 @@ int main(void) {
         config.window = 128;
         config.strategy = DELP_VANDERMONDE;
         long_messages(config);
+        unordered(config);
     }
     for (int code = -10; code <= 1; code++) CHECK(strlen(delp_strerror(code)) > 5);
     CHECK(strcmp(delp_strerror(DELP_ERR_WINDOW_FULL), delp_strerror(DELP_ERR_SIZE)) != 0);

@@ -1,4 +1,7 @@
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{
+    collections::{btree_map::Entry, BTreeMap},
+    vec::Vec,
+};
 
 use crate::policy::SourceSymbolId;
 use bytes::Bytes;
@@ -25,13 +28,21 @@ impl SymbolBuffer {
 
     // ── Write ────────────────────────────────────────────────────────────
 
-    /// Store a symbol.  Silently drops duplicates (already-delivered IDs).
+    /// Store a symbol.  Returns `false` if it is dropped because it is already
+    /// here, was delivered or has been given up on.
     ///
     /// The last ID is never assigned by an encoder.  It is dropped as well,
     /// since delivering it would wrap `next_delivery_id` back to 0.
-    pub fn insert(&mut self, id: SourceSymbolId, data: Bytes) {
-        if id >= self.next_delivery_id && id != SourceSymbolId::MAX {
-            self.symbols.entry(id).or_insert(data);
+    pub fn insert(&mut self, id: SourceSymbolId, data: Bytes) -> bool {
+        if id < self.next_delivery_id || id == SourceSymbolId::MAX {
+            return false;
+        }
+        match self.symbols.entry(id) {
+            Entry::Vacant(entry) => {
+                entry.insert(data);
+                true
+            }
+            Entry::Occupied(_) => false,
         }
     }
 

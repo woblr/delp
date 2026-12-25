@@ -168,6 +168,82 @@ proptest! {
         prop_assert!(arrived.keys().all(|&id| id < expected));
     }
 
+    /// Unordered delivery is the same as ordered delivery but for the time: every
+    /// symbol comes once, those that arrive come at once, and the same ones are
+    /// reported missing.  The sender cannot tell the difference.
+    #[test]
+    fn unordered_delivers_the_same_symbols_at_once(
+        (field, strategy, window) in code(),
+        max_wait in prop::option::of(0u64..40),
+        lost in prop::collection::vec(prop::bool::weighted(0.3), 120),
+        delays in prop::collection::vec(0u64..12, 120),
+    ) {
+        use std::collections::BTreeSet;
+        use std::time::Duration;
+
+        let mut arrivals: Vec<(u64, Vec<u8>)> = stream(60, window, field, strategy, false)
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| !lost[*i])
+            .map(|(i, p)| (i as u64 + delays[i], p))
+            .collect();
+        arrivals.sort_by_key(|a| a.0);
+
+        let decoder = |unordered| {
+            let mut cfg = DecoderConfig::builder(SYM).field(field).unordered(unordered);
+            if let Some(s) = max_wait {
+                cfg = cfg.max_wait(Duration::from_secs(s));
+            }
+            DefaultDecoder::with_defaults(cfg.build().unwrap())
+        };
+        let (mut ordered, mut unordered) = (decoder(false), decoder(true));
+        let (mut in_order, mut delivered) = (BTreeSet::new(), BTreeSet::new());
+        let (mut gaps, mut same_gaps) = (Vec::new(), Vec::new());
+        for (now, p) in &arrivals {
+            let source = match DelpPacket::parse(p) {
+                Ok(DelpPacket::Source(p)) => Some(p.source_symbol_id),
+                _ => None,
+            };
+            let missing = source.filter(|&id| {
+                id >= unordered.next_delivery_id() && !delivered.contains(&id)
+            });
+            ordered.set_time(Duration::from_secs(*now));
+            unordered.set_time(Duration::from_secs(*now));
+            let (mut feedback, mut same_feedback) = (Vec::new(), Vec::new());
+            for ev in feed(&mut ordered, p) {
+                match ev {
+                    DecoderEvent::SourceReady { id, .. } => { in_order.insert(id); }
+                    DecoderEvent::UnrecoverableGap { first_missing, count } => {
+                        gaps.extend(first_missing..first_missing + count);
+                    }
+                    DecoderEvent::SendFeedback(raw) => feedback.push(raw),
+                }
+            }
+            for ev in feed(&mut unordered, p) {
+                match ev {
+                    DecoderEvent::SourceReady { id, data } => {
+                        prop_assert_eq!(&data[..], &sym(id)[..], "symbol {} corrupt", id);
+                        prop_assert!(!same_gaps.contains(&id), "{} was given up on", id);
+                        prop_assert!(delivered.insert(id), "{} came twice", id);
+                    }
+                    DecoderEvent::UnrecoverableGap { first_missing, count } => {
+                        same_gaps.extend(first_missing..first_missing + count);
+                    }
+                    DecoderEvent::SendFeedback(raw) => same_feedback.push(raw),
+                }
+            }
+            prop_assert_eq!(feedback, same_feedback);
+            prop_assert!(missing.is_none_or(|id| delivered.contains(&id)));
+            prop_assert_eq!(ordered.next_delivery_id(), unordered.next_delivery_id());
+            prop_assert_eq!(ordered.next_deadline(), unordered.next_deadline());
+            prop_assert!(in_order.is_subset(&delivered));
+        }
+        prop_assert_eq!(&gaps, &same_gaps);
+        let next = ordered.next_delivery_id();
+        prop_assert!(delivered.range(..next).eq(&in_order));
+        prop_assert!(gaps.iter().all(|id| !delivered.contains(id)));
+    }
+
     /// Whatever the network does to valid packets, what is delivered is
     /// correct and ascending, and every ID is delivered or reported missing.
     #[test]
