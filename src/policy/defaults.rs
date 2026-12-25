@@ -300,6 +300,16 @@ impl HybridFecRate {
         self
     }
 
+    /// As many of `packets` as [`Self::max_overhead`] permits, which count as sent.
+    fn spend(&mut self, packets: usize) -> usize {
+        let Some((_, budget)) = &mut self.max_overhead else {
+            return packets;
+        };
+        let packets = packets.min(*budget as usize);
+        *budget -= packets as f64;
+        packets
+    }
+
     /// Packets to send so that `needed` arrive with some certainty: the number
     /// expected to arrive exceeds `needed` by two standard deviations, taking
     /// losses as independent.
@@ -329,26 +339,24 @@ impl FecRateController for HybridFecRate {
         let mut proactive = self.acc as usize;
         self.acc -= proactive as f64;
 
-        let mut allowed = usize::MAX;
         if let Some((limit, budget)) = &mut self.max_overhead {
             *budget = (*budget + *limit).min(Self::OVERHEAD_BURST);
-            allowed = *budget as usize;
         }
-        proactive = proactive.min(allowed);
+        proactive = self.spend(proactive);
+        proactive + self.repair_packets_to_generate(state)
+    }
 
+    fn repair_packets_to_generate(&mut self, state: EncoderState<'_>) -> usize {
         let share = self
             .pending
             .div_ceil(2)
             .clamp(Self::MIN_REPAIR_PER_SOURCE, Self::MAX_REPAIR_PER_SOURCE);
-        let repair = self.pending.min(share).min(allowed - proactive);
+        let repair = self.spend(self.pending.min(share));
         if repair > 0 {
             self.pending -= repair;
             self.in_flight.push_back((state.next_source_id, repair));
         }
-        if let Some((_, budget)) = &mut self.max_overhead {
-            *budget -= (proactive + repair) as f64;
-        }
-        proactive + repair
+        repair
     }
 
     fn on_feedback(
@@ -632,6 +640,36 @@ mod tests {
             .map(|_| ctrl.coded_packets_to_generate(state))
             .collect();
         assert_eq!(sent, [8, 8, 7, 4, 2, 1, 0, 0]);
+    }
+
+    /// Repair does not have to wait for a symbol, but has the same limits.
+    #[test]
+    fn hybrid_repairs_between_symbols() {
+        let state = EncoderState {
+            window_size: 100,
+            ..dummy_state()
+        };
+        let mut ctrl = HybridFecRate::new(1.0, 1.0, 1.0).max_overhead(0.5);
+        assert_eq!(ctrl.repair_packets_to_generate(state), 0);
+        ctrl.on_feedback(state, 0.0, 6, 0);
+        let mut sent = || ctrl.repair_packets_to_generate(state);
+        assert_eq!([sent(), sent(), sent(), sent()], [3, 2, 1, 0]);
+
+        // What was sent is not sent again with the next symbol or report, and
+        // the budget of 32 is used up in the end.
+        ctrl.on_feedback(state, 0.0, 6, 0);
+        assert_eq!(ctrl.coded_packets_to_generate(state), 1);
+        let mut total = 7;
+        for i in 0..100 {
+            let state = EncoderState {
+                receiver_high_id: 100 + i,
+                next_source_id: 100 + i,
+                ..state
+            };
+            ctrl.on_feedback(state, 0.0, 50, 0);
+            total += ctrl.repair_packets_to_generate(state);
+        }
+        assert_eq!(total, 32);
     }
 
     /// A burst is repaired at once, but not one after the other.

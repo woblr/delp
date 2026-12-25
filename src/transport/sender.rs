@@ -10,7 +10,8 @@
 //!
 //! Redundancy is only sent along with source symbols, so nothing repairs the
 //! last ones of a stream.  Call [`FecSender::flush`] when there is nothing more
-//! to send for now.
+//! to send for now, and [`FecSender::answer_feedback`] while waiting for symbols
+//! that are far apart.
 
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
@@ -79,6 +80,7 @@ struct Path {
     coded_at: VecDeque<Duration>,
     /// Equations the receiver holds for symbols it is missing.
     unused: usize,
+    bytes_sent: u64,
 }
 
 impl Path {
@@ -88,11 +90,14 @@ impl Path {
             packets: PacedPath::unpaced(Duration::ZERO),
             coded_at: VecDeque::new(),
             unused: 0,
+            bytes_sent: 0,
         }
     }
 
-    /// A packet was sent: this source symbol, or a coded packet.
-    fn on_send(&mut self, source: Option<SourceSymbolId>) {
+    /// A packet was sent, in a datagram of `len` bytes: this source symbol, or a
+    /// coded packet.
+    fn on_send(&mut self, source: Option<SourceSymbolId>, len: usize) {
+        self.bytes_sent += len as u64;
         let now = self.epoch.elapsed();
         self.packets.on_send(source, now);
         if source.is_none() {
@@ -288,8 +293,8 @@ where
             if id.is_none() {
                 self.pause().await?;
             }
-            self.channel.send_to(&raw, self.remote).await?;
-            self.path.on_send(id);
+            let len = self.channel.send_to(&raw, self.remote).await?;
+            self.path.on_send(id, len);
         }
         Ok(())
     }
@@ -373,9 +378,40 @@ where
         match self.encoder.generate_coded()? {
             None => Ok(false),
             Some(EncoderOutput::Coded(raw) | EncoderOutput::Source(raw)) => {
-                self.channel.send_to(&raw, self.remote).await?;
-                self.path.on_send(None);
+                let len = self.channel.send_to(&raw, self.remote).await?;
+                self.path.on_send(None, len);
                 Ok(true)
+            }
+        }
+    }
+
+    /// For the time `limit`, process feedback as it arrives and send at once the
+    /// repair packets that the [`FecRateController`] derives from it.
+    ///
+    /// Without this, they go along with the next source symbol.  Call it while
+    /// waiting for one if they are more than a few milliseconds apart.  Sends no
+    /// more packets than otherwise, only sooner.  While the [`CongestionControl`]
+    /// policy does not permit sending, repair is left to the next source symbol.
+    ///
+    /// Can be cancelled at any time, for example in a `select!` that also waits
+    /// for more data to send.  Repair that pacing holds back at that moment is
+    /// dropped, as if the link had lost it.
+    pub async fn answer_feedback(&mut self, limit: Duration) -> TransportResult<()> {
+        let end = sleep(limit);
+        tokio::pin!(end);
+        loop {
+            tokio::select! {
+                () = &mut end => return Ok(()),
+                res = self.wait_feedback() => res?,
+            }
+            if !self.encoder.can_send() {
+                continue;
+            }
+            for pkt in self.encoder.generate_repair()? {
+                let (EncoderOutput::Coded(raw) | EncoderOutput::Source(raw)) = pkt;
+                self.pause().await?;
+                let len = self.channel.send_to(&raw, self.remote).await?;
+                self.path.on_send(None, len);
             }
         }
     }
@@ -435,9 +471,9 @@ where
             }
             if let Some(raw) = &flush.packet {
                 if let Poll::Ready(res) = self.channel.poll_send_to(cx, raw, self.remote) {
-                    res?;
+                    let len = res?;
                     flush.packet = None;
-                    self.path.on_send(None);
+                    self.path.on_send(None, len);
                     continue;
                 }
             }
@@ -560,6 +596,11 @@ where
     pub fn receiver_id(&self) -> ReceiverId {
         self.receiver_id
     }
+
+    /// Bytes in all datagrams sent so far, without IP and UDP headers.
+    pub fn bytes_sent(&self) -> u64 {
+        self.path.bytes_sent
+    }
 }
 
 // ── futures_sink::Sink<Bytes> ─────────────────────────────────────────────
@@ -649,8 +690,8 @@ where
         while !self.pending.is_empty() {
             ready!(self.inner.poll_pause(cx))?;
             let (id, raw) = &self.pending[0];
-            ready!(self.inner.channel.poll_send_to(cx, raw, self.inner.remote))?;
-            self.inner.path.on_send(*id);
+            let len = ready!(self.inner.channel.poll_send_to(cx, raw, self.inner.remote))?;
+            self.inner.path.on_send(*id, len);
             self.pending.pop_front();
         }
         Poll::Ready(Ok(()))

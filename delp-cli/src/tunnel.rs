@@ -42,6 +42,11 @@ type Receiver = FecReceiver<LossAwareFeedbackPolicy>;
 /// Bytes in front of each datagram.
 const FLOW_LEN: usize = 4;
 const MAX_DATAGRAM: usize = 65_535;
+/// Without another datagram for this long, a repair packet takes its place, so
+/// that the loss of the last one is made up for or at least noticed.
+const GAP: Duration = Duration::from_millis(8);
+/// Only on links that lose at least this fraction of the packets.
+const GAP_MIN_LOSS: f64 = 0.005;
 /// Without another datagram for this long, the last ones are repaired without
 /// waiting for the next.
 const PAUSE: Duration = Duration::from_millis(50);
@@ -62,6 +67,9 @@ pub struct Config {
     pub window: usize,
     /// Coded packets per datagram at most, on average.
     pub max_overhead: f64,
+    /// Kilobits per second at most for repair packets that fill gaps between
+    /// datagrams, on top of `max_overhead`.
+    pub gap_kbps: u32,
     /// Consider the other end gone after this long without a message.
     pub silence: Duration,
 }
@@ -124,7 +132,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             Ok(session) => {
                 println!("connected to {}", session.sender().remote());
                 complaint.clear();
-                carry(session, &mut local, &mut outgoing, cfg.silence).await
+                carry(session, &mut local, &mut outgoing, &cfg).await
             }
             Err(TransportError::Io(e)) if is_permanent(e.kind()) => {
                 return Err(e).context("opening the tunnel's socket")
@@ -180,12 +188,14 @@ async fn carry(
     session: Session,
     local: &mut Local,
     outgoing: &mut mpsc::Receiver<Item>,
-    silence: Duration,
+    cfg: &Config,
 ) -> TransportError {
+    let silence = cfg.silence;
+    let mut allowance = Allowance::new(cfg.gap_kbps);
     let (mut tx, rx) = session.split();
     let mut rx = rx.max_message_len(FLOW_LEN + MAX_DATAGRAM);
     let result = tokio::select! {
-        result = send(&mut tx, outgoing, silence / 5) => result,
+        result = send(&mut tx, outgoing, &mut allowance, silence / 5) => result,
         result = receive(&mut rx, local, silence) => result,
     };
     match result {
@@ -199,6 +209,7 @@ enum Never {}
 async fn send(
     tx: &mut Sender,
     outgoing: &mut mpsc::Receiver<Item>,
+    allowance: &mut Allowance,
     keepalive: Duration,
 ) -> TransportResult<Never> {
     let mut message = Vec::new();
@@ -206,7 +217,7 @@ async fn send(
         let next = tokio::select! {
             biased;
             next = outgoing.recv() => next,
-            idle = idle(tx, keepalive) => {
+            idle = idle(tx, allowance, keepalive) => {
                 idle?;
                 None
             }
@@ -222,13 +233,61 @@ async fn send(
 
 /// While there is nothing to send: repair what was sent last.  Returns when it
 /// is time for a sign of life.
-async fn idle(tx: &mut Sender, keepalive: Duration) -> TransportResult<()> {
-    let until = Instant::now() + keepalive;
-    sleep(PAUSE.min(keepalive)).await;
+async fn idle(
+    tx: &mut Sender,
+    allowance: &mut Allowance,
+    keepalive: Duration,
+) -> TransportResult<()> {
+    let start = Instant::now();
+    let until = start + keepalive;
+    tx.answer_feedback(GAP).await?;
+    let encoder = tx.encoder();
+    if encoder.loss_rate() >= GAP_MIN_LOSS && encoder.window_size() > 0 && allowance.is_left() {
+        let before = tx.bytes_sent();
+        tx.send_coded().await?;
+        allowance.spend(tx.bytes_sent() - before);
+    }
+    let pause = PAUSE.min(keepalive).saturating_sub(start.elapsed());
+    tx.answer_feedback(pause).await?;
     tx.flush(until.saturating_duration_since(Instant::now()))
         .await?;
     tokio::time::sleep_until(until).await;
     Ok(())
+}
+
+/// Limits the packets sent to fill gaps, so that they cannot fill a slow link.
+struct Allowance {
+    bytes_per_sec: f64,
+    /// May fall below zero, as the size of a packet is only known afterwards.
+    bytes: f64,
+    updated: Instant,
+}
+
+impl Allowance {
+    /// IP and UDP headers.
+    const HEADERS: f64 = 28.0;
+
+    fn new(kbps: u32) -> Self {
+        let bytes_per_sec = f64::from(kbps) * 1000.0 / 8.0;
+        Self {
+            bytes_per_sec,
+            bytes: bytes_per_sec,
+            updated: Instant::now(),
+        }
+    }
+
+    /// Whether there is some left.  Up to that of one second accumulates.
+    fn is_left(&mut self) -> bool {
+        let now = Instant::now();
+        let new = (now - self.updated).as_secs_f64() * self.bytes_per_sec;
+        self.updated = now;
+        self.bytes = (self.bytes + new).min(self.bytes_per_sec);
+        self.bytes > 0.0
+    }
+
+    fn spend(&mut self, bytes: u64) {
+        self.bytes -= bytes as f64 + Self::HEADERS;
+    }
 }
 
 async fn receive(
@@ -473,6 +532,29 @@ impl<T> Table<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn gaps_are_filled_within_the_allowance() {
+        for (kbps, len, most) in [(128, 1400, 113), (128, 172, 600), (0, 100, 0)] {
+            let mut allowance = Allowance::new(kbps);
+            // One second's worth is there from the start.
+            let mut sent = 0;
+            for _ in 0..600 {
+                if allowance.is_left() {
+                    allowance.spend(len);
+                    sent += 1;
+                }
+                tokio::time::advance(Duration::from_secs(1) / 60).await;
+            }
+            // 16 kB/s for 10 s, and up to one packet more.
+            let limit = (f64::from(kbps) * 125.0 * 11.0 / (len as f64 + 28.0)) as u32 + 1;
+            assert!(sent <= limit, "{sent} packets of {len}");
+            assert!(
+                sent.abs_diff(most.min(limit)) <= 12,
+                "{sent} packets of {len}"
+            );
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn flows_that_are_not_used_make_room() {

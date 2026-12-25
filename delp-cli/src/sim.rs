@@ -45,6 +45,11 @@ pub struct Scenario {
     pub feedback_every: u32,
     /// With [`LossAwareFeedbackPolicy`]: the period while symbols are missing.
     pub feedback_busy: Option<u32>,
+    /// Send repair as soon as feedback asks for it, not with the next symbol.
+    pub repair_at_once: bool,
+    /// Send a coded packet once no symbol has followed the last one for this long
+    /// on a link that loses packets.
+    pub fill_gaps_us: Option<u64>,
     /// Average fraction of packets lost, in both directions.
     pub loss: f64,
     /// Mean number of consecutive packets lost.
@@ -172,6 +177,8 @@ impl Channel {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Event {
     Submit(u32),
+    /// No symbol has followed the last one for a while.
+    Gap,
     Data(Vec<u8>),
     Feedback(Vec<u8>),
     Deadline,
@@ -186,6 +193,9 @@ fn payload(sc: &Scenario, id: u32) -> (Bytes, usize) {
     symbol.resize(sc.symbol_size, 0);
     (symbol.into(), len)
 }
+
+/// Below this loss rate, gaps between symbols are not filled.
+pub const GAP_MIN_LOSS: f64 = 0.005;
 
 /// Mean burst length at which losses are independent of each other.
 pub fn independent_burst(loss: f64) -> f64 {
@@ -279,36 +289,52 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
     let mut deadline = None;
     while let Some(Reverse((now, _, ev))) = events.pop() {
         let time = Duration::from_micros(now);
-        let decoded = match ev {
+        // What the encoder sends, if this is an event at its end.
+        let sent = match &ev {
             Event::Submit(id) => {
+                let id = *id;
                 let (symbol, len) = payload(sc, id);
                 report.data_bytes += len as u64;
-                for out in enc.submit_source(symbol)? {
-                    let raw = match out {
-                        EncoderOutput::Source(b) => {
-                            report.source_sent += 1;
-                            b
-                        }
-                        EncoderOutput::Coded(b) => b,
-                    };
-                    report.sent += 1;
-                    report.sent_bytes += raw.len() as u64;
-                    match forward.send(now) {
-                        Some(at) => push(&mut events, at, Event::Data(raw)),
-                        None => report.channel_lost += 1,
-                    }
-                }
                 if id + 1 < total {
                     push(&mut events, now + sc.interval_us, Event::Submit(id + 1));
                 }
-                continue;
+                if let Some(gap) = sc.fill_gaps_us.filter(|&gap| gap < sc.interval_us) {
+                    push(&mut events, now + gap, Event::Gap);
+                }
+                enc.submit_source(symbol)?
+            }
+            Event::Gap if enc.loss_rate() >= GAP_MIN_LOSS => {
+                enc.generate_coded()?.into_iter().collect()
             }
             Event::Feedback(raw) => {
-                if let DelpPacket::Feedback(p) = DelpPacket::parse(&raw)? {
+                if let DelpPacket::Feedback(p) = DelpPacket::parse(raw)? {
                     enc.handle_feedback(0, &p);
                 }
-                continue;
+                if sc.repair_at_once {
+                    enc.generate_repair()?
+                } else {
+                    Vec::new()
+                }
             }
+            Event::Gap | Event::Data(_) | Event::Deadline => Vec::new(),
+        };
+        for out in sent {
+            let raw = match out {
+                EncoderOutput::Source(b) => {
+                    report.source_sent += 1;
+                    b
+                }
+                EncoderOutput::Coded(b) => b,
+            };
+            report.sent += 1;
+            report.sent_bytes += raw.len() as u64;
+            match forward.send(now) {
+                Some(at) => push(&mut events, at, Event::Data(raw)),
+                None => report.channel_lost += 1,
+            }
+        }
+        let decoded = match ev {
+            Event::Submit(_) | Event::Gap | Event::Feedback(_) => continue,
             Event::Data(raw) => {
                 dec.set_time(time);
                 match DelpPacket::parse(&raw)? {
@@ -435,6 +461,8 @@ mod tests {
             rate: Rate::Fixed(1, 2),
             feedback_every: 16,
             feedback_busy: None,
+            repair_at_once: false,
+            fill_gaps_us: None,
             loss: 0.1,
             burst: 4.0,
             interval_us: 1000,
@@ -572,6 +600,43 @@ mod tests {
         assert_eq!(unordered.latency_ms(0.85), 20.0);
         assert!(ordered.latency_ms(0.85) > 40.0);
         assert!(unordered.unusable(50_000) < ordered.unusable(50_000) / 2.0);
+    }
+
+    /// 60 symbols per second, as games send them.  Repair is late because it waits
+    /// for the next symbol, and because the loss is only noticed when one arrives.
+    /// The jitter keeps feedback from always arriving just before a symbol is sent.
+    #[test]
+    fn sparse_symbols_need_repair_between_them() {
+        let run = |burst, repair_at_once, fill_gaps_us| {
+            let sc = Scenario {
+                symbols: 10_000,
+                window: 128,
+                burst,
+                rate: Rate::Hybrid(1.25),
+                feedback_every: 32,
+                feedback_busy: Some(4),
+                interval_us: 16_667,
+                delay_us: 25_000,
+                jitter_us: 5000,
+                unordered: true,
+                repair_at_once,
+                fill_gaps_us,
+                ..scenario()
+            };
+            let r = simulate_many(&sc, MatrixStrategy::Vandermonde, 4).unwrap();
+            (r.unusable(100_000), r.overhead())
+        };
+        let independent = independent_burst(0.1);
+        let (late, overhead) = run(independent, false, None);
+        let (late_at_once, overhead_at_once) = run(independent, true, None);
+        println!("late: {late}, repair at once: {late_at_once}");
+        assert!(late_at_once < late * 0.75);
+        assert!((overhead_at_once - overhead).abs() < 0.02);
+
+        let (late, _) = run(3.0, true, None);
+        let (late_filled, _) = run(3.0, true, Some(8000));
+        println!("late, in bursts: {late}, gaps filled: {late_filled}");
+        assert!(late_filled < late / 2.5);
     }
 
     /// Leaving out the padding changes nothing but the size of the packets.

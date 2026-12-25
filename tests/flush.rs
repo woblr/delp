@@ -128,6 +128,38 @@ async fn flush_repairs_a_lost_tail() {
     }
 }
 
+/// The receiver reports the loss when the third symbol arrives, and nothing is
+/// sent after that one that could carry the repair along.
+#[tokio::test]
+async fn feedback_is_answered_between_symbols() {
+    let (tx_sock, rx_sock) = (bind().await, bind().await);
+    let rx_addr = rx_sock.local_addr().unwrap();
+    let link = link(tx_sock.local_addr().unwrap(), rx_addr, |fb, i| {
+        !fb && i == 1
+    })
+    .await;
+
+    let mut tx = FecSender::new(encoder(), tx_sock, link.addr);
+    let mut receiving = receive(receiver(rx_sock, link.addr), 3);
+    for i in 0..3 {
+        tx.send_source(payload(i)).await.unwrap();
+    }
+    let sent = tx.bytes_sent();
+    assert!(sent > 3 * SYM as u64);
+    tokio::select! {
+        res = &mut receiving => res.unwrap(),
+        res = tx.answer_feedback(LIMIT) => panic!("not repaired: {res:?}"),
+    }
+    assert!(tx.bytes_sent() > sent);
+
+    // Ends in time, and sends no more than was asked for.
+    tx.answer_feedback(Duration::from_millis(100))
+        .await
+        .unwrap();
+    let packets = link.data_packets.load(Ordering::SeqCst);
+    assert!((4..=7).contains(&packets), "{packets} packets");
+}
+
 /// Loses a third of everything, in both directions, including the repair.
 #[tokio::test]
 async fn flush_survives_loss_both_ways() {

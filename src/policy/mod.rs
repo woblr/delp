@@ -155,6 +155,15 @@ pub trait FecRateController: Send + 'static {
     /// immediately.  Returning 0 suppresses coded output for this symbol.
     fn coded_packets_to_generate(&mut self, state: EncoderState<'_>) -> usize;
 
+    /// Called when repair could be sent without waiting for the next source
+    /// symbol, by [`Encoder::generate_repair`](crate::codec::Encoder::generate_repair).
+    ///
+    /// Returns the number of coded packets that are worth sending now.  The
+    /// default is none.
+    fn repair_packets_to_generate(&mut self, _state: EncoderState<'_>) -> usize {
+        0
+    }
+
     /// Called when a feedback packet is received.
     fn on_feedback(
         &mut self,
