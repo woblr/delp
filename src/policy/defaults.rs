@@ -237,9 +237,12 @@ pub struct HybridFecRate {
 }
 
 impl HybridFecRate {
-    /// Repair packets sent along with one source packet.  Spreading them out
-    /// keeps one loss burst from taking all of them.
-    const REPAIR_PER_SOURCE: usize = 2;
+    /// Repair packets sent at least and at most along with one source packet, if
+    /// as many are needed.  In between it is half of them: the sooner they arrive
+    /// the better, but spreading them out keeps one loss burst from taking all,
+    /// and a slow link from being flooded.
+    const MIN_REPAIR_PER_SOURCE: usize = 2;
+    const MAX_REPAIR_PER_SOURCE: usize = 8;
     /// Repair packets sent at most for each one needed.
     const MAX_REPAIR_FACTOR: usize = 4;
 
@@ -302,7 +305,11 @@ impl FecRateController for HybridFecRate {
         let proactive = self.acc as usize;
         self.acc -= proactive as f64;
 
-        let repair = self.pending.min(Self::REPAIR_PER_SOURCE);
+        let share = self
+            .pending
+            .div_ceil(2)
+            .clamp(Self::MIN_REPAIR_PER_SOURCE, Self::MAX_REPAIR_PER_SOURCE);
+        let repair = self.pending.min(share);
         if repair > 0 {
             self.pending -= repair;
             self.in_flight.push_back((state.next_source_id, repair));
@@ -577,6 +584,20 @@ mod tests {
         let mut exact = HybridFecRate::new(0.0, 0.0, 1.0).repair_allowance(false);
         exact.on_feedback(state, 0.1, 4, 1);
         assert_eq!(drain(&mut exact, state), 3);
+    }
+
+    #[test]
+    fn hybrid_sends_half_of_the_repair_at_a_time() {
+        let mut ctrl = HybridFecRate::new(0.0, 0.0, 1.0);
+        let state = EncoderState {
+            window_size: 100,
+            ..dummy_state()
+        };
+        ctrl.on_feedback(state, 0.0, 30, 0);
+        let sent: Vec<_> = (0..8)
+            .map(|_| ctrl.coded_packets_to_generate(state))
+            .collect();
+        assert_eq!(sent, [8, 8, 7, 4, 2, 1, 0, 0]);
     }
 
     #[test]
