@@ -494,10 +494,9 @@ async fn stream<F: FecRateController>(
             tx.send(pkt).await?;
         }
 
-        // Pacing: without this the sender can overflow the receiver's socket
-        // buffer on loopback, which loses more than the configured loss rate.
+        // Feedback is only noticed when the runtime gets to look for it.
         if i % 32 == 31 {
-            sleep(Duration::from_micros(200)).await;
+            tokio::task::yield_now().await;
         }
     }
     tx.wait_for_window(0).await

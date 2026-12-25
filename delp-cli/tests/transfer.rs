@@ -244,20 +244,14 @@ fn extreme_loss_does_not_stall() {
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
 
-/// A slow link must be used well, not flooded: a sender that ignores the
-/// bottleneck loses most packets to its queue and may never finish.
-#[test]
-fn slow_link_is_not_flooded() {
-    let link = Link {
-        rate: 1200.0,
-        queue: 64.0,
-        delay: Duration::from_millis(25),
-    };
-    let data = data(1_500_000); // 1.2 s at best
+/// A link must be used well, not flooded: a sender that ignores the bottleneck
+/// loses most packets to its queue and may never finish.
+fn assert_uses_link_well(name: &str, link: Link, len: usize, limit: Duration) {
+    let data = data(len);
     let mut traffic = None;
     let start = Instant::now();
     let args = ["--timeout-secs", "20"];
-    let (send, recv, output) = transfer_via("slow_link", &data, &args, &[], |dest| {
+    let (send, recv, output) = transfer_via(name, &data, &args, &[], |dest| {
         let (addr, t) = emulate(link, dest);
         traffic = Some(t);
         addr
@@ -271,11 +265,34 @@ fn slow_link_is_not_flooded() {
     let offered = traffic.offered.load(Ordering::Relaxed);
     let dropped = traffic.dropped.load(Ordering::Relaxed);
     println!("{elapsed:?}, {dropped} of {offered} packets dropped");
-    assert!(elapsed < Duration::from_secs(6), "{elapsed:?}");
+    assert!(elapsed < limit, "{elapsed:?}");
     assert!(
         dropped * 100 < offered * 15,
         "{dropped} of {offered} dropped"
     );
+}
+
+#[test]
+fn slow_link_is_not_flooded() {
+    let link = Link {
+        rate: 1200.0,
+        queue: 64.0,
+        delay: Duration::from_millis(25),
+    };
+    // 1.2 s at best
+    assert_uses_link_well("slow_link", link, 1_500_000, Duration::from_secs(6));
+}
+
+/// Faster than timers can pace packet by packet.
+#[test]
+fn fast_link_is_not_flooded() {
+    let link = Link {
+        rate: 20_000.0,
+        queue: 400.0,
+        delay: Duration::from_millis(5),
+    };
+    // 1 s at best
+    assert_uses_link_well("fast_link", link, 20_000_000, Duration::from_secs(15));
 }
 
 /// Create a key file with `delp keygen`.
