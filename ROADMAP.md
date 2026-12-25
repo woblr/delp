@@ -6,7 +6,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 
 1. **Pacing on shared links.** Up to four paced flows share the links in the tests evenly. On 960 random links (500–10 000 packets/s, 8–200 ms RTT, queues from 12 packets to 4 round trips, 1–8 flows, simulated) more than 20 % of the packets are dropped in 0 of 160 cases with one flow, 7 with two, 13 with three and 81 with eight: with several flows a queue that never empties hides what the round trip would be without it. Next to a modelled TCP flow a paced one gets only 1–12 % of a link with a long queue. Real networks and real TCP are untested. All of that has to come before turning pacing on by default.
 2. **An independent review of the encryption.** The primitives are established ones, the handshake around them is delp's own. An established protocol such as Noise would replace it, but it needs the two ends to agree on who starts.
-3. **AVX2 in CI, GFNI / AVX-512 kernels.**
+3. **AVX2 in CI, GFNI / AVX-512 kernels.** `mul_acc_many_gf2_8` is where they belong: on x86-64 it still goes through the symbols one by one, and loads and stores the result each time. GF(2⁴) does so everywhere.
 4. **WebAssembly bindings, and the pacer in the C interface.**
 
 ## Done
@@ -79,6 +79,18 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | 10 %, 5, `HybridFecRate`, 128 | 6.4 %, 2154 ms | 0.005 %, 130 ms | 0.007 %, 129 ms |
 
   GF(2⁸) remains the default. Packets are as long with it, and encoding one over eight 64-byte symbols takes 0.85 µs instead of 0.79 µs.
+- Faster sums over many symbols on aarch64. Products over GF(2⁸) are computed with carry-less multiplication and added up unreduced, with `eor3` where the CPU has it, and reduced once at the end. `delp bench` on an Apple M1, best of 15 interleaved runs, MB/s:
+
+  | Window, symbol size, loss | Encode | Decode |
+  |---|---|---|
+  | 8, 1024, 0 % | 1153 → 1167 | 1586 → 1603 |
+  | 64, 1024, 0 % | 343 → 437 | 608 → 615 |
+  | 64, 1024, 10 % | 336 → 435 | 502 → 535 |
+  | 64, 1024, 30 % | 340 → 431 | 376 → 418 |
+  | 256, 1024, 10 % | 78 → 111 | 127 → 136 |
+  | 64, 64, 0 % | 54 → 67 | 36 → 35 |
+
+  On a Neoverse N2 the sum alone is as fast as before with 8 symbols of 1200 bytes and 12 % faster with 64 (16.0 instead of 14.2 GiB/s). With fewer than 8 the table lookups are kept, which are faster there on the M1.
 
 ## Tried or considered, not worth it for now
 

@@ -1,10 +1,13 @@
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 
 use bytes::Bytes;
+use smallvec::SmallVec;
 
 use crate::config::Field;
 use crate::error::{DelpError, Result};
-use crate::gf::simd::ops::{mul_acc_gf2_4, mul_acc_gf2_8, mul_scale_gf2_4, mul_scale_gf2_8};
+use crate::gf::simd::ops::{
+    mul_acc_gf2_4, mul_acc_gf2_8, mul_acc_many_gf2_8, mul_scale_gf2_4, mul_scale_gf2_8,
+};
 use crate::policy::SourceSymbolId;
 use crate::wire::ev::{EncodingVector, MAX_ID_SPAN};
 
@@ -138,6 +141,20 @@ fn mul_acc(dst: &mut [u8], src: &[u8], coef: u8, field: Field) {
     }
 }
 
+/// Payloads to add up, with their coefficients.
+type Terms<'a> = SmallVec<[(&'a [u8], u8); 64]>;
+
+fn mul_acc_many(dst: &mut [u8], terms: &Terms<'_>, field: Field) {
+    match field {
+        Field::Gf2_8 => mul_acc_many_gf2_8(dst, terms),
+        Field::Gf2_4 => {
+            for &(src, coef) in terms {
+                mul_acc_gf2_4(dst, src, coef);
+            }
+        }
+    }
+}
+
 fn gf_inv(v: u8, field: Field) -> Result<u8> {
     use crate::gf::{Field as GfField, Gf2_4, Gf2_8};
     if v == 0 {
@@ -229,13 +246,15 @@ impl DecodingMatrix {
             coefs: DenseCoefs::new(min, (max - min) as usize + 1),
             payload: payload.to_vec(),
         };
+        let mut known = Terms::new();
         for (i, &id) in ev.source_ids.iter().enumerate() {
             let c = ev.coefficient(i);
             match known_sources.get(&id) {
-                Some(data) => mul_acc(&mut row.payload, data, c, self.field),
+                Some(data) => known.push((data, c)),
                 None => row.coefs.coefs[(id - min) as usize] ^= c,
             }
         }
+        mul_acc_many(&mut row.payload, &known, self.field);
 
         self.insert_row(row)?;
         Ok(self.take_recovered())
@@ -332,12 +351,18 @@ impl DecodingMatrix {
     /// Reduce `row` against the matrix and insert it, keeping the matrix in
     /// reduced row-echelon form.  Linearly dependent rows are discarded.
     fn insert_row(&mut self, mut row: MatrixRow) -> Result<()> {
+        // No row has an entry in the pivot column of another, so subtracting
+        // one does not change the factors of those that follow.
+        let mut payloads = Terms::new();
         for (&pid, existing) in &self.rows {
             let c = row.coefs.get(pid);
             if c != 0 {
-                row.subtract_scaled(existing, c, self.field);
+                row.coefs.subtract_scaled(&existing.coefs, c, self.field);
+                payloads.push((&existing.payload, c));
             }
         }
+        mul_acc_many(&mut row.payload, &payloads, self.field);
+        drop(payloads);
 
         row.coefs.trim();
         let Some((pivot_id, pivot_coef)) = row.coefs.pivot() else {

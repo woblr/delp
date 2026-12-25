@@ -6,7 +6,9 @@
 
 use proptest::prelude::*;
 
-use delp::gf::simd::ops::{mul_acc_gf2_4, mul_acc_gf2_8, mul_scale_gf2_4, mul_scale_gf2_8};
+use delp::gf::simd::ops::{
+    mul_acc_gf2_4, mul_acc_gf2_8, mul_acc_many_gf2_8, mul_scale_gf2_4, mul_scale_gf2_8,
+};
 use delp::gf::simd::{mul_acc_gf2_4_reference, mul_acc_gf2_8_reference, mul_scale_gf2_8_reference};
 
 proptest! {
@@ -24,6 +26,25 @@ proptest! {
         let mut ref_dst  = vec![0u8; data.len()];
         mul_acc_gf2_8(&mut simd_dst, &data, coef);
         mul_acc_gf2_8_reference(&mut ref_dst, &data, coef);
+        prop_assert_eq!(simd_dst, ref_dst);
+    }
+
+    /// `mul_acc_many_gf2_8` matches the reference applied to one source after
+    /// the other, whatever `dst` holds before.
+    #[test]
+    fn mul_acc_many_gf2_8_matches_reference(
+        (dst, sources) in (0usize..=200).prop_flat_map(|len| {
+            let data = move || proptest::collection::vec(any::<u8>(), len);
+            (data(), proptest::collection::vec((data(), any::<u8>()), 0..=40))
+        }),
+    ) {
+        let mut simd_dst = dst.clone();
+        let mut ref_dst = dst;
+        let refs: Vec<(&[u8], u8)> = sources.iter().map(|(s, c)| (&s[..], *c)).collect();
+        mul_acc_many_gf2_8(&mut simd_dst, &refs);
+        for (src, coef) in &sources {
+            mul_acc_gf2_8_reference(&mut ref_dst, src, *coef);
+        }
         prop_assert_eq!(simd_dst, ref_dst);
     }
 
