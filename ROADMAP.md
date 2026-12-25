@@ -4,18 +4,17 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 
 ## Next
 
-1. **Measure CI against `delp sim`.** Fail when residual loss in a few fixed scenarios gets worse. CI already sends a file through an emulated 10 Mbit/s bottleneck (`slow_link_is_not_flooded`).
-2. **Size the proactive rate by burst length as well as loss.** The receiver knows the burst lengths but feedback does not carry them, so this needs a place in the wire format or an estimate from the selective acknowledgments.
-3. **Congestion control for library users.** `delp send` has it (`delp-cli/src/pace.rs`), but the `CongestionControl` trait has no notion of time, so the async transport cannot use it. It also has not been tested for fairness against TCP or other flows, or on a real network.
-4. **GF(2⁴) over long distances.** Its Vandermonde coefficients repeat every 15 IDs, so symbols that far apart cannot be told apart by packets that cover both. GF(2⁸) avoids this by choosing which symbols share a packet; with 15 per packet that costs too much. Seeded random coefficients may be the answer here.
-5. **Session handshake, variable-length payloads.** Both ends must be configured identically today.
-6. **Packet authentication**, using an established crate.
-7. **AVX2 in CI, GFNI / AVX-512 kernels.**
-8. **C and WebAssembly bindings.**
+1. **Size the proactive rate by burst length as well as loss.** The receiver knows the burst lengths but feedback does not carry them, so this needs a place in the wire format or an estimate from the selective acknowledgments.
+2. **Congestion control for library users.** `delp send` has it (`delp-cli/src/pace.rs`), but the `CongestionControl` trait has no notion of time, so the async transport cannot use it. It also has not been tested for fairness against TCP or other flows, or on a real network.
+3. **GF(2⁴) over long distances.** Its Vandermonde coefficients repeat every 15 IDs, so symbols that far apart cannot be told apart by packets that cover both. GF(2⁸) avoids this by choosing which symbols share a packet; with 15 per packet that costs too much. Seeded random coefficients may be the answer here.
+4. **Session handshake, variable-length payloads.** Both ends must be configured identically today.
+5. **Packet authentication**, using an established crate.
+6. **AVX2 in CI, GFNI / AVX-512 kernels.**
+7. **C and WebAssembly bindings.**
 
 ## Done
 
-- Network simulator.
+- Network simulator, and CI checks against it: `recovery_does_not_regress` fails when a few fixed scenarios lose more symbols or take longer, `slow_link_is_not_flooded` when a file transfer floods a 10 Mbit/s bottleneck.
 - Late recovery of evicted symbols. With 10 % loss in bursts of 5, FEC 1:2 and a window of 64, residual loss went from 0.28 % to 0.019 % with the same packets. The maximum delivery latency went from 111 to 182 ms.
 - `HybridFecRate` and `LossAwareFeedbackPolicy`. Over a million symbols with 10 % loss in bursts of 5 and a window of 128: 0.005 % residual loss and a p99 latency of 153 ms at 22 % overhead, against 0.35 % and 626 ms for a fixed 1:5 at 20 %.
 - Flow control and repair in `delp send`. A transfer completes at any loss rate as long as some packets get through both ways. A 5 MB file at 40 % loss used to fail every time.

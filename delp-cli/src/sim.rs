@@ -509,4 +509,47 @@ mod tests {
         let with = simulate(&scenario(), MatrixStrategy::Vandermonde).unwrap();
         assert!(with.residual_loss() < without.residual_loss() / 5.0);
     }
+
+    /// Recovery must not get worse.  At a fixed rate the packets lost depend on
+    /// the seed only, so the limits can be close to what was measured.
+    #[test]
+    fn recovery_does_not_regress() {
+        use MatrixStrategy::{Cauchy, Vandermonde};
+        // strategy, window, coded packets per source packet, loss, burst, jitter
+        // in ms; most symbols that may stay undelivered, highest p99 latency in ms
+        let cases = [
+            (Vandermonde, 32, (1, 2), 0.1, 4.0, 0, 28, 56.0),
+            (Vandermonde, 64, (1, 5), 0.05, 1.06, 0, 0, 34.0),
+            (Vandermonde, 64, (1, 3), 0.05, 3.0, 10, 0, 64.0),
+            (Vandermonde, 128, (1, 2), 0.2, 20.0, 0, 490, 455.0),
+            (Cauchy, 128, (1, 2), 0.2, 20.0, 0, 490, 455.0),
+            (Vandermonde, 512, (1, 4), 0.1, 40.0, 0, 340, 1780.0),
+            (Vandermonde, 1024, (1, 4), 0.1, 100.0, 0, 750, 2730.0),
+        ];
+        let results = std::thread::scope(|scope| {
+            let runs = cases.map(|(strategy, window, (n, d), loss, burst, jitter_ms, ..)| {
+                scope.spawn(move || {
+                    let sc = Scenario {
+                        symbols: 10_000,
+                        window,
+                        rate: Rate::Fixed(n, d),
+                        loss,
+                        burst,
+                        jitter_us: jitter_ms * 1000,
+                        ..scenario()
+                    };
+                    simulate_many(&sc, strategy, 2).unwrap()
+                })
+            });
+            runs.map(|run| run.join().unwrap())
+        });
+        let mut worse = 0;
+        for (case, r) in cases.iter().zip(results) {
+            let (.., max_undelivered, max_p99) = *case;
+            let p99 = r.latency_ms(0.99);
+            println!("{case:?}: {} undelivered, p99 {p99} ms", r.undelivered);
+            worse += u32::from(r.undelivered > max_undelivered || p99 > max_p99);
+        }
+        assert_eq!(worse, 0, "scenarios got worse, see the output above");
+    }
 }
