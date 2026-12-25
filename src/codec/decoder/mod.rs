@@ -292,10 +292,16 @@ impl<P: FeedbackPolicy> Decoder<P> {
 
     fn maybe_send_feedback(&mut self, events: &mut Vec<DecoderEvent>) {
         let state = self.make_state();
-        if !self.feedback_policy.should_send_feedback(state) {
-            return;
+        if self.feedback_policy.should_send_feedback(state) {
+            events.push(DecoderEvent::SendFeedback(self.feedback()));
         }
+    }
 
+    /// A feedback packet describing the current state.
+    ///
+    /// The feedback policy only runs when a packet arrives.  Use this to report
+    /// at other times, such as when the sender has gone quiet.
+    pub fn feedback(&self) -> Vec<u8> {
         let next = self.buffer.next_delivery_id;
         let acked: Vec<u32> = self
             .buffer
@@ -304,14 +310,14 @@ impl<P: FeedbackPolicy> Decoder<P> {
             .collect();
         let nb_missing = self.count_missing();
 
-        let pkt = FeedbackPacket::build(
+        FeedbackPacket::build(
             next,
             nb_missing,
             self.matrix.row_count() as u32,
             self.loss.loss_rate(),
             &acked,
-        );
-        events.push(DecoderEvent::SendFeedback(pkt.serialise()));
+        )
+        .serialise()
     }
 
     fn count_missing(&self) -> u32 {

@@ -65,11 +65,13 @@ enum Command {
         dest: SocketAddr,
         #[arg(long, default_value = "1024")]
         symbol_size: usize,
-        #[arg(long, default_value = "32")]
+        /// Symbols in flight at most; limits throughput to window / round-trip time.
+        #[arg(long, default_value = "128")]
         window: usize,
-        /// FEC redundancy ratio numer:denom — e.g. "1:2" = one coded per two source.
-        #[arg(long, default_value = "1:2")]
-        fec: String,
+        /// Fixed FEC redundancy ratio numer:denom — e.g. "1:2" = one coded per
+        /// two source.  Default: adapt to the measured loss.
+        #[arg(long)]
+        fec: Option<String>,
         /// Galois field strategy.
         #[arg(long, value_enum, default_value_t = Strategy::Vandermonde)]
         strategy: Strategy,
@@ -82,6 +84,9 @@ enum Command {
         /// Drop a fraction of source and coded packets before they hit the wire (0.0..=1.0).
         #[arg(long, default_value = "0.0")]
         loss_rate: f64,
+        /// Give up after this many seconds without a sign of the receiver.
+        #[arg(long, default_value = "10")]
+        timeout_secs: u64,
     },
     /// Receive a file sent by `delp send`.
     Recv {
@@ -201,19 +206,20 @@ async fn main() -> anyhow::Result<()> {
             altc,
             altc_recent,
             loss_rate,
+            timeout_secs,
         } => {
-            let (fec_n, fec_d) = parse_fec_ratio(&fec)?;
+            let fec = fec.as_deref().map(parse_fec_ratio).transpose()?;
             send::run(send::Config {
                 file,
                 dest,
                 symbol_size,
                 window,
-                fec_n,
-                fec_d,
+                fec,
                 strategy,
                 altc,
                 altc_recent,
                 loss_rate,
+                silence: Duration::from_secs(timeout_secs),
             })
             .await
         }

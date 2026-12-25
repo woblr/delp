@@ -364,3 +364,15 @@ fn nothing_is_missing_when_everything_was_delivered() {
     }
     assert_eq!(missing, [0, 1, 0, 0]);
 }
+
+/// `Decoder::feedback` reports the current state without a packet arriving.
+#[test]
+fn feedback_on_demand() {
+    let (mut e, mut d) = (enc(8), dec());
+    let pkts: Vec<_> = (0..3).map(|i| src(&mut e, i)).collect();
+    feed(&mut d, &pkts[0]);
+    feed(&mut d, &pkts[2]);
+    let fb = delp::wire::FeedbackPacket::parse(&d.feedback()).unwrap();
+    assert_eq!((fb.first_src_id, fb.nb_missing_src), (1, 1));
+    assert_eq!(fb.acked_ids().collect::<Vec<_>>(), [2]);
+}
