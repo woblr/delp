@@ -109,7 +109,7 @@ Library:
 - `HybridFecRate`: redundancy sized by the measured loss, plus repair for what the receiver reports missing, with an allowance for repair packets that get lost too. Use it with a window that covers more than one round trip.
 - `LossAwareFeedbackPolicy`: feedback as soon as symbols go missing and often until they are recovered, rarely otherwise. `SessionBuilder::build_adaptive` sets up an async session with both.
 - `FecSender::flush`: repairs the end of a stream, which no further packets would, until the receiver has acknowledged everything or a time limit passes. Closing a `SinkSender` does the same.
-- `FecSender::pacing`: congestion control for the async transport. Measures the link's bandwidth and round-trip time and sends no faster than it can take. Off by default. `Pacer` does the same for applications with their own I/O.
+- `FecSender::pacing`: congestion control for the async transport. Measures the link's bandwidth and round-trip time and sends no faster than it can take. Off by default. `delp::pace::PacedPath` does the same for applications with their own I/O.
 - `SessionBuilder::connect`: a handshake in which each end announces its symbol size, field and window, so that the two need not be configured alike. Repeated until both ends know that it worked. Not authenticated without a key.
 - `SessionBuilder::key` (feature `secure`): encrypts and authenticates sessions set up with `connect`, using a 32-byte key both ends share. ChaCha20-Poly1305 with fresh keys for each session and direction (X25519 and HKDF-SHA256), and protection against repeated packets; 28 bytes per packet. The primitives come from the RustCrypto crates, the way they are combined is delp's own and has not been reviewed. Whoever gets the key can pose as either end from then on, but cannot decrypt sessions recorded earlier (forward secrecy).
 - `SecureSocket` (feature `secure`): the same protection for applications with their own protocol, as datagrams between two ends of which one may wait to be called.
@@ -125,7 +125,7 @@ Two extensions on top of the standard sliding-window construction:
 
 ## C interface
 
-`delp-capi` builds a static and a shared library with a C interface to the codec and to messages of any length. It does no I/O: your program sends and receives the packets and passes in the time. The transport with its pacing, handshake and encryption is not included.
+`delp-capi` builds a static and a shared library with a C interface to the codec and to messages of any length. It does no I/O: your program sends and receives the packets and passes in the time. With `pacing` set in the configuration, the encoder holds packets back so that they do not overflow the queue of a slow link, and says when to ask for the next one. The transport with its handshake and encryption is not included.
 
     cargo build --release -p delp-capi
     cc -Idelp-capi/include delp-capi/examples/lossy.c target/release/libdelp_c.a -lm -lpthread -ldl -o lossy

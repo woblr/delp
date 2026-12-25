@@ -1,7 +1,8 @@
 /* delp: a sliding-window erasure code for lossy networks.
  *
  * This is the codec without any I/O.  You send and receive the packets, and
- * tell the decoder the time:
+ * pass in the time in microseconds, on any clock that does not go back.  The two
+ * ends need not have the same time.
  *
  *     sender                                          receiver
  *     delp_encoder_send_message()
@@ -71,12 +72,18 @@ typedef struct delp_config {
      * 128 symbols. */
     int strategy;
     /* If not 0, a full window drops its oldest symbol instead of refusing new
-     * ones (default: 0). */
+     * ones (default: 0).  With `pacing`, new ones are still refused while a
+     * windowful of them waits to be sent. */
     int evict_oldest;
     /* Repair packets per symbols, for example 1 and 4.  If fec_denom is 0, their
      * number follows the loss that the receiver reports (default). */
     size_t fec_numer;
     size_t fec_denom;
+    /* If not 0, send no faster than the link can take, as measured from what the
+     * receiver reports (default: 0).  delp_encoder_poll_packet() then holds
+     * packets back, and delp_encoder_next_send() tells until when.  Without this,
+     * you have to know the speed of the link, or its queues overflow. */
+    int pacing;
 
     /* For the decoder: */
 
@@ -112,14 +119,23 @@ int delp_encoder_send_symbol(delp_encoder *encoder, const void *data, size_t len
  * delp_encoder_unacknowledged() returns 0. */
 int delp_encoder_repair(delp_encoder *encoder);
 
-/* Get the next packet to send to the receiver.  Returns 1, or 0 if there is none.
- * Call this until it returns 0 after every call of the functions above. */
-int delp_encoder_poll_packet(delp_encoder *encoder, const uint8_t **packet, size_t *len);
+/* Get the next packet to send to the receiver.  Returns 1, or 0 if there is none
+ * to send now.  Send it at once.  Call this until it returns 0 after every call
+ * of the functions above, and with `pacing` also after delp_encoder_feedback()
+ * and when delp_encoder_next_send() says so. */
+int delp_encoder_poll_packet(delp_encoder *encoder, uint64_t now_us, const uint8_t **packet,
+                             size_t *len);
+/* When to call delp_encoder_poll_packet() again.  Returns 1, or 0 if nothing
+ * waits to be sent.  The time may have passed already.  It changes with every
+ * packet and all feedback.  Being more than 2 ms late makes sending slower. */
+int delp_encoder_next_send(const delp_encoder *encoder, uint64_t *at_us);
 
 /* Process a packet from the receiver. */
-int delp_encoder_feedback(delp_encoder *encoder, const void *packet, size_t len);
+int delp_encoder_feedback(delp_encoder *encoder, const void *packet, size_t len,
+                          uint64_t now_us);
 
-/* Symbols in the window: those the receiver has not acknowledged. */
+/* Symbols that the receiver has not acknowledged, including those that wait to
+ * be sent. */
 size_t delp_encoder_unacknowledged(const delp_encoder *encoder);
 /* Fraction of packets lost, as last reported by the receiver. */
 double delp_encoder_loss_rate(const delp_encoder *encoder);
@@ -133,12 +149,11 @@ int delp_decoder_new(const delp_config *config, delp_decoder **decoder);
 /* Does nothing if `decoder` is NULL. */
 void delp_decoder_free(delp_decoder *decoder);
 
-/* Process a packet from the sender.  `now_us` is the time in microseconds on any
- * clock that does not go back. */
+/* Process a packet from the sender. */
 int delp_decoder_receive(delp_decoder *decoder, const void *packet, size_t len,
                          uint64_t now_us);
 
-/* When to call delp_decoder_timeout(), on the same clock.  Returns 1, or 0 if
+/* When to call delp_decoder_timeout().  Returns 1, or 0 if
  * there is no need to.  Changes with every packet. */
 int delp_decoder_next_timeout(const delp_decoder *decoder, uint64_t *at_us);
 int delp_decoder_timeout(delp_decoder *decoder, uint64_t now_us);

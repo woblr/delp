@@ -10,9 +10,15 @@
 //! any delay.  In that case the sender goes at half the speed for a moment.  If
 //! the loss stays, it has other reasons, and slowing down would not save
 //! anything.
+//!
+//! [`Pacer`] does the measuring.  [`PacedPath`] feeds it: it knows which packets
+//! are on their way and draws the conclusions from each feedback packet.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
+
+use crate::policy::SourceSymbolId;
+use crate::wire::feedback::FeedbackPacket;
 
 /// How fast to probe for bandwidth at the start.
 const STARTUP_GAIN: f64 = 2.0;
@@ -44,6 +50,12 @@ const CATCH_UP: Duration = Duration::from_millis(2);
 /// repair packet would wait as long as the next data takes to come.  Not for a
 /// sender held up by [`Pacer::max_in_flight`]: such bursts flood shared links.
 const BURST: u32 = 4;
+/// Packets per round trip that a sender which had little to send lately may
+/// always send, as TCP does at the start.  The bandwidth measured for it is no
+/// more than what it used, and would never grow enough to let repair through.
+const IDLE_PER_ROUND_TRIP: f64 = 10.0;
+/// How long that applies after the sender last paused for lack of data.
+const IDLE_LIFETIME: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Phase {
@@ -73,11 +85,12 @@ enum Phase {
 
 /// Decides when the next packet may be sent.
 ///
-/// [`FecSender::pacing`](super::FecSender::pacing) does all of this by itself.
-/// Use a `Pacer` directly when you drive an [`Encoder`](crate::Encoder) with
-/// your own I/O: send when [`next_send`](Self::next_send) has passed and fewer
-/// than [`max_in_flight`](Self::max_in_flight) packets are on their way, and
-/// report every packet sent and every feedback packet received.
+/// `FecSender::pacing` of the async transport does all of this by itself, and
+/// [`PacedPath`] most of it for those who drive an [`Encoder`](crate::Encoder)
+/// with their own I/O.  To use a `Pacer` directly, send when
+/// [`next_send`](Self::next_send) has passed and fewer than
+/// [`max_in_flight`](Self::max_in_flight) packets are on their way, and report
+/// every packet sent and every feedback packet received.
 pub struct Pacer {
     /// How long the receiver may hold back a report.
     report_delay: Duration,
@@ -102,6 +115,8 @@ pub struct Pacer {
     min_rtt: Option<(Instant, Duration)>,
     smoothed_rtt: Option<Duration>,
     next_send: Instant,
+    /// When the sender last had nothing to send although it might have.
+    idle_at: Option<Instant>,
     /// Packets sent, and those of them that are no longer in flight.
     sent: u64,
     settled: u64,
@@ -130,6 +145,7 @@ impl Pacer {
             min_rtt: None,
             smoothed_rtt: None,
             next_send: now,
+            idle_at: None,
             sent: 0,
             settled: 0,
         }
@@ -190,9 +206,15 @@ impl Pacer {
     pub fn on_send(&mut self, now: Instant) {
         self.forfeit_burst(now);
         self.sent += 1;
-        let Some(rate) = self.rate() else {
+        if now > self.next_send + CATCH_UP {
+            self.idle_at = Some(now);
+        }
+        let (Some(mut rate), Some(rtt)) = (self.rate(), self.smoothed_rtt) else {
             return;
         };
+        if self.idle_at.is_some_and(|at| now - at < IDLE_LIFETIME) {
+            rate = rate.max(IDLE_PER_ROUND_TRIP / rtt.as_secs_f64().max(1e-3));
+        }
         let gap = Duration::from_secs_f64((1.0 / rate).min(0.1));
         let earliest = now.checked_sub(CATCH_UP.max(gap * BURST)).unwrap_or(now);
         self.next_send = self.next_send.max(earliest) + gap;
@@ -404,6 +426,163 @@ impl Pacer {
         }
         // Without a queue nothing expires; keep what can still matter.
         self.rates.truncate(64);
+    }
+}
+
+/// How long a receiver may take to answer a coded packet.
+pub(crate) const FEEDBACK_DELAY: Duration = Duration::from_millis(10);
+/// Wait for an answer while the round-trip time is unknown.
+pub(crate) const INITIAL_WAIT: Duration = Duration::from_millis(100);
+/// Longest wait for an answer.
+pub(crate) const MAX_WAIT: Duration = Duration::from_secs(1);
+/// What the [`Pacer`] should put down to the receiver rather than to a queue.
+/// Less than [`FEEDBACK_DELAY`], which few reports use up: taking all of it into
+/// account hides queues that are shorter.
+const REPORT_DELAY: Duration = Duration::from_millis(5);
+
+/// Paces the packets of an [`Encoder`](crate::Encoder) to one receiver, for
+/// applications with their own I/O.
+///
+/// Before sending a packet, wait until [`may_send`](Self::may_send) agrees,
+/// which it does at [`next_send`](Self::next_send) at the latest.  Report each
+/// packet with [`on_send`](Self::on_send), and each feedback packet with
+/// [`on_feedback`](Self::on_feedback).
+///
+/// The feedback has to carry the number of packets received, as that of
+/// [`Decoder`](crate::Decoder) does.
+pub struct PacedPath {
+    /// Source symbols not acknowledged yet, when they were sent, and how many
+    /// packets had been sent by then.
+    pub(crate) sent_at: VecDeque<(SourceSymbolId, Instant, u64)>,
+    /// Shortest time from sending a symbol to its acknowledgment.  Not an
+    /// average: a symbol that was lost and recovered later takes far longer.
+    pub(crate) min_rtt: Option<Duration>,
+    /// When the latest packet was sent.
+    pub(crate) last_send: Instant,
+    /// Packets sent.
+    sent: u64,
+    /// How many packets had been sent when the newest one that the receiver
+    /// reacted to was.  All later ones may be in flight.
+    settled: u64,
+    /// Times in a row that no feedback came while too much was in flight.
+    stalls: u32,
+    /// Without one, this only keeps track of the packets.
+    pub(crate) pacer: Option<Pacer>,
+}
+
+impl PacedPath {
+    /// Symbols timed at most.  Without feedback nothing else removes them.
+    pub(crate) const MAX_TIMED: usize = 2048;
+
+    pub fn new(now: Instant) -> Self {
+        let mut path = Self::unpaced(now);
+        path.set_pacing(true, now);
+        path
+    }
+
+    /// Permits everything at any time.
+    pub(crate) fn unpaced(now: Instant) -> Self {
+        Self {
+            sent_at: VecDeque::new(),
+            min_rtt: None,
+            last_send: now,
+            sent: 0,
+            settled: 0,
+            stalls: 0,
+            pacer: None,
+        }
+    }
+
+    pub(crate) fn set_pacing(&mut self, on: bool, now: Instant) {
+        self.pacer = on.then(|| Pacer::new(now, REPORT_DELAY));
+    }
+
+    /// A packet is being sent: this source symbol, or a coded packet.
+    pub fn on_send(&mut self, source: Option<SourceSymbolId>, now: Instant) {
+        self.last_send = now;
+        self.sent += 1;
+        if let Some(pacer) = &mut self.pacer {
+            pacer.on_send(now);
+        }
+        if let Some(id) = source {
+            if self.sent_at.len() >= Self::MAX_TIMED {
+                self.sent_at.pop_front();
+            }
+            self.sent_at.push_back((id, now, self.sent));
+        }
+    }
+
+    /// Call this after the encoder has processed the feedback.  `window` is the
+    /// number of symbols that are still not acknowledged
+    /// ([`Encoder::window_size`](crate::Encoder::window_size)).
+    pub fn on_feedback(&mut self, feedback: &FeedbackPacket, window: usize, now: Instant) {
+        self.stalls = 0;
+        // The newest symbol received is the one that was in flight last.
+        let mut rtt = None;
+        let high = feedback.acked_ids().last();
+        if let Some(high) = high.or(feedback.first_src_id.checked_sub(1)) {
+            while let Some(&(id, at, nr)) = self.sent_at.front().filter(|&&(id, ..)| id <= high) {
+                self.sent_at.pop_front();
+                if id == high {
+                    rtt = Some(now.saturating_duration_since(at));
+                    self.settled = self.settled.max(nr);
+                }
+            }
+        }
+        if let Some(rtt) = rtt {
+            self.min_rtt = Some(self.min_rtt.map_or(rtt, |min| min.min(rtt)));
+        }
+        let Some(pacer) = &mut self.pacer else {
+            return;
+        };
+        // With everything acknowledged, nothing in flight matters any more.
+        if window == 0 {
+            self.settled = self.sent;
+        }
+        if let Ok(delivered) = feedback.cci.as_slice().try_into() {
+            let delivered = u32::from_be_bytes(delivered);
+            pacer.on_feedback(now, delivered, rtt, self.settled, self.sent);
+        }
+    }
+
+    /// If too much is in flight, when to go on without having heard from the
+    /// receiver.  It may report late, and its report may get lost.
+    fn blocked_until(&self) -> Option<Instant> {
+        let pacer = self.pacer.as_ref()?;
+        if ((self.sent - self.settled) as f64) < pacer.max_in_flight() {
+            return None;
+        }
+        let wait = pacer
+            .smoothed_rtt()
+            .map_or(INITIAL_WAIT, |rtt| rtt * 2 + 2 * FEEDBACK_DELAY);
+        Some(self.last_send + (wait * (1 << self.stalls.min(4))).min(MAX_WAIT))
+    }
+
+    /// When the next packet may be sent.  This may be in the past, and feedback
+    /// may make it earlier.
+    pub fn next_send(&self) -> Instant {
+        let paced = self.pacer.as_ref().map_or(self.last_send, Pacer::next_send);
+        self.blocked_until().map_or(paced, |at| at.max(paced))
+    }
+
+    /// Whether a packet may be sent now.
+    pub fn may_send(&mut self, now: Instant) -> bool {
+        self.wait(now, Duration::ZERO).is_none()
+    }
+
+    /// When to send the next packet, if not now.  Pacing does not ask for waits
+    /// shorter than `min_pause`.
+    pub(crate) fn wait(&mut self, now: Instant, min_pause: Duration) -> Option<Instant> {
+        if let Some(at) = self.blocked_until() {
+            if at > now {
+                return Some(at);
+            }
+            // Whatever was in flight has arrived or is lost.
+            self.settled = self.sent;
+            self.stalls += 1;
+        }
+        let at = self.pacer.as_ref()?.next_send();
+        (at > now && at >= now + min_pause).then_some(at)
     }
 }
 

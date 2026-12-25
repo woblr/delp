@@ -69,7 +69,7 @@ int main(void) {
 
         /* The sender. */
         while ((packet = get(&back, &len, now)) != NULL) {
-            check(delp_encoder_feedback(encoder, packet, len));
+            check(delp_encoder_feedback(encoder, packet, len, now));
             free(packet);
         }
         if (sent < MESSAGES) {
@@ -84,7 +84,7 @@ int main(void) {
         }
         /* Nothing sent for a while, but not all of it has arrived. */
         if (now - last_send >= 20000) check(delp_encoder_repair(encoder));
-        while (delp_encoder_poll_packet(encoder, &data, &len)) {
+        while (delp_encoder_poll_packet(encoder, now, &data, &len)) {
             put(&forward, data, len, now);
             last_send = now;
             packets++;

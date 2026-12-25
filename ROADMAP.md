@@ -7,7 +7,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 1. **Pacing on shared links.** Up to four paced flows share the links in the tests evenly. On 960 random links (500–10 000 packets/s, 8–200 ms RTT, queues from 12 packets to 4 round trips, 1–8 flows, simulated) more than 20 % of the packets are dropped in 0 of 160 cases with one flow, 7 with two, 13 with three and 81 with eight: with several flows a queue that never empties hides what the round trip would be without it. Next to a modelled TCP flow a paced one gets only 1–12 % of a link with a long queue. Real networks and real TCP are untested. All of that has to come before turning pacing on by default.
 2. **An independent review of the encryption.** The primitives are established ones, the handshake around them is delp's own. An established protocol such as Noise would replace it, but it needs the two ends to agree on who starts.
 3. **AVX-512, and GF(2⁴) sums on aarch64.** The GFNI kernel uses 32-byte vectors; 64-byte ones need Rust 1.89 for the target feature. On aarch64 GF(2⁴) still goes through the symbols one by one. CI has no guaranteed GFNI: some of its x86-64 runners have it and some do not, and the kernel is only tested on those that do.
-4. **WebAssembly bindings, and the pacer in the C interface.**
+4. **WebAssembly bindings.**
 
 ## Done
 
@@ -67,6 +67,27 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   Both completed every stream. A `flush` only starts sending at intervals after a round trip if no loss was reported, which saves packets on a clean link. That is probably also why it is slower for short streams with bursts of 5, but this was not tested separately.
 - `HybridFecRate` sends half of the repair packets that are still needed with each symbol, 2 to 8, instead of 2. In 18 simulated scenarios (2–30 % loss, bursts of 1–20, windows of 64–512) 24 % fewer symbols were lost or late (geometric mean), at 0.5 points more overhead. Up to 32 at a time was no better.
 - C interface to the codec and to messages (`delp-capi`).
+- Pacing in the C interface, and `PacedPath` for Rust programs with their own I/O. 3 s worth of 200-byte symbols over a simulated link (`delp-capi/tests/pacing.c`); time, and packets dropped by the link's queue:
+
+  | Link, window | Without | With pacing |
+  |---|---|---|
+  | 1200 packets/s, 50 ms RTT, queue 64, window 128 | 3.4 s, 25 % | 3.2 s, 0 % |
+  | same, queue 16 | 5.3 s, 62 % | 3.6 s, 7 % |
+  | same, queue 16, 10 % loss each way | 6.5 s, 58 % | 4.1 s, 5 % |
+  | same, queue 64, window 1024 | 33.0 s, 74 % | 3.3 s, 1 % |
+  | 6000 packets/s, 50 ms RTT, queue 300, window 1024 | 26.5 s, 62 % | 3.4 s, 0 % |
+  | 250 packets/s, 50 ms RTT, queue 32, window 128 | 4.5 s, 67 % | 3.5 s, 7 % |
+- Pacing no longer slows down streams that need little of the link. The receiver often reports a packet only when later ones arrive; with few packets that passed for a queue, and slowing down made it worse. A sender that had nothing to send within the last second may now send 10 packets per round trip whatever was measured. Mean latency of 1000 symbols over a 1200 packets/s link with a 25 ms one-way delay, 20 runs each:
+
+  | Symbol every, loss each way | Without pacing | Pacing before | Pacing now |
+  |---|---|---|---|
+  | 10 ms, 5 % | 34.8 ms | 141.5 ms | 34.7 ms |
+  | 10 ms, 20 % | 42.8 ms | 169.8 ms | 43.0 ms |
+  | 30 ms, 5 % | 27.0 ms | 75.8 ms | 27.0 ms |
+  | 30 ms, 10 % | 28.2 ms | 3252 ms | 28.2 ms |
+  | 2 ms, 10 % | 36.8 ms | 56.0 ms | 56.2 ms |
+
+  The last one needs close to half of the link or more, and is not better yet. Senders that always have data are not affected: on 40 random links with one, two, three or eight of them, use and drops are exactly the same as before.
 - GF(2⁴) with windows of more than a few symbols. Its Vandermonde coefficients repeat every 15 IDs, so a burst of 15 or more could not be repaired by any number of packets. Each group of 15 symbols now also has a pseudorandom factor per packet, which both ends compute, so packets are as long as before. A million symbols each, 25 ms one-way delay; residual loss and p99 latency:
 
   | Loss, burst, FEC, window | Before | Now | GF(2⁸) |
@@ -113,4 +134,5 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 - **One probe per round trip with exponential back-off in `flush`,** as TCP does. A few answers lost in a row cost seconds: at 10 % loss in bursts of 5, the p99 latency of the last of 20 symbols was 1738 ms, against 400 ms for a coded packet every 20 ms.
 - **A proactive rate that grows with the burst length.** Where it would be needed, proactive packets do little: at 10 % loss, a playout delay of 60 ms and a 25 ms one-way delay, which leave no time for repair, raising the margin from 1.25 to 2, for 7 points more overhead, took the symbols lost or late from 1.70 % to 0.31 % with independent losses, but only from 8.95 % to 7.92 % in bursts of 10. With 150 ms, sending repair faster gained as much in bursts of 10 as about 4 points more overhead would have. `margin` is there for those who want to pay for more.
 - **Slowing down step by step at high loss, and returning to the old rate if that does not help,** so that many paced flows on one link find out together that they caused the loss. On the ten cases it was tuned with, overload with eight flows went from 6 to 1; on 60 other links only from 12 to 9, and a single flow over a link with 50 % random loss used 67 % of it instead of 94 %.
+- **Allowing for the time between packets when looking for a queue,** at 2 or 4 packets' worth. It ends the vicious circle of late reports and slowing down, but the 3252 ms above only became 212 and 236 ms; together with the 10 packets per round trip it adds nothing.
 - **A minimum of one packet per round trip for pacing** instead of two. Overloads 166 of the 960 random links above instead of 190 (224 with four), but four flows on a 6000 packets/s link with a 20 ms RTT and a queue of 60 lose 35 % instead of 2 %.

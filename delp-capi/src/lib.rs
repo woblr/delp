@@ -11,10 +11,11 @@
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use delp::message::{self, Reassembler};
+use delp::pace::PacedPath;
 use delp::policy::EncoderState;
 use delp::wire::DelpPacket;
 use delp::{
@@ -102,6 +103,7 @@ pub struct delp_config {
     pub evict_oldest: c_int,
     pub fec_numer: usize,
     pub fec_denom: usize,
+    pub pacing: c_int,
     pub max_wait_us: u64,
     pub max_message_len: usize,
 }
@@ -127,6 +129,7 @@ pub unsafe extern "C" fn delp_config_init(config: *mut delp_config) {
             evict_oldest: 0,
             fec_numer: 0,
             fec_denom: 0,
+            pacing: 0,
             max_wait_us: 0,
             max_message_len: Reassembler::DEFAULT_MAX_LEN,
         };
@@ -161,9 +164,45 @@ impl FecRateController for Fec {
 #[allow(non_camel_case_types)]
 pub struct delp_encoder {
     codec: Encoder<AnyAckPolicy, NoCongestionControl, Fec>,
-    packets: VecDeque<Vec<u8>>,
+    /// Encoded, with the ID of the source symbol if it is one.
+    packets: VecDeque<(Option<SourceSymbolId>, Vec<u8>)>,
     /// The one the caller is looking at.
     current: Vec<u8>,
+    pacing: Option<Pacing>,
+}
+
+/// What an encoder with pacing needs in addition.
+struct Pacing {
+    path: PacedPath,
+    clock: Clock,
+    /// Symbols to encode as soon as the first packet for them may be sent.
+    /// Encoding them earlier would cover symbols with repair packets that have
+    /// been acknowledged by the time these are sent.
+    symbols: VecDeque<Bytes>,
+    /// Whether the caller asked for a repair packet.
+    repair: bool,
+}
+
+/// Translates the caller's time.
+struct Clock {
+    start: Instant,
+    /// The caller's time at `start`: the first one it passed.
+    start_us: Option<u64>,
+}
+
+impl Clock {
+    fn instant(&mut self, now_us: u64) -> Instant {
+        let start_us = *self.start_us.get_or_insert(now_us);
+        let elapsed = Duration::from_micros(now_us.saturating_sub(start_us));
+        self.start.checked_add(elapsed).unwrap_or(self.start)
+    }
+
+    /// Rounded up: before that time nothing would happen.
+    fn micros(&self, at: Instant) -> u64 {
+        let elapsed = at.saturating_duration_since(self.start);
+        let elapsed = u64::try_from(elapsed.as_nanos().div_ceil(1000)).unwrap_or(u64::MAX);
+        self.start_us.unwrap_or(0).saturating_add(elapsed)
+    }
 }
 
 impl delp_encoder {
@@ -194,17 +233,144 @@ impl delp_encoder {
             codec: Encoder::new(codec_config, AnyAckPolicy, NoCongestionControl, fec),
             packets: VecDeque::new(),
             current: Vec::new(),
+            pacing: (config.pacing != 0).then(|| {
+                let start = Instant::now();
+                Pacing {
+                    path: PacedPath::new(start),
+                    clock: Clock {
+                        start,
+                        start_us: None,
+                    },
+                    symbols: VecDeque::new(),
+                    repair: false,
+                }
+            }),
         })
     }
 
+    /// Symbols waiting to be encoded.
+    fn waiting(&self) -> usize {
+        self.pacing.as_ref().map_or(0, |p| p.symbols.len())
+    }
+
+    /// Whether so many symbols can be taken now.
+    fn check_room(&self, symbols: usize) -> Outcome {
+        let capacity = self.codec.window_capacity();
+        let reject = self.codec.config().backpressure() == BackpressureMode::Reject;
+        let mut used = self.waiting();
+        if reject {
+            used += self.codec.window_size();
+        }
+        // Without pacing, nothing waits and the window drops old symbols.
+        if (reject || self.pacing.is_some()) && used + symbols > capacity {
+            return Err(WINDOW_FULL);
+        }
+        let left = (u32::MAX - self.codec.next_source_id()) as usize;
+        if self.waiting() + symbols > left {
+            return Err(EXHAUSTED);
+        }
+        Ok(())
+    }
+
     fn send_symbol(&mut self, symbol: Bytes) -> Outcome {
+        if symbol.len() != self.codec.config().symbol_size() {
+            return Err(SIZE);
+        }
+        self.check_room(1)?;
+        if let Some(pacing) = &mut self.pacing {
+            pacing.symbols.push_back(symbol);
+            return Ok(());
+        }
+        self.encode(symbol)
+    }
+
+    fn encode(&mut self, symbol: Bytes) -> Outcome {
+        let id = self.codec.next_source_id();
         let packets = self.codec.submit_source(symbol).map_err(|e| match e {
             DelpError::SymbolSizeMismatch { .. } => SIZE,
             DelpError::WindowFull { .. } => WINDOW_FULL,
             DelpError::SourceIdExhausted => EXHAUSTED,
             _ => INTERNAL,
         })?;
-        self.packets.extend(packets.into_iter().map(raw));
+        self.packets.extend(packets.into_iter().map(|p| match p {
+            EncoderOutput::Source(raw) => (Some(id), raw),
+            EncoderOutput::Coded(raw) => (None, raw),
+        }));
+        Ok(())
+    }
+
+    fn encode_repair(&mut self) -> Outcome {
+        match self.codec.generate_coded().map_err(|_| INTERNAL)? {
+            Some(EncoderOutput::Source(raw) | EncoderOutput::Coded(raw)) => {
+                self.packets.push_back((None, raw));
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    fn repair(&mut self) -> Outcome {
+        match &mut self.pacing {
+            Some(pacing) => {
+                pacing.repair = true;
+                Ok(())
+            }
+            None => self.encode_repair(),
+        }
+    }
+
+    /// Whether [`poll_packet`](Self::poll_packet) has something to send, now or
+    /// later.
+    fn has_packet(&self) -> bool {
+        !self.packets.is_empty()
+            || self
+                .pacing
+                .as_ref()
+                .is_some_and(|p| !p.symbols.is_empty() || p.repair && self.codec.window_size() > 0)
+    }
+
+    fn poll_packet(&mut self, now_us: u64) -> Option<Vec<u8>> {
+        if !self.has_packet() {
+            return None;
+        }
+        let Some(pacing) = &mut self.pacing else {
+            return self.packets.pop_front().map(|(_, raw)| raw);
+        };
+        let now = pacing.clock.instant(now_us);
+        if !pacing.path.may_send(now) {
+            return None;
+        }
+        if self.packets.is_empty() {
+            if std::mem::take(&mut pacing.repair) && self.codec.window_size() > 0 {
+                self.encode_repair().ok()?;
+            } else if let Some(symbol) = pacing.symbols.pop_front() {
+                self.encode(symbol).ok()?;
+            }
+        }
+        let (source, raw) = self.packets.pop_front()?;
+        self.pacing.as_mut()?.path.on_send(source, now);
+        Some(raw)
+    }
+
+    /// In microseconds.
+    fn next_send(&self) -> Option<u64> {
+        self.has_packet().then(|| {
+            self.pacing
+                .as_ref()
+                .map_or(0, |p| p.clock.micros(p.path.next_send()))
+        })
+    }
+
+    fn feedback(&mut self, packet: &[u8], now_us: u64) -> Outcome {
+        let Ok(DelpPacket::Feedback(feedback)) = DelpPacket::parse(packet) else {
+            return Err(PACKET);
+        };
+        self.codec.handle_feedback(0, &feedback);
+        if let Some(pacing) = &mut self.pacing {
+            let now = pacing.clock.instant(now_us);
+            let window = self.codec.window_size();
+            pacing.path.on_feedback(&feedback, window, now);
+        }
         Ok(())
     }
 
@@ -213,27 +379,14 @@ impl delp_encoder {
         let symbols = message::split(data, size).map_err(|_| SIZE)?;
         let needed = data.len().div_ceil(size - message::OVERHEAD).max(1);
         // Take all of it or nothing.
-        let capacity = self.codec.window_capacity();
-        if needed > capacity {
+        if needed > self.codec.window_capacity() {
             return Err(SIZE);
         }
-        let full = needed > capacity - self.codec.window_size();
-        if full && self.codec.config().backpressure() == BackpressureMode::Reject {
-            return Err(WINDOW_FULL);
-        }
-        if needed > (u32::MAX - self.codec.next_source_id()) as usize {
-            return Err(EXHAUSTED);
-        }
+        self.check_room(needed)?;
         for symbol in symbols {
             self.send_symbol(symbol)?;
         }
         Ok(())
-    }
-}
-
-fn raw(packet: EncoderOutput) -> Vec<u8> {
-    match packet {
-        EncoderOutput::Source(raw) | EncoderOutput::Coded(raw) => raw,
     }
 }
 
@@ -290,24 +443,39 @@ pub unsafe extern "C" fn delp_encoder_send_symbol(
 pub unsafe extern "C" fn delp_encoder_repair(encoder: *mut delp_encoder) -> c_int {
     guard(|| {
         // SAFETY: the caller passes NULL or a valid pointer.
-        let encoder = unsafe { encoder.as_mut() }.ok_or(INVALID_ARGUMENT)?;
-        let packet = encoder.codec.generate_coded().map_err(|_| INTERNAL)?;
-        encoder.packets.extend(packet.map(raw));
-        Ok(())
+        unsafe { encoder.as_mut() }
+            .ok_or(INVALID_ARGUMENT)?
+            .repair()
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn delp_encoder_poll_packet(
     encoder: *mut delp_encoder,
+    now_us: u64,
     packet: *mut *const u8,
     len: *mut usize,
 ) -> c_int {
     poll(|| {
         // SAFETY: the caller passes NULL or valid pointers.
         let encoder = unsafe { encoder.as_mut() }?;
-        encoder.current = encoder.packets.pop_front()?;
+        encoder.current = encoder.poll_packet(now_us)?;
         unsafe { give(&encoder.current, packet, len) };
+        Some(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn delp_encoder_next_send(
+    encoder: *const delp_encoder,
+    at_us: *mut u64,
+) -> c_int {
+    poll(|| {
+        // SAFETY: the caller passes NULL or valid pointers.
+        let at = unsafe { encoder.as_ref() }?.next_send()?;
+        if let Some(out) = unsafe { at_us.as_mut() } {
+            *out = at;
+        }
         Some(())
     })
 }
@@ -317,24 +485,19 @@ pub unsafe extern "C" fn delp_encoder_feedback(
     encoder: *mut delp_encoder,
     packet: *const c_void,
     len: usize,
+    now_us: u64,
 ) -> c_int {
     guard(|| {
         // SAFETY: the caller passes NULL or valid pointers.
         let encoder = unsafe { encoder.as_mut() }.ok_or(INVALID_ARGUMENT)?;
-        match DelpPacket::parse(unsafe { slice(packet, len) }?) {
-            Ok(DelpPacket::Feedback(feedback)) => {
-                encoder.codec.handle_feedback(0, &feedback);
-                Ok(())
-            }
-            _ => Err(PACKET),
-        }
+        encoder.feedback(unsafe { slice(packet, len) }?, now_us)
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn delp_encoder_unacknowledged(encoder: *const delp_encoder) -> usize {
     // SAFETY: the caller passes NULL or a valid pointer.
-    unsafe { encoder.as_ref() }.map_or(0, |e| e.codec.window_size())
+    unsafe { encoder.as_ref() }.map_or(0, |e| e.codec.window_size() + e.waiting())
 }
 
 #[no_mangle]
