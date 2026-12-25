@@ -214,8 +214,10 @@ impl FecRateController for AdaptiveFecRate {
 ///
 /// Every feedback packet says how many symbols the receiver is missing and how
 /// many equations it holds for them.  The difference is the number of coded
-/// packets it still needs, so exactly those are sent, on top of a proactive
-/// rate of `margin × loss` that avoids the round trip in the common case.
+/// packets it still needs.  As many are sent as it takes for that number to
+/// arrive in spite of the measured loss, because falling short costs another
+/// round trip.  They come on top of a proactive rate of `margin × loss` that
+/// avoids the first round trip in the common case.
 ///
 /// Repair needs the symbols to be in the window when feedback arrives: the
 /// window has to hold more than one round trip's worth of symbols.
@@ -224,6 +226,7 @@ pub struct HybridFecRate {
     margin: f64,
     min_rate: f64,
     max_rate: f64,
+    allowance: bool,
     rate: f64,
     acc: f64,
     /// Repair packets still to be sent.
@@ -237,6 +240,8 @@ impl HybridFecRate {
     /// Repair packets sent along with one source packet.  Spreading them out
     /// keeps one loss burst from taking all of them.
     const REPAIR_PER_SOURCE: usize = 2;
+    /// Repair packets sent at most for each one needed.
+    const MAX_REPAIR_FACTOR: usize = 4;
 
     /// `margin` scales the measured loss rate to the proactive rate, which is
     /// kept within `min_rate..=max_rate` coded packets per source packet.
@@ -250,11 +255,44 @@ impl HybridFecRate {
             margin,
             min_rate,
             max_rate,
+            allowance: true,
             rate: min_rate,
             acc: 0.0,
             pending: 0,
             in_flight: VecDeque::new(),
         }
+    }
+
+    /// Whether to send more repair packets than needed, for those that get lost
+    /// themselves (default: `true`).
+    ///
+    /// Turn it off when bandwidth matters more than latency, as in a bulk
+    /// transfer: what is still missing is then repaired a round trip later.
+    pub fn repair_allowance(mut self, on: bool) -> Self {
+        self.allowance = on;
+        self
+    }
+
+    /// Packets to send so that `needed` arrive with some certainty: the number
+    /// expected to arrive exceeds `needed` by two standard deviations, taking
+    /// losses as independent.
+    fn repair_size(needed: usize, loss: f64) -> usize {
+        let most = needed.saturating_mul(Self::MAX_REPAIR_FACTOR);
+        (needed..most)
+            .find(|&n| {
+                let n = n as f64;
+                let spare = n * (1.0 - loss) - needed as f64;
+                // Compares squares: `core` has no square root.
+                spare >= 0.0 && spare * spare >= 4.0 * n * loss * (1.0 - loss)
+            })
+            .unwrap_or(most)
+    }
+}
+
+/// A margin of 1.25, and between 2 % and 100 % proactive redundancy.
+impl Default for HybridFecRate {
+    fn default() -> Self {
+        Self::new(1.25, 0.02, 1.0)
     }
 }
 
@@ -293,7 +331,12 @@ impl FecRateController for HybridFecRate {
         // No more than the window can be repaired, whatever the peer claims.
         let deficit = nb_missing.saturating_sub(nb_unused) as usize;
         let deficit = deficit.min(state.window_size);
-        self.pending = deficit.saturating_sub(in_flight);
+        let repair = if self.allowance {
+            Self::repair_size(deficit, loss_rate)
+        } else {
+            deficit
+        };
+        self.pending = repair.saturating_sub(in_flight);
     }
 }
 
@@ -354,6 +397,13 @@ impl LossAwareFeedbackPolicy {
             counter: 0,
             missing: 0,
         }
+    }
+}
+
+/// Every 4 packets while symbols are missing, every 32 otherwise.
+impl Default for LossAwareFeedbackPolicy {
+    fn default() -> Self {
+        Self::new(4, 32)
     }
 }
 
@@ -478,12 +528,12 @@ mod tests {
     fn hybrid_repairs_the_deficit_once() {
         let mut ctrl = HybridFecRate::new(0.0, 0.0, 1.0);
         let state = dummy_state();
-        ctrl.on_feedback(state, 0.1, 4, 1);
+        ctrl.on_feedback(state, 0.0, 4, 1);
         assert_eq!(ctrl.coded_packets_to_generate(state), 2);
         assert_eq!(drain(&mut ctrl, state), 1);
 
         // The receiver has not seen anything sent since: do not repeat.
-        ctrl.on_feedback(state, 0.1, 4, 1);
+        ctrl.on_feedback(state, 0.0, 4, 1);
         assert_eq!(drain(&mut ctrl, state), 0);
 
         // It has now, and is still missing the same: the repair was lost.
@@ -491,8 +541,42 @@ mod tests {
             receiver_high_id: 10,
             ..state
         };
-        ctrl.on_feedback(later, 0.1, 4, 1);
+        ctrl.on_feedback(later, 0.0, 4, 1);
         assert_eq!(drain(&mut ctrl, later), 3);
+    }
+
+    #[test]
+    fn hybrid_repair_allows_for_its_own_loss() {
+        for needed in [1, 3, 20, 200] {
+            assert_eq!(HybridFecRate::repair_size(needed, 0.0), needed);
+            for loss in [0.02, 0.1, 0.3, 0.5] {
+                let n = HybridFecRate::repair_size(needed, loss);
+                let arrive = n as f64 * (1.0 - loss);
+                let deviation = (arrive * loss).sqrt();
+                let enough = needed as f64 + 2.0 * deviation;
+                let capped = n == needed * HybridFecRate::MAX_REPAIR_FACTOR;
+                assert!(arrive >= enough || capped, "{needed} at {loss}: {n}");
+                assert!(arrive < enough + 1.0, "{needed} at {loss}: {n}");
+            }
+        }
+        assert_eq!(HybridFecRate::repair_size(0, 0.5), 0);
+        assert_eq!(HybridFecRate::repair_size(3, 1.0), 12);
+    }
+
+    /// What is under way was sized for the loss already; it must not be topped
+    /// up by feedback sent before it arrived.
+    #[test]
+    fn hybrid_does_not_repeat_the_allowance() {
+        let mut ctrl = HybridFecRate::new(0.0, 0.0, 1.0);
+        let state = dummy_state();
+        ctrl.on_feedback(state, 0.1, 4, 1);
+        assert_eq!(drain(&mut ctrl, state), 5);
+        ctrl.on_feedback(state, 0.1, 4, 1);
+        assert_eq!(drain(&mut ctrl, state), 0);
+
+        let mut exact = HybridFecRate::new(0.0, 0.0, 1.0).repair_allowance(false);
+        exact.on_feedback(state, 0.1, 4, 1);
+        assert_eq!(drain(&mut exact, state), 3);
     }
 
     #[test]

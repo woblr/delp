@@ -326,6 +326,83 @@ mod tests {
         }
     }
 
+    /// An adaptive session adds little on a clean link, and recovers what a
+    /// lossy one drops although nobody told it the loss rate.
+    #[tokio::test]
+    async fn adaptive_session_follows_the_loss() {
+        use delp::transport::session::SessionBuilder;
+        use delp::BackpressureMode;
+
+        const SYM: usize = 64;
+        const N: u32 = 1500;
+        const TAIL: u32 = 100;
+
+        // Returns the packets sent and the symbols the receiver gave up on.
+        async fn run(drop_burst: usize) -> (usize, u64) {
+            let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let relay_addr = relay.local_addr().unwrap();
+            let any = "127.0.0.1:0".parse().unwrap();
+            let build = || {
+                SessionBuilder::new()
+                    .symbol_size(SYM)
+                    .backpressure(BackpressureMode::EvictOldest)
+                    .build_adaptive(any, relay_addr)
+            };
+            let (mut tx, _unused) = build().await.unwrap().split();
+            let (_unused, mut rx) = build().await.unwrap().split();
+            let tx_addr = tx.socket().local_addr().unwrap();
+            let rx_addr = rx.socket().local_addr().unwrap();
+
+            let receiving = tokio::spawn(async move {
+                loop {
+                    let (id, data) = rx.recv_source().await.unwrap();
+                    assert_eq!(data, payload(SYM, id as u8));
+                    if id >= N {
+                        return rx.symbols_lost();
+                    }
+                }
+            });
+            // Loses `drop_burst` of every 40 data packets in a row.
+            let relaying = tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let mut seen = 0usize;
+                let idle = Duration::from_millis(300);
+                while let Ok(got) = timeout(idle, relay.recv_from(&mut buf)).await {
+                    let (n, from) = got.unwrap();
+                    if from == rx_addr {
+                        relay.send_to(&buf[..n], tx_addr).await.unwrap();
+                        continue;
+                    }
+                    seen += 1;
+                    if seen % 40 >= drop_burst {
+                        relay.send_to(&buf[..n], rx_addr).await.unwrap();
+                    }
+                }
+                seen
+            });
+
+            for i in 0..N + TAIL {
+                tx.recv_feedback().await.unwrap();
+                tx.send_source(payload(SYM, i as u8)).await.unwrap();
+                if i % 8 == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            let lost = timeout(Duration::from_secs(10), receiving)
+                .await
+                .expect("stalled")
+                .unwrap();
+            (relaying.await.unwrap(), lost)
+        }
+
+        let ((clean, clean_lost), (lossy, lossy_lost)) = tokio::join!(run(0), run(4));
+        let sources = (N + TAIL) as usize;
+        assert_eq!(clean_lost, 0);
+        assert_eq!(lossy_lost, 0);
+        assert!(clean < sources * 105 / 100, "{clean} packets");
+        assert!(lossy > sources * 110 / 100, "{lossy} packets");
+    }
+
     /// The sink waits for feedback instead of failing with `WindowFull`.
     #[tokio::test]
     async fn sink_applies_backpressure() {
