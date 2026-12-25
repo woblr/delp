@@ -373,6 +373,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "delp-capi"
+version = "1.0.0"
+dependencies = [
+ "bytes",
+ "delp",
+]
+
+[[package]]
 name = "delp-cli"
 version = "1.0.0"
 dependencies = [

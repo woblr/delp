@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "delp-cli"]
+members = [".", "delp-capi", "delp-cli"]
 
 [package]
 name = "delp"
