@@ -9,7 +9,7 @@ use tracing::{debug, trace};
 use crate::config::MatrixStrategy;
 use crate::config::{BackpressureMode, EncoderConfig, Field};
 use crate::error::{DelpError, Result};
-use crate::gf::simd::ops::{mul_acc_gf2_4, mul_acc_many_gf2_8};
+use crate::gf::simd::ops::{mul_acc_many_gf2_4, mul_acc_many_gf2_8};
 use crate::policy::{
     CongestionControl, EncoderState, FecRateController, ReceiverAckState, ReceiverId,
     SourceSymbolId, WindowPolicy,
@@ -495,24 +495,21 @@ where
     ) -> Vec<u8> {
         // Both are in ascending order, so one walk over the window finds all.
         let mut symbols = self.window.iter_from(cover[0]);
-        let sources = cover.iter().zip(coefs).map(|(&id, &coef)| {
-            let symbol = symbols
-                .find(|s| s.id == id)
-                .expect("cover_id must be in window");
-            (&symbol.data[..], coef)
-        });
+        let sources: SmallVec<[(&[u8], u8); 64]> = cover
+            .iter()
+            .zip(coefs)
+            .map(|(&id, &coef)| {
+                let symbol = symbols
+                    .find(|s| s.id == id)
+                    .expect("cover_id must be in window");
+                (&symbol.data[..], coef)
+            })
+            .collect();
 
         self.scratch.fill(0);
         match self.config.field {
-            Field::Gf2_8 => {
-                let sources: SmallVec<[(&[u8], u8); 64]> = sources.collect();
-                mul_acc_many_gf2_8(&mut self.scratch, &sources);
-            }
-            Field::Gf2_4 => {
-                for (data, coef) in sources {
-                    mul_acc_gf2_4(&mut self.scratch, data, coef);
-                }
-            }
+            Field::Gf2_8 => mul_acc_many_gf2_8(&mut self.scratch, &sources),
+            Field::Gf2_4 => mul_acc_many_gf2_4(&mut self.scratch, &sources),
         }
 
         self.scratch.clone()

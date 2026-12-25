@@ -6,7 +6,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 
 1. **Pacing on shared links.** Up to four paced flows share the links in the tests evenly. On 960 random links (500–10 000 packets/s, 8–200 ms RTT, queues from 12 packets to 4 round trips, 1–8 flows, simulated) more than 20 % of the packets are dropped in 0 of 160 cases with one flow, 7 with two, 13 with three and 81 with eight: with several flows a queue that never empties hides what the round trip would be without it. Next to a modelled TCP flow a paced one gets only 1–12 % of a link with a long queue. Real networks and real TCP are untested. All of that has to come before turning pacing on by default.
 2. **An independent review of the encryption.** The primitives are established ones, the handshake around them is delp's own. An established protocol such as Noise would replace it, but it needs the two ends to agree on who starts.
-3. **AVX2 in CI, GFNI / AVX-512 kernels.** `mul_acc_many_gf2_8` is where they belong: on x86-64 it still goes through the symbols one by one, and loads and stores the result each time. GF(2⁴) does so everywhere.
+3. **AVX-512, and GF(2⁴) sums on aarch64.** The GFNI kernel uses 32-byte vectors; 64-byte ones need Rust 1.89 for the target feature. On aarch64 GF(2⁴) still goes through the symbols one by one. CI has no guaranteed GFNI: some of its x86-64 runners have it and some do not, and the kernel is only tested on those that do.
 4. **WebAssembly bindings, and the pacer in the C interface.**
 
 ## Done
@@ -91,6 +91,18 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | 64, 64, 0 % | 54 → 67 | 36 → 35 |
 
   On a Neoverse N2 the sum alone is as fast as before with 8 symbols of 1200 bytes and 12 % faster with 64 (16.0 instead of 14.2 GiB/s). With fewer than 8 the table lookups are kept, which are faster there on the M1.
+- Faster sums over many symbols on x86-64, for both fields: the result is loaded and stored once per 32 symbols instead of once per symbol, and with GFNI one instruction multiplies 32 bytes. And a faster decoder everywhere: it looked up every symbol a coded packet covers in a tree, twice, even when nothing was missing; now it walks along the tree. `delp bench`, 1024-byte symbols unless noted, best of 15 interleaved runs, MB/s (one CI runner each for x86-64):
+
+  | Window, loss | GFNI, encode | GFNI, decode | AVX2, encode | AVX2, decode | M1, decode |
+  |---|---|---|---|---|---|
+  | 8, 0 % | 991 → 1143 | 1709 → 2227 | 595 → 621 | 1210 → 1446 | 1213 → 1563 |
+  | 64, 0 % | 328 → 512 | 593 → 1628 | 248 → 272 | 500 → 1075 | 467 → 1153 |
+  | 64, 10 % | 328 → 510 | 500 → 1281 | 251 → 270 | 424 → 807 | 354 → 740 |
+  | 64, 30 % | 332 → 510 | 387 → 940 | 242 → 272 | 325 → 583 | 301 → 587 |
+  | 256, 10 % | 108 → 189 | 139 → 578 | 69 → 84 | 122 → 347 | 117 → 414 |
+  | 64, 0 %, 64 bytes | 71 → 87 | 40 → 123 | 49 → 58 | 36 → 88 | 26 → 67 |
+
+  Another program was using the M1 at the time. A single symbol keeps the old AVX2 kernel, which is 13 % faster for that.
 
 ## Tried or considered, not worth it for now
 
