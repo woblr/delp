@@ -511,11 +511,11 @@ where
     /// Returns the number of feedback packets processed.
     pub async fn recv_feedback(&mut self) -> TransportResult<usize> {
         let mut count = 0;
-        while let Some((raw, src)) = demux::try_recv(&mut self.link) {
+        while let Some((raw, src)) = demux::try_recv(&mut self.link)? {
             count += usize::from(self.ingest(&raw, src));
         }
         loop {
-            match self.channel.socket.try_recv_from(&mut self.rx_buf) {
+            match self.channel.try_recv_from(&mut self.rx_buf) {
                 Ok((n, src)) => count += usize::from(self.ingest_from_socket(n, src)),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(TransportError::Io(e)),
@@ -530,8 +530,11 @@ where
     pub async fn wait_feedback(&mut self) -> TransportResult<()> {
         loop {
             let processed = tokio::select! {
-                (raw, src) = demux::recv(&mut self.link) => self.ingest(&raw, src),
-                res = self.channel.socket.recv_from(&mut self.rx_buf) => {
+                res = demux::recv(&mut self.link) => {
+                    let (raw, src) = res?;
+                    self.ingest(&raw, src)
+                }
+                res = self.channel.recv_from(&mut self.rx_buf) => {
                     let (n, src) = res?;
                     self.ingest_from_socket(n, src)
                 }
@@ -545,11 +548,12 @@ where
     /// Poll version of [`Self::wait_feedback`].
     fn poll_feedback(&mut self, cx: &mut Context<'_>) -> Poll<TransportResult<()>> {
         loop {
-            let processed = if let Poll::Ready((raw, src)) = demux::poll_recv(&mut self.link, cx) {
+            let processed = if let Poll::Ready(res) = demux::poll_recv(&mut self.link, cx) {
+                let (raw, src) = res?;
                 self.ingest(&raw, src)
             } else {
                 let mut buf = ReadBuf::new(&mut self.rx_buf);
-                let src = ready!(self.channel.socket.poll_recv_from(cx, &mut buf))?;
+                let src = ready!(self.channel.poll_recv_from(cx, &mut buf))?;
                 let n = buf.filled().len();
                 self.ingest_from_socket(n, src)
             };

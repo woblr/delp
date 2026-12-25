@@ -29,8 +29,10 @@ use crate::config::{DecoderConfig, EncoderConfig};
 use crate::policy::{CongestionControl, FecRateController, FeedbackPolicy, WindowPolicy};
 
 use super::channel::Channel;
-use super::demux;
+use super::demux::{self, Link};
 use super::handshake::{shake_hands, Envelope, Established};
+#[cfg(feature = "secure")]
+use super::Listener;
 use super::{FecReceiver, FecSender, TransportResult};
 
 // ── DelpSession ───────────────────────────────────────────────────────────
@@ -68,17 +70,18 @@ where
         socket: UdpSocket,
         remote: SocketAddr,
     ) -> Self {
-        Self::over(encoder, decoder, Channel::new(Arc::new(socket)), remote)
+        let channel = Channel::new(Arc::new(socket));
+        Self::over(encoder, decoder, channel, demux::pair(), remote)
     }
 
     fn over(
         encoder: Encoder<W, C, F>,
         decoder: Decoder<P>,
         channel: Channel,
+        (tx_link, rx_link): (Link, Link),
         remote: SocketAddr,
     ) -> Self {
         let socket = &channel.socket;
-        let (tx_link, rx_link) = demux::pair();
         Self {
             sender: FecSender::new(encoder, Arc::clone(socket), remote)
                 .with_channel(channel.clone())
@@ -360,7 +363,7 @@ impl SessionBuilder {
         let socket = UdpSocket::bind(bind_addr).await?;
         let established =
             shake_hands(socket, remote, &enc_cfg, limit, self.envelope.clone()).await?;
-        self.establish(enc_cfg, established, remote)
+        self.establish(enc_cfg, established, demux::pair(), remote)
     }
 
     /// Like [`connect`](Self::connect), but with the first peer that calls that
@@ -386,15 +389,29 @@ impl SessionBuilder {
         let (enc_cfg, _) = self.configs(128, 32)?;
         let socket = UdpSocket::bind(bind_addr).await?;
         let (established, remote) = super::handshake::accept(socket, &enc_cfg, limit, key).await?;
-        self.establish(enc_cfg, established, remote)
+        self.establish(enc_cfg, established, demux::pair(), remote)
+    }
+
+    /// Like [`accept`](Self::accept), but with any number of peers, all through
+    /// one socket.  Fails without a [`key`](Self::key).
+    #[cfg(feature = "secure")]
+    pub async fn listen(self, bind_addr: SocketAddr) -> TransportResult<Listener> {
+        let Envelope::Sealed(key) = self.envelope.clone() else {
+            let reason = "accepting sessions from any address requires a key";
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, reason).into());
+        };
+        let (enc_cfg, _) = self.configs(128, 32)?;
+        let socket = UdpSocket::bind(bind_addr).await?;
+        Ok(Listener::new(self, enc_cfg, socket, key))
     }
 
     /// The session after a handshake.
     #[allow(clippy::type_complexity)]
-    fn establish(
+    pub(super) fn establish(
         &self,
         mut enc_cfg: EncoderConfig,
         established: Established,
+        links: (Link, Link),
         remote: SocketAddr,
     ) -> TransportResult<
         DelpSession<AnyAckPolicy, NoCongestionControl, HybridFecRate, LossAwareFeedbackPolicy>,
@@ -409,7 +426,7 @@ impl SessionBuilder {
             dec_cfg = dec_cfg.max_wait(limit);
         }
         let (encoder, decoder) = self.adaptive(enc_cfg, dec_cfg.build()?);
-        let session = DelpSession::over(encoder, decoder, established.channel, remote);
+        let session = DelpSession::over(encoder, decoder, established.channel, links, remote);
         session.sender.hand_over(&established.early);
         Ok(session)
     }

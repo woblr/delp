@@ -27,6 +27,8 @@
 mod channel;
 mod demux;
 mod handshake;
+#[cfg(feature = "secure")]
+mod listener;
 pub mod receiver;
 #[cfg(feature = "secure")]
 mod secure;
@@ -36,6 +38,8 @@ pub mod sender;
 pub mod session;
 
 pub use crate::pace::Pacer;
+#[cfg(feature = "secure")]
+pub use listener::Listener;
 pub use receiver::FecReceiver;
 #[cfg(feature = "secure")]
 pub use secure_socket::{random_key, SecureSocket};

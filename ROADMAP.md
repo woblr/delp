@@ -8,7 +8,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 2. **An independent review of the encryption.** The primitives are established ones, the handshake around them is delp's own. An established protocol such as Noise would replace it, but it needs the two ends to agree on who starts.
 3. **AVX-512, and GF(2⁴) sums on aarch64.** The GFNI kernel uses 32-byte vectors; 64-byte ones need Rust 1.89 for the target feature. On aarch64 GF(2⁴) still goes through the symbols one by one. CI has no guaranteed GFNI: some of its x86-64 runners have it and some do not, and the kernel is only tested on those that do.
 4. **JavaScript in real browsers.** `delp-js` is only tested in Node.js, over a simulated link. Missing are a run in browsers over WebRTC or WebTransport, where timers are coarser than pacing would like, and a package on npm. Rust's own tests do not run on WebAssembly either; a test compares the SIMD code with the portable one instead.
-5. **More for `delp tunnel`.** One serving end takes only one other end at a time. Filling gaps between datagrams costs the receiving end an acknowledgement for each repair packet, which could be fewer; and with 10 datagrams per second it made no clear difference. Real VPNs, games and links are untested.
+5. **More for `delp tunnel`.** A serving end decrypts the datagrams of all other ends in one task, which has not been measured with many busy ones. When the serving end is restarted, the others still take `--timeout-secs` to notice. Filling gaps between datagrams costs the receiving end an acknowledgement for each repair packet, which could be fewer; and with 10 datagrams per second it made no clear difference. Real VPNs, games and links are untested.
 
 ## Done
 
@@ -193,6 +193,16 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | 30 %, 1.5, 1024, 5 | 124, 524 | 35, 136 |
 
   Real tunnels with 400 datagrams of 1200 bytes per second over an emulated link that takes 300 packets per second, with a queue of 50, one run of 20 s each: the longest packet went from 1758 to 1410 bytes, and those too long for an Ethernet frame from 26 % to none. It does not change how many datagrams such a link loses. With datagrams that fill a symbol of 1360 bytes, the longest packets on such a link still do not fit.
+- Any number of sessions over one socket (`SessionBuilder::listen`), and of other ends for one `delp tunnel serve`. Release builds on an Apple M1 that other programs were using, over the loopback interface, before and after:
+
+  | | Before | After |
+  |---|---|---|
+  | Ends that get answers, of 8 that connect at once | 1 | 8 |
+  | From a restart of the connecting end to the first answer | 10.7 s (3 runs) | 0.06–0.07 s (6 runs) |
+  | One end, 4000 datagrams of 1200 bytes per second: serving end's CPU time for each | 39–45 µs | 35–38 µs |
+  | Same, as fast as the sender managed (10 000–13 000 per second): delivered | 68–83 % | 77–90 % |
+
+  The last two are ranges of 4 interleaved runs of 2 s. The datagrams of a tunnel with one end are delivered as before otherwise. Flows stay with their ports at the service when an end connects anew; two ends whose random flow numbers are the same are only told apart by their IP addresses.
 
 ## Tried or considered, not worth it for now
 

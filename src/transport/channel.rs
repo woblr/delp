@@ -3,11 +3,13 @@
 //! encryption and of late handshake packets.
 
 use std::borrow::Cow;
+use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 
 use super::handshake::Greeting;
@@ -22,6 +24,10 @@ pub(super) struct Channel {
     /// Present if the two ends share a key.
     #[cfg(feature = "secure")]
     pub(super) keys: Option<Arc<SessionKeys>>,
+    /// A listener reads the socket, for this session among others.  Datagrams
+    /// then come through the [`Link`](super::demux::Link) only, opened already.
+    #[cfg(feature = "secure")]
+    pub(super) listener: Option<super::listener::Alive>,
 }
 
 impl Channel {
@@ -31,7 +37,44 @@ impl Channel {
             greeting: None,
             #[cfg(feature = "secure")]
             keys: None,
+            #[cfg(feature = "secure")]
+            listener: None,
         }
+    }
+
+    fn has_listener(&self) -> bool {
+        #[cfg(feature = "secure")]
+        return self.listener.is_some();
+        #[cfg(not(feature = "secure"))]
+        false
+    }
+
+    /// Like that of the socket, but never ready if a listener reads it.
+    pub(super) fn poll_recv_from(
+        &self,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<SocketAddr>> {
+        if self.has_listener() {
+            return Poll::Pending;
+        }
+        self.socket.poll_recv_from(cx, buf)
+    }
+
+    /// See [`Self::poll_recv_from`].
+    pub(super) async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        if self.has_listener() {
+            return poll_fn(|_| Poll::Pending).await;
+        }
+        self.socket.recv_from(buf).await
+    }
+
+    /// See [`Self::poll_recv_from`].
+    pub(super) fn try_recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        if self.has_listener() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.socket.try_recv_from(buf)
     }
 
     fn seal<'a>(&self, raw: &'a [u8]) -> Cow<'a, [u8]> {

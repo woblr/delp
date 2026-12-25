@@ -244,9 +244,9 @@ enum TunnelCmd {
         #[command(flatten)]
         options: TunnelOptions,
     },
-    /// The end near the service: waits for the other end, one at a time.
+    /// The end near the service: waits for any number of other ends.
     Serve {
-        /// Where the other end connects to.
+        /// Where the other ends connect to.
         #[arg(long)]
         bind: SocketAddr,
         /// Address of the service.
