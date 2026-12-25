@@ -12,7 +12,7 @@ Links where retransmission is too expensive to wait out: real-time video and aud
 
 The library compiles, runs, and passes its full test suite (codec round trips, wire format, SIMD kernels, property tests, hostile-input tests, stress tests, async transport, long-session Cauchy, and CLI transfers). CI runs format, clippy with warnings denied, the tests on x86-64 and aarch64 Linux, `no_std` builds, builds on Rust 1.82 (the MSRV), 1.85 and 1.90, `cargo audit`, a short run of each fuzz target, and a documentation build.
 
-Packets are neither encrypted nor authenticated. A malformed datagram is dropped, but someone who can forge valid ones can inject data or make the receiver skip ahead; run delp inside an authenticated channel if that matters. The code has not been audited by anyone other than the author. The public API is not yet stable; expect breaking changes.
+By default packets are neither encrypted nor authenticated. A malformed datagram is dropped, but someone who can forge valid ones can inject data or make the receiver skip ahead. If that matters, give both ends of a session a shared key (`SessionBuilder::key`, feature `secure`) or run delp inside an authenticated channel. `delp send` has no such option. The code has not been audited by anyone other than the author. The public API is not yet stable; expect breaking changes.
 
 ## Install
 
@@ -101,7 +101,8 @@ Library:
 - `LossAwareFeedbackPolicy`: feedback as soon as symbols go missing and often until they are recovered, rarely otherwise. `SessionBuilder::build_adaptive` sets up an async session with both.
 - `FecSender::flush`: repairs the end of a stream, which no further packets would, until the receiver has acknowledged everything or a time limit passes. Closing a `SinkSender` does the same.
 - `FecSender::pacing`: congestion control for the async transport. Measures the link's bandwidth and round-trip time and sends no faster than it can take. Off by default. `Pacer` does the same for applications with their own I/O.
-- `SessionBuilder::connect`: a handshake in which each end announces its symbol size, field and window, so that the two need not be configured alike. Repeated until both ends know that it worked. Not authenticated.
+- `SessionBuilder::connect`: a handshake in which each end announces its symbol size, field and window, so that the two need not be configured alike. Repeated until both ends know that it worked. Not authenticated without a key.
+- `SessionBuilder::key` (feature `secure`): encrypts and authenticates sessions set up with `connect`, using a 32-byte key both ends share. ChaCha20-Poly1305 with fresh keys for each session and direction (HKDF-SHA256), and protection against repeated packets; 28 bytes per packet. The primitives come from the RustCrypto crates, the way they are combined is delp's own and has not been reviewed. No forward secrecy: whoever gets the key can decrypt sessions recorded earlier.
 - `FecSender::send_message` / `FecReceiver::recv_message`: messages of any length (up to 16 MiB by default) on top of the fixed-size symbols, at a cost of two bytes per symbol plus padding. A symbol that is lost for good costs only the message it belongs to. `delp::message` offers the same without the transport.
 - Multi-receiver ACK tracking with cumulative + selective acknowledgment encoding.
 - Optional async UDP transport built on `tokio::net::UdpSocket`, with `Stream` and `Sink` impls.
@@ -139,6 +140,7 @@ Encoding is dominated by the SIMD multiply-accumulate and scales with the window
 - Async sessions over an emulated link that is slower than the sender.
 - The session handshake: different parameters at either end, 40 % loss, strangers, and a peer that starts over.
 - Messages of any length over lossy sessions, with and without symbols that are lost for good.
+- Sessions with a key against someone in between who drops, damages, repeats, reflects and forges packets, or replays a recorded session.
 - File transfers with the real `delp` binary.
 
 Fuzz targets for the parsers, the decoder and the encoder live in `fuzz/` and need a nightly toolchain and [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz):

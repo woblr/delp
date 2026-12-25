@@ -28,8 +28,9 @@ use crate::codec::encoder::Encoder;
 use crate::config::{DecoderConfig, EncoderConfig};
 use crate::policy::{CongestionControl, FecRateController, FeedbackPolicy, WindowPolicy};
 
+use super::channel::Channel;
 use super::demux;
-use super::handshake::{shake_hands, Established};
+use super::handshake::{shake_hands, Envelope};
 use super::{FecReceiver, FecSender, TransportResult};
 
 // ── DelpSession ───────────────────────────────────────────────────────────
@@ -67,20 +68,25 @@ where
         socket: UdpSocket,
         remote: SocketAddr,
     ) -> Self {
-        let socket = Arc::new(socket);
-        let (tx_link, rx_link) = demux::pair();
-        Self {
-            sender: FecSender::new(encoder, Arc::clone(&socket), remote).with_link(tx_link),
-            receiver: FecReceiver::new(decoder, socket, remote).with_link(rx_link),
-        }
+        Self::over(encoder, decoder, Channel::new(Arc::new(socket)), remote)
     }
 
-    /// Take over from a handshake.
-    fn established(mut self, by: Established) -> Self {
-        self.sender.hand_over(&by.early);
-        self.sender = self.sender.with_greeting(by.greeting);
-        self.receiver = self.receiver.with_greeting(by.greeting);
-        self
+    fn over(
+        encoder: Encoder<W, C, F>,
+        decoder: Decoder<P>,
+        channel: Channel,
+        remote: SocketAddr,
+    ) -> Self {
+        let socket = &channel.socket;
+        let (tx_link, rx_link) = demux::pair();
+        Self {
+            sender: FecSender::new(encoder, Arc::clone(socket), remote)
+                .with_channel(channel.clone())
+                .with_link(tx_link),
+            receiver: FecReceiver::new(decoder, Arc::clone(socket), remote)
+                .with_channel(channel.clone())
+                .with_link(rx_link),
+        }
     }
 
     /// See [`FecSender::pacing`].
@@ -155,6 +161,7 @@ pub struct SessionBuilder {
     backpressure: BackpressureMode,
     feedback_every: Option<u32>,
     max_wait: Option<Duration>,
+    envelope: Envelope,
 }
 
 impl Default for SessionBuilder {
@@ -169,6 +176,7 @@ impl Default for SessionBuilder {
             backpressure: BackpressureMode::Reject,
             feedback_every: None,
             max_wait: None,
+            envelope: Envelope::Plain,
         }
     }
 }
@@ -223,6 +231,32 @@ impl SessionBuilder {
         self
     }
 
+    /// Encrypt and authenticate everything with a key that the peer has to set
+    /// too.  Only for [`connect`](Self::connect), as fresh keys for each session
+    /// are derived in the handshake; the other functions then fail.
+    ///
+    /// The key must be 32 bytes from a cryptographic random number generator, not
+    /// a password.  Whoever has it can read and forge everything, sessions
+    /// recorded before they got it included: there is no forward secrecy.
+    ///
+    /// Each packet grows by 28 bytes.  Forged, damaged and repeated ones are
+    /// dropped.  An observer still sees the times and sizes of packets, and
+    /// someone in between can still delay or drop them.
+    #[cfg(feature = "secure")]
+    pub fn key(mut self, key: [u8; 32]) -> Self {
+        self.envelope = Envelope::Sealed(super::secure::SharedKey::new(&key));
+        self
+    }
+
+    /// Bind a socket for a session without a handshake.
+    async fn bind(&self, addr: SocketAddr) -> TransportResult<UdpSocket> {
+        if !matches!(self.envelope, Envelope::Plain) {
+            let reason = "a session with a key has to be set up with `connect`";
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, reason).into());
+        }
+        Ok(UdpSocket::bind(addr).await?)
+    }
+
     /// Bind and return a ready-to-use session with a constant FEC rate.
     pub async fn build(
         self,
@@ -234,7 +268,7 @@ impl SessionBuilder {
         let (enc_cfg, dec_cfg) = self.configs(32, 8)?;
         let encoder = DefaultEncoder::with_defaults(enc_cfg);
         let decoder = DefaultDecoder::with_defaults(dec_cfg);
-        let socket = UdpSocket::bind(bind_addr).await?;
+        let socket = self.bind(bind_addr).await?;
         Ok(DelpSession::new(encoder, decoder, socket, remote))
     }
 
@@ -255,7 +289,7 @@ impl SessionBuilder {
     > {
         let (enc_cfg, dec_cfg) = self.configs(128, 32)?;
         let (encoder, decoder) = self.adaptive(enc_cfg, dec_cfg);
-        let socket = UdpSocket::bind(bind_addr).await?;
+        let socket = self.bind(bind_addr).await?;
         Ok(DelpSession::new(encoder, decoder, socket, remote))
     }
 
@@ -269,8 +303,10 @@ impl SessionBuilder {
     ///
     /// The ends may start in any order.  Waits for the peer for at most `limit`,
     /// then fails with [`ErrorKind::TimedOut`](std::io::ErrorKind::TimedOut).
-    /// The exchange is not authenticated: like the session itself, it trusts
-    /// whoever can send from the peer's address.
+    ///
+    /// Without a key (`key`, with the `secure` feature) neither the exchange nor
+    /// the session is authenticated: they trust whoever can send from the peer's
+    /// address.
     pub async fn connect(
         self,
         bind_addr: SocketAddr,
@@ -281,7 +317,8 @@ impl SessionBuilder {
     > {
         let (enc_cfg, _) = self.configs(128, 32)?;
         let socket = UdpSocket::bind(bind_addr).await?;
-        let established = shake_hands(&socket, remote, &enc_cfg, limit).await?;
+        let established =
+            shake_hands(socket, remote, &enc_cfg, limit, self.envelope.clone()).await?;
         let peer = &established.peer;
         let mut dec_cfg = DecoderConfig::builder(usize::from(peer.symbol_size))
             .field(peer.field)
@@ -290,7 +327,9 @@ impl SessionBuilder {
             dec_cfg = dec_cfg.max_wait(limit);
         }
         let (encoder, decoder) = self.adaptive(enc_cfg, dec_cfg.build()?);
-        Ok(DelpSession::new(encoder, decoder, socket, remote).established(established))
+        let session = DelpSession::over(encoder, decoder, established.channel, remote);
+        session.sender.hand_over(&established.early);
+        Ok(session)
     }
 
     /// Encoder and decoder with the policies of [`Self::build_adaptive`].

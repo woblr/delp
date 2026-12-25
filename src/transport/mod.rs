@@ -24,10 +24,13 @@
 //!
 //! See `examples/udp_fec.rs` for a complete working example.
 
+mod channel;
 mod demux;
 mod handshake;
 mod pace;
 pub mod receiver;
+#[cfg(feature = "secure")]
+mod secure;
 pub mod sender;
 pub mod session;
 
