@@ -11,7 +11,7 @@ name = "delp"
 path = "src/main.rs"
 
 [dependencies]
-delp        = { path = "..", version = "1", features = ["async"] }
+delp        = { path = "..", version = "1", features = ["secure"] }
 bytes       = "1"
 clap        = { version = "4", features = ["derive"] }
 tokio       = { version = "1", features = ["full"] }

@@ -26,21 +26,25 @@ use super::handshake::{Hello, Salt};
 
 const DATA: [u8; 4] = [0x10, 0, 3, 0x04];
 const HELLO: [u8; 4] = [0x10, 0, 7, 0x05];
-const DATA_HEADER: usize = 12;
+pub(super) const DATA_HEADER: usize = 12;
 const HELLO_HEADER: usize = 28;
 const TAG: usize = 16;
 /// Bytes that sealing adds to a datagram.
-const OVERHEAD: usize = DATA_HEADER + TAG;
+pub(super) const OVERHEAD: usize = DATA_HEADER + TAG;
 
 /// Whether the datagram claims to be the handshake of an end that has a key.
 pub(super) fn is_hello(raw: &[u8]) -> bool {
     raw.starts_with(&HELLO)
 }
 
+pub(super) fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    OsRng.fill_bytes(&mut bytes);
+    bytes
+}
+
 pub(super) fn random_salt() -> Salt {
-    let mut salt = Salt::default();
-    OsRng.fill_bytes(&mut salt);
-    salt
+    random()
 }
 
 /// What the shared key is used for.
@@ -58,8 +62,7 @@ impl SharedKey {
     }
 
     pub(super) fn seal_hello(&self, hello: &Hello) -> Vec<u8> {
-        let mut nonce = [0; 24];
-        OsRng.fill_bytes(&mut nonce);
+        let nonce: [u8; 24] = random();
         let mut msg = hello.packet.serialise();
         msg.extend_from_slice(&hello.salt);
         msg.extend_from_slice(&hello.peer_salt);
