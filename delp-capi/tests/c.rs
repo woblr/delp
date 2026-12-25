@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 fn run(command: &mut Command) -> String {
     let out = command.output().expect("cannot run it");
@@ -16,16 +17,20 @@ fn run(command: &mut Command) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// Cargo puts the library next to the test programs or one directory above.
-fn library() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let candidates = exe.ancestors().skip(1).take(2);
-    let mut found: Vec<_> = candidates
-        .map(|dir| dir.join("libdelp_c.a"))
-        .filter(|path| path.exists())
-        .collect();
-    found.sort_by_key(|path| path.metadata().unwrap().modified().unwrap());
-    found.pop().expect("no libdelp_c.a")
+/// Build the library, as Cargo does not say where it is when it builds it for
+/// the tests.  In a directory of its own, because the usual one may be locked.
+fn library() -> &'static Path {
+    static LIBRARY: OnceLock<PathBuf> = OnceLock::new();
+    LIBRARY.get_or_init(|| {
+        let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("library");
+        run(Command::new(env!("CARGO"))
+            .args(["build", "--locked", "--offline", "--manifest-path"])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target)
+            .env_remove("CARGO_BUILD_TARGET"));
+        target.join("debug/libdelp_c.a")
+    })
 }
 
 fn build_and_run(source: &str) -> String {
