@@ -72,6 +72,8 @@ const NO_ANSWER: Duration = Duration::from_secs(1);
 /// After this long without an answer, ask for one, this often.
 const ASK_AFTER: Duration = Duration::from_millis(500);
 const ASK_EVERY: Duration = Duration::from_millis(250);
+/// Acknowledge repair packets at most this often while nothing is missing.
+const CALM_FEEDBACK: Duration = Duration::from_millis(50);
 
 pub struct Config {
     pub role: Role,
@@ -295,7 +297,9 @@ async fn carry(
     let silence = cfg.silence;
     let mut allowance = Allowance::new(cfg.gap_kbps);
     let (mut tx, rx) = session.split();
-    let mut rx = rx.max_message_len(FLOW_LEN + MAX_DATAGRAM);
+    let mut rx = rx
+        .max_message_len(FLOW_LEN + MAX_DATAGRAM)
+        .calm_feedback_interval(CALM_FEEDBACK);
     let result = tokio::select! {
         result = send(&mut tx, outgoing, &mut allowance, silence / 5) => result,
         result = receive(&mut rx, local, silence) => result,

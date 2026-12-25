@@ -438,6 +438,12 @@ impl<P: FeedbackPolicy> Decoder<P> {
         pkt.serialise()
     }
 
+    /// Symbols that are missing in front of one that has arrived.
+    #[cfg(feature = "async")]
+    pub(crate) fn missing(&self) -> u32 {
+        self.count_missing()
+    }
+
     fn count_missing(&self) -> u32 {
         let next = self.buffer.next_delivery_id;
         let Some(high) = self.buffer.highest_id().filter(|&high| high >= next) else {

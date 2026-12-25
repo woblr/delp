@@ -8,7 +8,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 2. **An independent review of the encryption.** The primitives are established ones, the handshake around them is delp's own. An established protocol such as Noise would replace it, but it needs the two ends to agree on who starts.
 3. **AVX-512, and GF(2⁴) sums on aarch64.** The GFNI kernel uses 32-byte vectors; 64-byte ones need Rust 1.89 for the target feature. On aarch64 GF(2⁴) still goes through the symbols one by one. CI has no guaranteed GFNI: some of its x86-64 runners have it and some do not, and the kernel is only tested on those that do.
 4. **JavaScript in real browsers.** `delp-js` is only tested in Node.js, over a simulated link. Missing are a run in browsers over WebRTC or WebTransport, where timers are coarser than pacing would like, and a package on npm. Rust's own tests do not run on WebAssembly either; a test compares the SIMD code with the portable one instead.
-5. **More for `delp tunnel`.** A serving end decrypts the datagrams of all other ends in one task, which has not been measured with many busy ones. Filling gaps between datagrams costs the receiving end an acknowledgement for each repair packet, which could be fewer; and with 10 datagrams per second it made no clear difference. Real VPNs, games and links are untested.
+5. **More for `delp tunnel`.** A serving end decrypts the datagrams of all other ends in one task, which has not been measured with many busy ones. With 10 datagrams per second, filling gaps between them made no clear difference, and each takes about 3.7 packets. Real VPNs, games and links are untested.
 
 ## Done
 
@@ -214,9 +214,21 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | Link down for 3 s, 20 ms | 3.06 s | 3.06 s |
 
   No session was replaced without need in one run of 30 s each at 0, 20, 40 and 60 % independent loss each way and with an 800 ms one-way delay, with at most 2 % more packets, except for 7 % without loss and with a datagram every 45 ms: when no feedback comes by itself, the tunnel now asks for some. Links with long bursts of loss or changing delays were not tried.
+- Fewer acknowledgements in `delp tunnel` (`FecReceiver::calm_feedback_interval`). Every repair packet that filled a gap was acknowledged by itself, even if nothing was missing. Now one acknowledgement in 50 ms does unless a symbol is missing or two coded packets arrive in a row, as they do when the sender has nothing else to send and may be waiting. No change to the wire format; only the receiving end needs it. Real tunnels over an emulated link with a 25 ms one-way delay, 100-byte datagrams one way, both directions lossy, six runs of 45 s each before and after, all at the same time (one run after the change at 20 % loss is missing: its tunnel did not connect, probably because the test program had not reserved its ports; with reserved ones 24 of 24 did); headers included:
+
+  | Datagrams, loss, burst | Acknowledgements per datagram | Bytes per datagram, both ways | Lost or later than 100 ms |
+  |---|---|---|---|
+  | 60/s, 2 %, 2 | 1.00 → 0.41 | 434 → 388 | 0.12 % → 0.12 % |
+  | 60/s, 10 %, 3 | 0.95 → 0.50 | 465 → 428 | 2.38 % → 2.20 % |
+  | 60/s, 20 %, 3 | 0.89 → 0.60 | 499 → 478 | 4.29 % → 4.61 % |
+  | 10/s, 10 %, 3 | 2.46 → 2.40 | 834 → 839 | 3.07 % → 3.00 % |
+
+  The last column varies by a point or more between runs, so none of its differences mean anything. The machine was busy with other programs.
 
 ## Tried or considered, not worth it for now
 
+- **One acknowledgement in 50 ms also when coded packets arrive in a row.** With 10 datagrams per second the sender then kept probing while it waited: 13 % more bytes on the way there and 6 % more in all (one run). If such an answer only started the next 50 ms, it was still 5 % in all (six runs).
+- **One acknowledgement in 100 ms instead of 50.** Saves another 1 to 4 % of the bytes at 60 datagrams per second; the sender hears of changes in the loss later, and at 10 per second it took 4 % more bytes than 50 ms did.
 - **Filling gaps between datagrams out of `max_overhead`.** With a limit of 0.5 it takes the packets away from repair that was asked for: 60 symbols per second, 10 % loss in bursts of 3, simulated, p99 latency 393 ms instead of 217 ms without filling gaps.
 - **Sending the packets that fill gaps along with the datagrams instead.** One coded packet with each symbol makes 2.00 % late instead of 1.60 % in the same simulation, and 4.77 % instead of 3.16 % at 20 % loss, for 9 to 15 % fewer coded packets. It would also not stop by itself when there is more to send.
 - **Pacing in `delp tunnel`.** On the full link above nothing was dropped by its queue any more, but the datagrams waited 3.1 s in front of the tunnel instead; and at 400 datagrams per second on a link that takes 450, with 2 % loss, 21 % came later than 100 ms instead of 0.4 %. It would have to drop what has waited for too long, and to find a link's capacity from a sender that does not fill it.

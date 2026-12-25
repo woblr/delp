@@ -57,8 +57,17 @@ pub struct FecReceiver<P: FeedbackPolicy> {
     epoch: Instant,
     /// See [`Self::feedback_delay`].
     feedback_delay: Option<Duration>,
+    /// See [`Self::calm_feedback_interval`].
+    calm_interval: Duration,
     /// When to report on a coded packet that no feedback has followed yet.
     report_at: Option<Instant>,
+    /// When the last feedback was sent, if it said that nothing was missing and
+    /// the sender was not waiting for it.
+    calm_since: Option<Instant>,
+    /// Whether the last packet was a coded one.
+    after_coded: bool,
+    /// Whether the last two were.  The sender may be waiting for an answer then.
+    sender_waits: bool,
     /// Fires at the next deadline; used by the `Stream` impl.
     timer: Option<Pin<Box<Sleep>>>,
     symbols_lost: u64,
@@ -83,7 +92,11 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
             link: None,
             epoch: Instant::now(),
             feedback_delay: Some(FEEDBACK_DELAY),
+            calm_interval: Duration::ZERO,
             report_at: None,
+            calm_since: None,
+            after_coded: false,
+            sender_waits: false,
             timer: None,
             symbols_lost: 0,
             datagrams_rejected: 0,
@@ -108,6 +121,24 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
     /// relies on this answer.
     pub fn feedback_delay(mut self, delay: Option<Duration>) -> Self {
         self.feedback_delay = delay;
+        self
+    }
+
+    /// Shortest time between two answers to coded packets while no symbol is
+    /// missing (default: none).
+    ///
+    /// If the sender sends coded packets of its own accord, for example to fill
+    /// gaps between symbols, most of the answers tell it nothing new.  With this,
+    /// one answers several of them, and the sender learns up to this much later
+    /// that symbols have arrived.
+    ///
+    /// Only [`feedback_delay`](Self::feedback_delay) counts once a symbol is
+    /// missing, until the sender was told that none is any more, and for a coded
+    /// packet that directly follows another one: then the sender has nothing else
+    /// to send and may be waiting for the answer, as
+    /// [`FecSender::flush`](super::FecSender::flush) does.
+    pub fn calm_feedback_interval(mut self, interval: Duration) -> Self {
+        self.calm_interval = interval;
         self
     }
 
@@ -151,10 +182,32 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
         let events = self.decoder.handle_timeout(self.epoch.elapsed());
         let mut feedback = self.queue(events);
         if self.report_at.is_some_and(|at| at <= Instant::now()) {
-            self.report_at = None;
             feedback.push(self.decoder.feedback());
         }
+        if !feedback.is_empty() {
+            self.on_report();
+        }
         feedback
+    }
+
+    /// Feedback on the current state is being sent.
+    fn on_report(&mut self) {
+        self.report_at = None;
+        self.calm_since = self.is_calm().then(Instant::now);
+    }
+
+    /// Whether the sender learns nothing urgent from feedback.
+    fn is_calm(&self) -> bool {
+        !self.sender_waits && self.decoder.missing() == 0
+    }
+
+    /// When to report on a coded packet that has arrived.
+    fn next_report(&self) -> Option<Instant> {
+        let soon = Instant::now().checked_add(self.feedback_delay?)?;
+        match self.calm_since {
+            Some(at) if self.is_calm() => Some(soon.max(at.checked_add(self.calm_interval)?)),
+            _ => Some(soon),
+        }
     }
 
     /// Process the first `n` bytes of `rx_buf`.
@@ -194,13 +247,17 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
         };
         match events {
             Ok(events) => {
+                self.sender_waits = coded && self.after_coded;
+                self.after_coded = coded;
                 let feedback = self.queue(events);
                 if !feedback.is_empty() {
-                    self.report_at = None;
-                } else if coded && self.report_at.is_none() {
-                    self.report_at = self
-                        .feedback_delay
-                        .and_then(|delay| Instant::now().checked_add(delay));
+                    self.on_report();
+                } else if coded || self.report_at.is_some() {
+                    // Sooner if a symbol turns out to be missing by now.
+                    self.report_at = [self.report_at, self.next_report()]
+                        .into_iter()
+                        .flatten()
+                        .min();
                 }
                 feedback
             }
