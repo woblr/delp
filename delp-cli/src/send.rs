@@ -261,8 +261,9 @@ impl<F: FecRateController> Sender<F> {
             } else {
                 0
             };
-            self.send_repair(needed.saturating_sub(fb.nb_not_used_coded as usize))
-                .await?;
+            // More would be redundant: a packet covers 255 symbols at most.
+            let needed = needed.saturating_sub(fb.nb_not_used_coded as usize);
+            self.send_repair(needed.min(255)).await?;
         }
         Ok(())
     }

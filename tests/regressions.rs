@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 use delp::codec::{DecoderEvent, DefaultDecoder, DefaultEncoder, EncoderOutput};
-use delp::config::{BackpressureMode, DecoderConfig, EncoderConfig};
+use delp::config::{BackpressureMode, DecoderConfig, EncoderConfig, Field, MAX_WINDOW};
 use delp::wire::{
     coded::CodedPacket, ev::EncodingVector, feedback::FeedbackPacket, source::SourcePacket,
 };
@@ -93,10 +93,11 @@ fn largest_window_is_decodable_and_larger_is_rejected() {
     got.extend(feed(&mut d, &c));
     check(&got, 255);
 
-    assert!(EncoderConfig::builder(16)
-        .window_capacity(256)
-        .build()
-        .is_err());
+    let with = |n| EncoderConfig::builder(16).window_capacity(n);
+    assert!(with(MAX_WINDOW).build().is_ok());
+    assert!(with(MAX_WINDOW + 1).build().is_err());
+    assert!(with(255).field(Field::Gf2_4).build().is_ok());
+    assert!(with(256).field(Field::Gf2_4).build().is_err());
     assert!(EncoderConfig::builder(16).build().is_ok());
 }
 
@@ -375,4 +376,53 @@ fn feedback_on_demand() {
     let fb = delp::wire::FeedbackPacket::parse(&d.feedback()).unwrap();
     assert_eq!((fb.first_src_id, fb.nb_missing_src), (1, 1));
     assert_eq!(fb.acked_ids().collect::<Vec<_>>(), [2]);
+}
+
+/// Vandermonde coefficients repeat every 255 IDs.  Symbols that far apart must
+/// not share a packet, or no number of packets could tell them apart.
+#[test]
+fn losses_255_apart_can_be_repaired() {
+    let (mut e, mut d) = (enc(200), dec());
+    let mut got = vec![];
+    for i in 0..300 {
+        let s = src(&mut e, i);
+        if i != 10 && i != 265 {
+            got.extend(feed(&mut d, &s));
+        }
+        let fb = delp::wire::FeedbackPacket::parse(&d.feedback()).unwrap();
+        e.handle_feedback(0, &fb);
+    }
+    assert_eq!(e.window_size(), 2);
+    for _ in 0..4 {
+        let c = raw(e.generate_coded().unwrap().unwrap());
+        got.extend(feed(&mut d, &c));
+    }
+    check(&got, 300);
+}
+
+/// A window wider than one packet can cover, with losses all over it.
+#[test]
+fn wide_window_is_repaired() {
+    let (mut e, mut d) = (enc(1000), dec());
+    let mut got = vec![];
+    for i in 0..1000 {
+        let s = src(&mut e, i);
+        if i % 10 != 0 {
+            got.extend(feed(&mut d, &s));
+        }
+    }
+    let mut packets = 0;
+    while e.window_size() > 0 {
+        let fb = delp::wire::FeedbackPacket::parse(&d.feedback()).unwrap();
+        e.handle_feedback(0, &fb);
+        if let Some(c) = e.generate_coded().unwrap() {
+            got.extend(feed(&mut d, &raw(c)));
+            packets += 1;
+        }
+        assert!(
+            packets < 200,
+            "100 losses should not take this many packets"
+        );
+    }
+    check(&got, 1000);
 }

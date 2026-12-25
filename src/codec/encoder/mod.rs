@@ -228,7 +228,8 @@ where
         false
     }
 
-    /// Generate one additional coded packet covering the **entire** window.
+    /// Generate one additional coded packet covering the **entire** window, or
+    /// alternately its oldest and newest part if it spans more than 255 IDs.
     ///
     /// Returns:
     /// - `Ok(Some(pkt))` — a coded packet ready to transmit
@@ -338,6 +339,14 @@ where
         // window.  Leave out those too old to share a packet with the newest.
         let newest = cover[cover.len() - 1];
         cover.retain(|id| newest - *id < MAX_ID_SPAN);
+        if self.config.matrix_strategy == MatrixStrategy::Vandermonde
+            && self.config.field == Field::Gf2_8
+        {
+            // Alternate, so that both fresh losses and old ones that hold up
+            // the window are covered.
+            let newest_first = self.next_coded_id % 2 == 0;
+            cover = separable_cover(&cover, newest_first);
+        }
         let targeted = self.window.first_id() != cover.first().copied();
 
         let coded_id = self.next_coded_id;
@@ -536,6 +545,26 @@ fn make_state<'a>(
         loss_rate,
         window_ids,
     }
+}
+
+/// The part of `ids` that one GF(2⁸) Vandermonde packet can usefully cover.
+///
+/// Coefficients repeat every 255 IDs, so of any IDs a multiple of that apart
+/// only the oldest is kept, or the newest if `newest_first`.  This also limits
+/// the result to the 255 IDs that fit in an encoding vector.
+fn separable_cover(ids: &[SourceSymbolId], newest_first: bool) -> SmallVec<[u32; 64]> {
+    const PERIOD: usize = 255;
+    let mut taken = [false; PERIOD];
+    let mut keep =
+        |id: &SourceSymbolId| !core::mem::replace(&mut taken[*id as usize % PERIOD], true);
+    let mut cover: SmallVec<[u32; 64]>;
+    if newest_first {
+        cover = ids.iter().rev().copied().filter(|id| keep(id)).collect();
+        cover.reverse();
+    } else {
+        cover = ids.iter().copied().filter(|id| keep(id)).collect();
+    }
+    cover
 }
 
 // ── Convenience type alias ────────────────────────────────────────────────

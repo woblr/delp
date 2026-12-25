@@ -114,7 +114,7 @@ fn bad_arguments_are_errors_not_panics() {
     for args in [
         ["--symbol-size", "0"],
         ["--symbol-size", "65535"],
-        ["--window", "256"],
+        ["--window", "2041"],
     ] {
         let out = Command::new(BIN)
             .args(["send", "--dest", "127.0.0.1:9", "--file", file!()])
@@ -124,4 +124,10 @@ fn bad_arguments_are_errors_not_panics() {
             .unwrap();
         assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
     }
+}
+
+#[test]
+fn lossy_transfer_with_a_wide_window() {
+    let args = ["--window", "2040", "--loss-rate", "0.2"];
+    assert_transfers("wide", 4_000_000, &args);
 }

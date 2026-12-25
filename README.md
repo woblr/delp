@@ -61,7 +61,7 @@ Most useful flags:
 | Flag | Effect |
 |---|---|
 | `--symbol-size N` | Bytes per FEC symbol (default 1024). |
-| `--window N` | Sliding-window capacity, at most 255, or 128 with Cauchy (default 128). |
+| `--window N` | Symbols in flight, at most 2040 (default 1024), or 128 with Cauchy. |
 | `--fec N:D` | Fixed redundancy ratio, `1:1` = one coded packet per source packet (default: adapt to the loss). |
 | `--strategy {vandermonde,cauchy}` | Coefficient strategy. |
 | `--altc {none,recent,per-receiver}` | Adaptive subset coding (see below). |
