@@ -162,6 +162,7 @@ pub struct SessionBuilder {
     feedback_every: Option<u32>,
     max_wait: Option<Duration>,
     unordered: bool,
+    trim: bool,
     envelope: Envelope,
 }
 
@@ -178,6 +179,7 @@ impl Default for SessionBuilder {
             feedback_every: None,
             max_wait: None,
             unordered: false,
+            trim: false,
             envelope: Envelope::Plain,
         }
     }
@@ -238,6 +240,19 @@ impl SessionBuilder {
     /// [`DecoderConfigBuilder::unordered`](crate::config::DecoderConfigBuilder::unordered).
     pub fn unordered(mut self, on: bool) -> Self {
         self.unordered = on;
+        self
+    }
+
+    /// Leave zeros at the end of a symbol out of its packets, so that messages
+    /// that do not fill their symbols take less bandwidth (default: `false`).
+    /// See [`EncoderConfigBuilder::trim`](crate::config::EncoderConfigBuilder::trim).
+    ///
+    /// Has no effect if the peer turns out in the handshake of
+    /// [`connect`](Self::connect) to be a version that cannot read such packets.
+    /// An observer can tell the lengths of short messages from those of the
+    /// packets, even with a key.
+    pub fn trim(mut self, on: bool) -> Self {
+        self.trim = on;
         self
     }
 
@@ -331,11 +346,12 @@ impl SessionBuilder {
     ) -> TransportResult<
         DelpSession<AnyAckPolicy, NoCongestionControl, HybridFecRate, LossAwareFeedbackPolicy>,
     > {
-        let (enc_cfg, _) = self.configs(128, 32)?;
+        let (mut enc_cfg, _) = self.configs(128, 32)?;
         let socket = UdpSocket::bind(bind_addr).await?;
         let established =
             shake_hands(socket, remote, &enc_cfg, limit, self.envelope.clone()).await?;
         let peer = &established.peer;
+        enc_cfg.trim &= peer.takes_trimmed;
         let mut dec_cfg = DecoderConfig::builder(usize::from(peer.symbol_size))
             .field(peer.field)
             .max_matrix_rows(usize::from(peer.window).max(512))
@@ -385,6 +401,7 @@ impl SessionBuilder {
             .field(self.field)
             .matrix_strategy(self.strategy)
             .backpressure(self.backpressure)
+            .trim(self.trim)
             .build()?;
 
         let mut dec_cfg = DecoderConfig::builder(self.symbol_size)

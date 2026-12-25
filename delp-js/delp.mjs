@@ -68,7 +68,7 @@ export async function load(source) {
 
   // For a configuration, or for results: a pointer or a time at OUT, a length at
   // OUT + 8 and an ID at OUT + 12.
-  const OUT = alloc(48);
+  const OUT = alloc(56);
   // For the address of a new encoder or decoder.
   const NEW = alloc(4);
   // For data passed in.
@@ -147,11 +147,12 @@ export async function load(source) {
       config.setUint32(OUT + 24, symbols, true);
     }
     flag(28, "pacing");
+    flag(32, "trim");
     if (options.maxWait !== undefined) {
-      config.setBigUint64(OUT + 32, micros("maxWait", options.maxWait), true);
+      config.setBigUint64(OUT + 40, micros("maxWait", options.maxWait), true);
     }
-    int(40, "maxMessageLength");
-    flag(44, "unordered");
+    int(48, "maxMessageLength");
+    flag(52, "unordered");
     check(construct(OUT, NEW));
     return view().getUint32(NEW, true);
   }

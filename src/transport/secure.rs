@@ -363,6 +363,7 @@ mod tests {
                 window: 10,
                 field: crate::Field::Gf2_8,
                 confirmed: false,
+                takes_trimmed: true,
             },
             key: random(),
             peer_key: random(),

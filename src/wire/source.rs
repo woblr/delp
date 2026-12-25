@@ -9,6 +9,8 @@ use crate::error::{DelpError, Result};
 /// [CommonHeader][CCI?][TSI?][source_symbol_id: u32][payload: symbol_size bytes]
 /// ```
 ///
+/// The payload is shorter if [`CommonHeader::is_trimmed`].
+///
 /// The payload is a zero-copy `Bytes` slice referencing the original buffer.
 #[derive(Debug, Clone)]
 pub struct SourcePacket<'a> {

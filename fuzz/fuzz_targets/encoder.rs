@@ -11,11 +11,14 @@ use libfuzzer_sys::fuzz_target;
 fuzz_target!(|data: &[u8]| {
     let cfg = EncoderConfig::builder(4)
         .window_capacity(32)
+        .trim(true)
         .build()
         .unwrap();
     let mut enc = DefaultEncoder::with_defaults(cfg);
     for chunk in data.chunks(24) {
-        let _ = enc.submit_source(Bytes::from_static(b"delp"));
+        let mut symbol = *b"delp";
+        symbol[usize::from(chunk[0] % 5)..].fill(0);
+        let _ = enc.submit_source(Bytes::copy_from_slice(&symbol));
         if let Ok(fb) = FeedbackPacket::parse(chunk) {
             enc.handle_feedback(u64::from(chunk[0] & 1), &fb);
         }

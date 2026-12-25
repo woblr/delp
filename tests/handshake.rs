@@ -210,6 +210,7 @@ async fn ignores_strangers_and_nonsense() {
         window: 10,
         field: Field::Gf2_8,
         confirmed: false,
+        takes_trimmed: true,
     };
     let mut unknown_field = hello.serialise();
     unknown_field[16] = 16;
@@ -247,4 +248,64 @@ async fn does_not_connect_to_an_old_session() {
         exchange(one.unwrap(), 5, 50, 50),
         exchange(other.unwrap(), 5, 50, 50)
     );
+}
+
+/// Short messages make short packets, if both ends can deal with that.
+#[tokio::test]
+async fn trims_packets_for_a_peer_that_takes_them() {
+    let (a, b) = (free_addr(), free_addr());
+    let (sizes, mut sent) = tokio::sync::mpsc::unbounded_channel();
+    let (to_b, to_a) = link(a, b, move |from_a, _, raw| {
+        // Source packets.
+        if from_a && raw[3] == 0 {
+            sizes.send(raw.len()).unwrap();
+        }
+        false
+    })
+    .await;
+    let (one, other) = tokio::join!(
+        SessionBuilder::new().trim(true).connect(a, to_b, LIMIT),
+        SessionBuilder::new().connect(b, to_a, LIMIT)
+    );
+    let (mut one, mut other) = (one.unwrap(), other.unwrap());
+    for len in [0, 1, 500, 1022] {
+        let message: Vec<u8> = (0..len).map(|i| i as u8 | 1).collect();
+        one.sender_mut().send_message(&message).await.unwrap();
+        let got = timeout(LIMIT, other.receiver_mut().recv_message()).await;
+        assert!(got.unwrap().unwrap() == message);
+        // The header, 8 bytes, and that of the message, which itself ends in a
+        // zero if the message is empty.
+        let expected = if len == 0 { 8 + 1 } else { 8 + 2 + len };
+        assert_eq!(sent.recv().await.unwrap(), expected);
+    }
+}
+
+/// A version that predates trimmed packets would drop them.
+#[tokio::test]
+async fn sends_full_packets_to_a_peer_that_does_not_know_others() {
+    let a = free_addr();
+    let old = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let remote = old.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            let (n, from) = old.recv_from(&mut buf).await.unwrap();
+            let Ok(hello) = HelloPacket::parse(&buf[..n]) else {
+                return buf[..n].to_vec();
+            };
+            let answer = HelloPacket {
+                nonce: 1,
+                peer_nonce: hello.nonce,
+                confirmed: true,
+                takes_trimmed: false,
+                ..hello
+            };
+            old.send_to(&answer.serialise(), from).await.unwrap();
+        }
+    });
+    let session = SessionBuilder::new().trim(true).connect(a, remote, LIMIT);
+    let mut session = session.await.unwrap();
+    session.sender_mut().send_message(b"short").await.unwrap();
+    let packet = timeout(LIMIT, peer).await.unwrap().unwrap();
+    assert_eq!(packet.len(), 8 + 1024);
 }

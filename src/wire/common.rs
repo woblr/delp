@@ -5,7 +5,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 ///
 /// ```text
 /// Byte 0: [V:4][C:2][S:1][T:1]
-/// Byte 1: [Rsvd:8]
+/// Byte 1: [Rsvd:7][Z:1]
 /// Byte 2: [HDR_LEN:8]   — total header length in 32-bit words
 /// Byte 3: [PKT_TYPE:8]
 /// ```
@@ -15,6 +15,11 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 /// receiver must not read the first covered ID as "everything older has been
 /// evicted".  The bit is reserved in the base format and ignored by receivers
 /// that predate it.
+///
+/// **`Z` (Zeros left out):** delp extension.  Set on source and coded packets
+/// whose payload is shorter than a symbol because it ends in zeros, which the
+/// receiver has to add again.  Receivers that predate it drop such packets, as
+/// they do all of the wrong size.
 ///
 /// `zerocopy::FromBytes` lets us safely reinterpret a `&[u8]` as a
 /// `&CommonHeader` with zero allocation and no manual byte indexing.
@@ -32,6 +37,8 @@ impl CommonHeader {
     pub const VERSION: u8 = 1;
     /// Bit in byte 0 marking a coded packet that covers a window subset.
     pub(crate) const FLAG_TARGETED: u8 = 0x01;
+    /// Bit in byte 1 marking a payload without the zeros at its end.
+    pub(crate) const FLAG_TRIMMED: u8 = 0x01;
 
     // ── Construction ────────────────────────────────────────────────────
 
@@ -105,6 +112,15 @@ impl CommonHeader {
     #[inline]
     pub fn is_targeted(self) -> bool {
         self.flags & Self::FLAG_TARGETED != 0
+    }
+    /// `true` when zeros at the end of the payload were left out.
+    #[inline]
+    pub fn is_trimmed(self) -> bool {
+        self.reserved & Self::FLAG_TRIMMED != 0
+    }
+    /// Flag an already serialised source or coded packet as trimmed.
+    pub(crate) fn mark_trimmed(raw: &mut [u8]) {
+        raw[1] |= Self::FLAG_TRIMMED;
     }
     #[inline]
     pub fn hdr_len_bytes(self) -> usize {

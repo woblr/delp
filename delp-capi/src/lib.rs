@@ -107,6 +107,7 @@ pub struct delp_config {
     pub fec_numer: usize,
     pub fec_denom: usize,
     pub pacing: c_int,
+    pub trim: c_int,
     pub max_wait_us: u64,
     pub max_message_len: usize,
     pub unordered: c_int,
@@ -134,6 +135,7 @@ pub unsafe extern "C" fn delp_config_init(config: *mut delp_config) {
             fec_numer: 0,
             fec_denom: 0,
             pacing: 0,
+            trim: 0,
             max_wait_us: 0,
             max_message_len: Reassembler::DEFAULT_MAX_LEN,
             unordered: 0,
@@ -222,6 +224,7 @@ impl delp_encoder {
             .window_capacity(config.window)
             .matrix_strategy(strategy)
             .backpressure(backpressure)
+            .trim(config.trim != 0)
             .build()
             .map_err(|_| INVALID_ARGUMENT)?;
         Ok(Self {

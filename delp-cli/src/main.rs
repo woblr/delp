@@ -150,6 +150,15 @@ enum Command {
         #[arg(long, default_value = "10")]
         runs: u64,
         #[arg(long, default_value = "32")]
+        symbol_size: usize,
+        /// Bytes of data per symbol, uniform between two numbers; zeros make up
+        /// the rest (default: full symbols).  Also reports the bytes sent.
+        #[arg(long, value_name = "MIN:MAX")]
+        data: Option<String>,
+        /// Leave those zeros out of the packets.
+        #[arg(long)]
+        trim: bool,
+        #[arg(long, default_value = "32")]
         window: usize,
         /// Field of the coefficients.
         #[arg(long, value_enum, default_value_t = FieldArg::Gf256)]
@@ -293,6 +302,9 @@ async fn main() -> anyhow::Result<()> {
         Command::Sim {
             symbols,
             runs,
+            symbol_size,
+            data,
+            trim,
             window,
             field,
             fec,
@@ -313,6 +325,12 @@ async fn main() -> anyhow::Result<()> {
             let us = |ms: f64| (ms * 1000.0) as u64;
             let sc = sim::Scenario {
                 symbols,
+                symbol_size,
+                data: match data {
+                    Some(range) => parse_range(&range)?,
+                    None => (symbol_size, symbol_size),
+                },
+                trim,
                 window,
                 field: field.into_delp(),
                 rate: match hybrid {
@@ -345,6 +363,13 @@ async fn main() -> anyhow::Result<()> {
             DemoCmd::Generation { symbols, coded } => demo::generation(symbols, coded),
         },
     }
+}
+
+fn parse_range(s: &str) -> anyhow::Result<(usize, usize)> {
+    let (min, max) = s
+        .split_once(':')
+        .ok_or_else(|| anyhow::anyhow!("a range must be MIN:MAX, e.g. 60:200"))?;
+    Ok((min.trim().parse()?, max.trim().parse()?))
 }
 
 fn parse_fec_ratio(s: &str) -> anyhow::Result<(usize, usize)> {

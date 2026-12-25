@@ -102,7 +102,7 @@ static void settings(void) {
     CHECK(c.strategy == DELP_VANDERMONDE && c.evict_oldest == 0);
     CHECK(c.fec_numer == 0 && c.fec_denom == 0 && c.pacing == 0);
     CHECK(c.max_wait_us == 0 && c.max_message_len == 16 << 20);
-    CHECK(c.unordered == 0);
+    CHECK(c.unordered == 0 && c.trim == 0);
 }
 
 static void window_and_rate(delp_config c) {
@@ -245,6 +245,37 @@ static void unordered(delp_config c) {
     delp_decoder_free(d);
 }
 
+/* Packets are only as long as the messages in them, and one that gets lost can be
+ * recovered all the same. */
+static void trimmed(delp_config c) {
+    char message[90];
+    size_t total[2] = {0, 0};
+    memset(message, 'x', sizeof message);
+    c.symbol_size = 1000;
+    c.fec_numer = 0;
+    c.fec_denom = 1;
+    for (int trim = 0; trim <= 1; trim++) {
+        c.trim = trim;
+        delp_encoder *e = encoder(&c);
+        delp_decoder *d = decoder(&c);
+        for (size_t n = 60; n <= 90; n += 10) {
+            CHECK(delp_encoder_send_message(e, message, n) == DELP_OK);
+        }
+        CHECK(delp_encoder_repair(e) == DELP_OK);
+        for (int i = 0; delp_encoder_poll_packet(e, 0, &data, &len); i++) {
+            total[trim] += len;
+            if (i != 1) CHECK(delp_decoder_receive(d, data, len, 0) == DELP_OK);
+        }
+        for (size_t n = 60; n <= 90; n += 10) {
+            CHECK(delp_decoder_poll_message(d, &data, &len) == 1 && len == n);
+            CHECK(memcmp(data, message, len) == 0);
+        }
+        delp_encoder_free(e);
+        delp_decoder_free(d);
+    }
+    CHECK(total[0] - total[1] == 5 * 998 - (60 + 70 + 80 + 90 + 90));
+}
+
 static void long_messages(delp_config c) {
     static uint8_t message[50000];
     for (size_t i = 0; i < sizeof message; i++) message[i] = (uint8_t)(i * 31 % 251);
@@ -342,6 +373,7 @@ int main(void) {
         config.strategy = DELP_VANDERMONDE;
         long_messages(config);
         unordered(config);
+        trimmed(config);
     }
     for (int code = -10; code <= 1; code++) CHECK(strlen(delp_strerror(code)) > 5);
     CHECK(strcmp(delp_strerror(DELP_ERR_WINDOW_FULL), delp_strerror(DELP_ERR_SIZE)) != 0);

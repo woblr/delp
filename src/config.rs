@@ -91,6 +91,8 @@ pub struct EncoderConfig {
     pub(crate) backpressure: BackpressureMode,
     /// Which matrix construction to use for coefficient generation.
     pub(crate) matrix_strategy: MatrixStrategy,
+    /// See [`EncoderConfigBuilder::trim`].
+    pub(crate) trim: bool,
 }
 
 impl EncoderConfig {
@@ -132,6 +134,9 @@ impl EncoderConfig {
     pub fn matrix_strategy(&self) -> MatrixStrategy {
         self.matrix_strategy
     }
+    pub fn trim(&self) -> bool {
+        self.trim
+    }
 }
 
 /// Builder for [`EncoderConfig`].
@@ -144,6 +149,7 @@ pub struct EncoderConfigBuilder {
     fec_denom: usize,
     backpressure: BackpressureMode,
     matrix_strategy: MatrixStrategy,
+    trim: bool,
 }
 
 impl EncoderConfigBuilder {
@@ -156,6 +162,7 @@ impl EncoderConfigBuilder {
             fec_denom: 4,
             backpressure: BackpressureMode::Reject,
             matrix_strategy: MatrixStrategy::Vandermonde,
+            trim: false,
         }
     }
 
@@ -202,6 +209,21 @@ impl EncoderConfigBuilder {
         self
     }
 
+    /// Leave zeros at the end of a symbol out of its packets (default: `false`).
+    ///
+    /// For data that does not fill its symbols, such as short
+    /// [messages](crate::message): a source packet is then only as long as its
+    /// data, and a coded packet as long as the longest of the symbols it covers.
+    /// The decoder adds the zeros again by itself.  Decoders of versions without
+    /// this option drop such packets.
+    ///
+    /// The length of a packet then tells the length of the data in it, also if
+    /// the packets are encrypted.
+    pub fn trim(mut self, on: bool) -> Self {
+        self.trim = on;
+        self
+    }
+
     /// Validate and build the [`EncoderConfig`].
     pub fn build(self) -> Result<EncoderConfig> {
         if self.symbol_size == 0 || self.symbol_size > 65_535 {
@@ -234,6 +256,7 @@ impl EncoderConfigBuilder {
             fec_denom: self.fec_denom,
             backpressure: self.backpressure,
             matrix_strategy: self.matrix_strategy,
+            trim: self.trim,
         })
     }
 }

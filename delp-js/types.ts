@@ -7,7 +7,7 @@ import type { Decoder, DecoderOptions, Delp, Encoder, EncoderOptions } from "./d
 export async function use(channel: { send(data: Uint8Array): void }): Promise<void> {
   const delp: Delp = await load(fetch("delp.wasm"));
   await load(new Uint8Array(0));
-  const sending: EncoderOptions = { symbolSize: 1200, fec: [1, 4], strategy: "cauchy", pacing: true };
+  const sending: EncoderOptions = { symbolSize: 1200, fec: [1, 4], strategy: "cauchy", pacing: true, trim: true };
   const receiving: DecoderOptions = { symbolSize: 1200, fieldBits: 8, maxWait: 100, unordered: true };
   const encoder: Encoder = new delp.Encoder(sending);
   const decoder: Decoder = new delp.Decoder(receiving);

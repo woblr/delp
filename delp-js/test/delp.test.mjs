@@ -238,6 +238,33 @@ test("unordered messages do not wait for a lost one", () => {
   encoder.free();
 });
 
+test("trimmed packets are as long as their messages", () => {
+  const { Encoder, Decoder } = simd;
+  const lengths = [1, 700, 40];
+  const sizes = (trim) => {
+    const encoder = new Encoder({ symbolSize: 1000, fec: [0, 1], trim });
+    // A setting next to `trim` in memory, and the two after it.
+    const decoder = new Decoder({ symbolSize: 1000, maxWait: 50, maxMessageLength: 700, unordered: true });
+    for (const length of lengths) {
+      encoder.sendMessage(new Uint8Array(length).fill(7));
+    }
+    encoder.repair();
+    const packets = [...drain(() => encoder.pollPacket(0))];
+    // The second one gets lost.
+    for (const i of [0, 2, 3]) {
+      decoder.receive(packets[i], 0);
+    }
+    const got = [...drain(() => decoder.pollMessage())];
+    assert.deepEqual(got.map((m) => m.length), [1, 40, 700]);
+    assert(got.every((m) => m.every((byte) => byte === 7)));
+    encoder.free();
+    decoder.free();
+    return packets.map((packet) => packet.length);
+  };
+  const [full, trimmed] = [sizes(false), sizes(true)];
+  assert.deepEqual(full.map((size, i) => size - trimmed[i]), [997, 298, 958, 298]);
+});
+
 test("wrong arguments", () => {
   const { Encoder, Decoder } = simd;
   assert.throws(() => new Encoder({ symbolSize: 0 }), code("INVALID_ARGUMENT"));

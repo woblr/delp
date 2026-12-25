@@ -21,8 +21,6 @@ use delp::{
     NoCongestionControl,
 };
 
-const SYMBOL_SIZE: usize = 32;
-
 #[derive(Clone, Copy, Debug)]
 pub enum Rate {
     /// Coded packets per source packets.
@@ -34,6 +32,12 @@ pub enum Rate {
 #[derive(Clone, Debug)]
 pub struct Scenario {
     pub symbols: u32,
+    pub symbol_size: usize,
+    /// Fewest and most bytes of data in a symbol, uniformly distributed.  Zeros
+    /// make up the rest.
+    pub data: (usize, usize),
+    /// Leave those zeros out of the packets.
+    pub trim: bool,
     pub window: usize,
     pub field: Field,
     pub rate: Rate,
@@ -61,6 +65,9 @@ pub struct Scenario {
 pub struct Report {
     pub channel_lost: u64,
     pub sent: u64,
+    /// Bytes of data, and of all packets that carry it or repair it.
+    pub data_bytes: u64,
+    pub sent_bytes: u64,
     pub source_sent: u64,
     pub feedback_sent: u64,
     pub symbols: u64,
@@ -96,6 +103,8 @@ impl Report {
     fn merge(&mut self, other: Report) {
         self.channel_lost += other.channel_lost;
         self.sent += other.sent;
+        self.data_bytes += other.data_bytes;
+        self.sent_bytes += other.sent_bytes;
         self.source_sent += other.source_sent;
         self.feedback_sent += other.feedback_sent;
         self.symbols += other.symbols;
@@ -168,9 +177,14 @@ enum Event {
     Deadline,
 }
 
-fn payload(id: u32) -> Bytes {
+/// The symbol with this ID, and how much of it is data.
+fn payload(sc: &Scenario, id: u32) -> (Bytes, usize) {
     let mut rng = Rng(u64::from(id));
-    (0..SYMBOL_SIZE).map(|_| rng.next() as u8).collect()
+    let (min, max) = sc.data;
+    let len = min + (Rng(!u64::from(id)).unit() * (max - min + 1) as f64) as usize;
+    let mut symbol: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+    symbol.resize(sc.symbol_size, 0);
+    (symbol.into(), len)
 }
 
 /// Mean burst length at which losses are independent of each other.
@@ -220,8 +234,14 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
         sc.loss
     );
 
+    ensure!(
+        sc.data.0 <= sc.data.1 && sc.data.1 <= sc.symbol_size,
+        "--data must be MIN:MAX with MIN <= MAX <= --symbol-size"
+    );
+
     let mut enc = Encoder::new(
-        EncoderConfig::builder(SYMBOL_SIZE)
+        EncoderConfig::builder(sc.symbol_size)
+            .trim(sc.trim)
             .window_capacity(sc.window)
             .field(sc.field)
             .matrix_strategy(strategy)
@@ -231,7 +251,7 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
         NoCongestionControl,
         rate,
     );
-    let mut dec_cfg = DecoderConfig::builder(SYMBOL_SIZE)
+    let mut dec_cfg = DecoderConfig::builder(sc.symbol_size)
         .field(sc.field)
         .unordered(sc.unordered);
     if let Some(us) = sc.max_wait_us {
@@ -261,7 +281,9 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
         let time = Duration::from_micros(now);
         let decoded = match ev {
             Event::Submit(id) => {
-                for out in enc.submit_source(payload(id))? {
+                let (symbol, len) = payload(sc, id);
+                report.data_bytes += len as u64;
+                for out in enc.submit_source(symbol)? {
                     let raw = match out {
                         EncoderOutput::Source(b) => {
                             report.source_sent += 1;
@@ -270,6 +292,7 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
                         EncoderOutput::Coded(b) => b,
                     };
                     report.sent += 1;
+                    report.sent_bytes += raw.len() as u64;
                     match forward.send(now) {
                         Some(at) => push(&mut events, at, Event::Data(raw)),
                         None => report.channel_lost += 1,
@@ -299,7 +322,10 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
         for ev in decoded {
             match ev {
                 DecoderEvent::SourceReady { id, data } if id < sc.symbols => {
-                    ensure!(data == payload(id), "symbol {id} was delivered corrupted");
+                    ensure!(
+                        data == payload(sc, id).0,
+                        "symbol {id} was delivered corrupted"
+                    );
                     report.latency_us.push(now - u64::from(id) * sc.interval_us);
                 }
                 DecoderEvent::SendFeedback(raw) => {
@@ -374,6 +400,14 @@ pub fn run(
             r.latency_ms(0.99),
             r.latency_ms(1.0),
         );
+        if sc.data != (sc.symbol_size, sc.symbol_size) {
+            println!(
+                "  {:<12}  {:.1} bytes of data and {:.1} bytes sent per symbol",
+                "",
+                r.data_bytes as f64 / r.source_sent.max(1) as f64,
+                r.sent_bytes as f64 / r.source_sent.max(1) as f64,
+            );
+        }
         if let Some(us) = playout_us {
             println!(
                 "  {:<12}  {:.4}% lost or later than {} ms",
@@ -393,6 +427,9 @@ mod tests {
     fn scenario() -> Scenario {
         Scenario {
             symbols: 3000,
+            symbol_size: 32,
+            data: (32, 32),
+            trim: false,
             window: 32,
             field: Field::Gf2_8,
             rate: Rate::Fixed(1, 2),
@@ -535,6 +572,25 @@ mod tests {
         assert_eq!(unordered.latency_ms(0.85), 20.0);
         assert!(ordered.latency_ms(0.85) > 40.0);
         assert!(unordered.unusable(50_000) < ordered.unusable(50_000) / 2.0);
+    }
+
+    /// Leaving out the padding changes nothing but the size of the packets.
+    #[test]
+    fn trimming_saves_the_padding_and_nothing_else() {
+        let run = |trim| {
+            let sc = Scenario {
+                symbol_size: 1200,
+                data: (60, 200),
+                trim,
+                ..scenario()
+            };
+            simulate(&sc, MatrixStrategy::Vandermonde).unwrap()
+        };
+        let (full, trimmed) = (run(false), run(true));
+        assert_eq!(full.latency_us, trimmed.latency_us);
+        assert_eq!(full.undelivered, trimmed.undelivered);
+        assert_eq!(full.sent, trimmed.sent);
+        assert!(trimmed.sent_bytes < full.sent_bytes / 6);
     }
 
     #[test]

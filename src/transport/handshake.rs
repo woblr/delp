@@ -58,6 +58,7 @@ impl Hello {
                 window: config.window_capacity() as u16,
                 field: config.field(),
                 confirmed: false,
+                takes_trimmed: true,
             },
             key,
             peer_key: PublicKey::default(),
