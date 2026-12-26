@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use crate::config::EncoderConfig;
 use crate::policy::defaults::{HybridFecRate, LossAwareFeedbackPolicy};
@@ -33,8 +34,10 @@ const BACKLOG: usize = 128;
 /// datagrams to the sessions.  It runs until the listener and all of its sessions
 /// are dropped, so sessions go on without the listener, but no new ones begin.
 ///
-/// Sessions are told apart by the address of the peer.  When a peer starts over
-/// from the same address, its old session ends: receiving from it, data as well
+/// Sessions are told apart by the address of the peer.  When that changes, because a
+/// NAT has forgotten it or the peer has moved to another network, the session goes
+/// on with the first datagram from the new one.  When a peer starts over from the
+/// same address, its old session ends: receiving from it, data as well
 /// as feedback, then fails with
 /// [`ConnectionReset`](std::io::ErrorKind::ConnectionReset).  Only a peer that has
 /// the key and takes part in the handshake can bring that about, not someone who
@@ -73,7 +76,8 @@ impl Listener {
         let refused = Refused::default();
         let desk = Desk {
             reception: Reception::new(key, enc_cfg.clone(), Arc::clone(&socket), MAX_CANDIDATES),
-            sessions: HashMap::new(),
+            sessions: Sessions::default(),
+            search: Allowance::new(),
             arrivals: arrivals_tx,
             alive: alive.downgrade(),
             refused: Arc::clone(&refused),
@@ -130,7 +134,9 @@ impl Listener {
 /// Reads the socket.
 struct Desk {
     reception: Reception,
-    sessions: HashMap<SocketAddr, Entry>,
+    sessions: Sessions,
+    /// For finding the sessions of peers whose address has changed.
+    search: Allowance,
     arrivals: mpsc::Sender<TransportResult<Arrival>>,
     alive: mpsc::WeakSender<Infallible>,
     refused: Refused,
@@ -141,6 +147,109 @@ struct Entry {
     inlet: Inlet,
 }
 
+#[derive(Default)]
+struct Sessions {
+    entries: HashMap<u64, Entry>,
+    /// Where their peers are.  One whose address another peer has got by now is
+    /// missing here until something comes from it.
+    at: HashMap<SocketAddr, u64>,
+    /// Number of the next one.
+    next: u64,
+}
+
+impl Sessions {
+    fn at(&self, addr: SocketAddr) -> Option<&Entry> {
+        self.entries.get(self.at.get(&addr)?)
+    }
+
+    /// Ends the one that was there before.
+    fn insert(&mut self, addr: SocketAddr, entry: Entry) {
+        let id = self.next;
+        self.next += 1;
+        self.entries.insert(id, entry);
+        if let Some(old) = self.at.insert(addr, id) {
+            self.entries.remove(&old);
+        }
+    }
+
+    fn remove_closed(&mut self) {
+        self.entries.retain(|_, entry| !entry.inlet.is_closed());
+        self.at.retain(|_, id| self.entries.contains_key(id));
+    }
+
+    /// Find the session of a datagram that does not belong to the peer that was at
+    /// its address so far, and pass it on.
+    fn find(&mut self, raw: &[u8], from: SocketAddr, search: &mut Allowance) {
+        // Looking at a session is much cheaper than trying its key.
+        if !search.spend(1 + self.entries.len() as u32 / 32) {
+            return;
+        }
+        let mut likely: Vec<(u64, u64)> = self
+            .entries
+            .iter()
+            .filter_map(|(&id, entry)| Some((entry.channel.distance(raw)?, id)))
+            .collect();
+        likely.sort_unstable();
+        for (_, id) in likely {
+            let entry = &self.entries[&id];
+            if entry.inlet.is_closed() {
+                continue;
+            }
+            if !search.spend(1 + raw.len() as u32 / 1024) {
+                return;
+            }
+            let before = entry.channel.remote();
+            let mut copy = raw.to_vec();
+            let Some(packet) = entry.channel.try_open(&mut copy, from) else {
+                continue;
+            };
+            entry.inlet.put(packet, from);
+            // Unless it is a late one from where the peer was before.
+            if entry.channel.remote() == from {
+                if self.at.get(&before) == Some(&id) {
+                    self.at.remove(&before);
+                }
+                self.at.insert(from, id);
+            }
+            return;
+        }
+    }
+}
+
+/// Limits the time spent on finding out whose datagrams from unknown addresses
+/// are, as anybody can send some.  One unit is in the order of a microsecond.  What
+/// is not found for that reason is dropped, as it would be without a search.
+struct Allowance {
+    left: u32,
+    updated: Instant,
+}
+
+impl Allowance {
+    /// In the order of one percent of the time.
+    const PER_MS: u32 = 10;
+    const MOST: u32 = 5000;
+
+    fn new() -> Self {
+        Self {
+            left: Self::MOST,
+            updated: Instant::now(),
+        }
+    }
+
+    /// Returns `false` if there is not enough left.
+    fn spend(&mut self, units: u32) -> bool {
+        let ms = self.updated.elapsed().as_millis() as u64;
+        if ms > 0 {
+            let new = ms.saturating_mul(Self::PER_MS.into());
+            self.left = new.saturating_add(self.left.into()).min(Self::MOST.into()) as u32;
+            self.updated = Instant::now();
+        }
+        let left = self.left.checked_sub(units);
+        self.left = left.unwrap_or(self.left);
+        left.is_some()
+    }
+}
+
 impl Desk {
     async fn run(mut self, socket: Arc<UdpSocket>, mut gone: mpsc::Receiver<Infallible>) {
         let result = tokio::select! {
@@ -149,7 +258,7 @@ impl Desk {
         };
         let Err(error) = result;
         // The sessions are told by the end of their inlets.
-        self.sessions.clear();
+        self.sessions = Sessions::default();
         let _ = self.arrivals.send(Err(error)).await;
     }
 
@@ -164,9 +273,10 @@ impl Desk {
             let raw = &mut buf[..n];
             let genuine = match self.reception.open(raw, from) {
                 Received::Hello(theirs) => {
-                    let entry = self.sessions.get(&from);
+                    let entry = self.sessions.at(from);
                     let greeting = entry.and_then(|e| e.channel.greeting.as_ref());
-                    if greeting.is_some_and(|g| g.answer_hello(&theirs, socket)) || !self.has_room()
+                    if greeting.is_some_and(|g| g.answer_hello(&theirs, from, socket))
+                        || !self.has_room()
                     {
                         None
                     } else {
@@ -197,14 +307,15 @@ impl Desk {
     }
 
     fn pass_on(&mut self, raw: &mut [u8], from: SocketAddr) {
-        let Some(entry) = self.sessions.get(&from) else {
-            return;
-        };
-        if entry.inlet.is_closed() {
-            self.sessions.remove(&from);
-        } else if let Some(raw) = entry.channel.open(raw, from) {
-            entry.inlet.put(raw, from);
+        if let Some(entry) = self.sessions.at(from) {
+            if entry.inlet.is_closed() {
+                self.sessions.remove_closed();
+            } else if let Some(packet) = entry.channel.open(raw, from) {
+                entry.inlet.put(packet, from);
+                return;
+            }
         }
+        self.sessions.find(raw, from, &mut self.search);
     }
 
     fn begin(&mut self, mut established: Established, remote: SocketAddr) {
@@ -212,7 +323,7 @@ impl Desk {
         let Some(alive) = self.alive.upgrade() else {
             return;
         };
-        self.sessions.retain(|_, entry| !entry.inlet.is_closed());
+        self.sessions.remove_closed();
         // Without `alive`, which would keep this task running.
         let channel = established.channel.clone();
         established.channel.listener = Some(alive);
@@ -229,5 +340,27 @@ impl Desk {
             // Ends the peer's previous session, if there is one.
             self.sessions.insert(remote, Entry { channel, inlet });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::{advance, Duration};
+
+    #[tokio::test(start_paused = true)]
+    async fn an_allowance_is_limited_and_grows_back() {
+        let mut allowance = Allowance::new();
+        assert!(allowance.spend(Allowance::MOST));
+        assert!(!allowance.spend(1));
+        // Less than a millisecond at a time adds up as well.
+        for _ in 0..10 {
+            advance(Duration::from_micros(500)).await;
+            assert!(!allowance.spend(Allowance::MOST));
+        }
+        assert!(allowance.spend(5 * Allowance::PER_MS));
+        assert!(!allowance.spend(1));
+        advance(Duration::from_secs(3600)).await;
+        assert!(allowance.spend(Allowance::MOST) && !allowance.spend(1));
     }
 }

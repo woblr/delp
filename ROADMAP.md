@@ -9,6 +9,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 3. **AVX-512, and faster code for other architectures.** The GFNI kernel uses 32-byte vectors; 64-byte ones need Rust 1.89 for the target feature. On aarch64 GF(2⁴) still goes through fewer than 48 symbols one by one. 32-bit ARM, RISC-V and others look up every byte in tables: the faster portable code reads 64 bits at any address, which some of them cannot do in one step, and was not measured there. CI has no guaranteed GFNI: some of its x86-64 runners have it and some do not, and the kernel is only tested on those that do.
 4. **JavaScript in real browsers.** `delp-js` is only tested in Node.js, over a simulated link. Missing are a run in browsers over WebRTC or WebTransport, where timers are coarser than pacing would like, and a package on npm. Rust's own tests do not run on WebAssembly either; a test compares the SIMD code with the portable one instead.
 5. **More for `delp tunnel`.** A serving end decrypts the datagrams of all other ends in one task, which has not been measured with many busy ones. With 10 datagrams per second, filling gaps between them made no clear difference, and each takes about 3.7 packets. Real VPNs, games and links are untested.
+6. **Several links at once.** A session with a key is recognised wherever its packets come from, so one end could send over Wi-Fi and a mobile network at the same time, with repair on the link that did not lose the packet. Missing are a scheduler, round-trip times and losses for each link, and answers over more than the latest one. `delp sim` should show first what it gains.
 
 ## Done
 
@@ -297,6 +298,15 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | `delp`, 255, 1024, 10 % | 37–68 → 54–88 | 131–210 → 145–227 | 48 → 47 | 119 → 119 |
 
   The modules are 18 to 28 kB larger. Sums over GF(2⁴) alone, 1200-byte symbols, on the Neoverse N2: 18.0 → 33.4 GB/s with 48 symbols, 17.8 → 35.8 with 64 and 16.8 → 36.2 with 128. With AVX2 and no GFNI, 41 → 54 GB/s with 64 and 39 → 54 with 128, on an AMD EPYC 7763, measured with an earlier version of the same code. On an Apple M1 that was busy with other programs it was about 24 → 30 with 64. All other native kernels are as fast as before.
+- Sessions with a key go on when the address of an end changes. Each end answers to where the latest genuine packet came from. A listener finds the session of a packet from an unknown address by its counter, which is not encrypted, and by trying the keys of the likely ones, for a limited part of its time. No change to the wire format; only the end whose peer moves needs it. Real tunnels over a relay with a 25 ms one-way delay, datagrams of 100 bytes to an echo service, 4 runs each, before and after at the same time; a NAT gives the connecting end another port and drops what comes to the old one. Time from that to the first answer to a datagram sent after it, and datagrams without an answer, of those sent from 1 s before to 3 s after:
+
+  | Time between datagrams, loss each way | Before | After |
+  |---|---|---|
+  | 20 ms, 0 % | 1.64–1.66 s, 60–61 of about 152; once more than 3 s, 115 | 0.05–0.06 s, 0 |
+  | 20 ms, 5 % | 1.12 and 1.20 s, 41 and 44 of about 151; twice more than 3 s, 114 | 0.05–0.06 s, 0 |
+  | 500 ms, 0 % | 1.58–1.59 s, 3 of 7 | 0.06 s, 0 |
+
+  The connecting end did not send anything special. A real change from one network to another was not tried.
 
 ## Tried or considered, not worth it for now
 

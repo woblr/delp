@@ -70,7 +70,7 @@ where
         socket: UdpSocket,
         remote: SocketAddr,
     ) -> Self {
-        let channel = Channel::new(Arc::new(socket));
+        let channel = Channel::new(Arc::new(socket), remote);
         Self::over(encoder, decoder, channel, demux::pair(), remote)
     }
 
@@ -278,6 +278,11 @@ impl SessionBuilder {
     /// and forge everything.  They cannot decrypt sessions that were recorded
     /// before they got it: that takes secrets that each end makes for one session
     /// and discards.
+    ///
+    /// The session goes on if the address of an end changes, as each packet shows
+    /// whose it is: answers go to where the latest genuine one came from.  Someone in
+    /// between who passes on a packet from another address before it arrives by itself
+    /// can thus have them sent there, still encrypted, until the next packet comes.
     ///
     /// Each packet grows by 28 bytes.  Forged, damaged and repeated ones are
     /// dropped.  An observer still sees the times and sizes of packets, and
