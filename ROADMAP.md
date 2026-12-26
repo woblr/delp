@@ -321,13 +321,13 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | 10 %, 10 ms; second link 2 %, 60 ms delay | 2.7 %, 26 % | 6.5 %, 36 % | 1.7 %, 43 % | 2.2 %, 16 % | 0.16 %, 115 % |
 
   Sending only the repair over the second link gains nothing unless that link is much better, and next to a slow one it is worse. Alternating helps with short bursts, but an outage of one link takes half of the packets for as long as it lasts. Changing the link is good for outages and for links of unequal quality, for at most 4 points more packets. The run with bursts of 2 s has only about ten of them on each link, so its numbers are rough. Nothing was limited in capacity, and real networks were not tried.
-- Sessions over two links (`DelpSession::add_link`, `delp::links::TwoLinks`). The end that has two sockets tells the other one over each which link it is, so the other needs no setup. A link is left out while nothing comes over it for 2 s, or for 100 ms while three packets that take both came over the other one. The handshake tells whether the other end knows this; `HelloPacket` has a new field for it. Symbols of 200 bytes, one per 5 ms for 3.5 s, over two emulated links with a 25 ms one-way delay, of which first one and then the other is down for a second; a test in a debug build on a busy machine, 8 runs, none lost for good:
+- Sessions over two links (`DelpSession::add_link`, `delp::links::TwoLinks`). The end that has two sockets tells the other one over each which link it is, so the other needs no setup. A link is left out while nothing comes over it for 2 s, or for 100 ms while three packets that take both came over the other one. The handshake tells whether the other end knows this; `HelloPacket` has a new field for it. Symbols of 200 bytes, one per 5 ms for 3.5 s, over two emulated links with a 25 ms one-way delay, of which first one and then the other is down for a second; a test in a debug build on a busy machine, 24 runs, none lost for good. Without optimisation, rebuilding what a single link loses takes part of its delay; the outage alone makes 1 s of it:
 
   | | Longest delay | Later than 400 ms, of 700 |
   |---|---|---|
-  | One link, down for a second once | 1.24–1.35 s | 167–190 |
-  | Two links, from the end that added the second | 0.34–0.35 s | 0 |
-  | Two links, from the other end | 0.22–0.35 s | 0 |
+  | One link, down for a second once | 1.76–2.40 s | 201–254 |
+  | Two links, from the end that added the second | 0.18–0.39 s | 0 |
+  | Two links, from the other end | 0.12–0.40 s | 0–1 |
 
   `delp sim --spread switch` now uses the same code as the transport. It no longer has to know the time between symbols and the delays, and while a link is silent, repair does not take it either. As in the table above, a million symbols each; symbols lost or later than 100 ms, packets beyond one per symbol, and the longest delay:
 

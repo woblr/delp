@@ -162,8 +162,8 @@ async fn stream(
     timeout(LIMIT, everything).await.expect("symbols are lost")
 }
 
-fn late(times: &[Duration]) -> usize {
-    let limit = Duration::from_millis(400);
+fn later_than(ms: u64, times: &[Duration]) -> usize {
+    let limit = Duration::from_millis(ms);
     times.iter().filter(|&&time| time > limit).count()
 }
 
@@ -179,29 +179,49 @@ async fn outages(relays: &[Relay; 2]) {
 
 const OUTAGES: Duration = Duration::from_millis(3500);
 
+/// The longest delay of a stream through outages, and how many symbols come later
+/// than 800 ms.
+async fn worst(two: bool, back: bool) -> (Duration, usize) {
+    let (client, served, relays) = pair(two).await;
+    let (from, to) = if back {
+        (served, client)
+    } else {
+        (client, served)
+    };
+    let times = stream(from, to, OUTAGES, outages(&relays)).await;
+    let max = *times.iter().max().unwrap();
+    println!(
+        "two links: {two}, back: {back}, longest delay: {max:?}, later than 400 ms: {} of {}",
+        later_than(400, &times),
+        times.len()
+    );
+    (max, later_than(800, &times))
+}
+
+// Separate tests, as rebuilding all that a single link loses keeps a thread busy
+// without optimisation, which would delay the others.
+
+/// Shows that the outages are ones: the symbols of the first 200 ms of one second
+/// come later than 800 ms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn one_link_alone_delays_what_it_loses() {
+    let (_, late) = worst(false, false).await;
+    assert!(late > 30, "{late}");
+}
+
+/// The failure of the first link is noticed after about 200 ms, and what it has lost
+/// is repaired soon after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn goes_on_when_either_link_fails() {
-    // From the end that has added the link, from the other one, and with one link.
-    let run = |two: bool, back: bool| async move {
-        let (client, served, relays) = pair(two).await;
-        let (from, to) = if back {
-            (served, client)
-        } else {
-            (client, served)
-        };
-        stream(from, to, OUTAGES, outages(&relays)).await
-    };
-    let (there, back, single) = tokio::join!(run(true, false), run(true, true), run(false, false));
-    let max = |times: &[Duration]| *times.iter().max().unwrap();
-    println!(
-        "longest delays: {:?}",
-        [&there, &back, &single].map(|t| max(t))
-    );
-    let counts = [&there, &back, &single].map(|times| late(times));
-    println!("late, of {}: {counts:?}", there.len());
-    // Without a second link, those of the first 600 ms of the outage come late.
-    assert!(counts[2] > 80);
-    assert!(counts[0] < 40 && counts[1] < 40);
+    let (max, late) = worst(true, false).await;
+    assert!(late < 10, "{late}, {max:?}");
+}
+
+/// From the end that has not added the second link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn the_other_end_goes_on_too() {
+    let (max, late) = worst(true, true).await;
+    assert!(late < 10, "{late}, {max:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
