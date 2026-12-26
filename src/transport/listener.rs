@@ -198,17 +198,22 @@ impl Sessions {
             if !search.spend(1 + raw.len() as u32 / 1024) {
                 return;
             }
-            let before = entry.channel.remote();
+            let before: Vec<_> = entry.channel.routes().addresses().collect();
             let mut copy = raw.to_vec();
-            let Some(packet) = entry.channel.try_open(&mut copy, from) else {
+            let Some(packet) = entry.channel.try_open(&mut copy, from, false) else {
                 continue;
             };
-            entry.inlet.put(packet, from);
-            // Unless it is a late one from where the peer was before.
-            if entry.channel.remote() == from {
-                if self.at.get(&before) == Some(&id) {
-                    self.at.remove(&before);
+            if let Some(packet) = packet {
+                entry.inlet.put(packet, from);
+            }
+            let now: Vec<_> = entry.channel.routes().addresses().collect();
+            for old in before.iter().filter(|old| !now.contains(old)) {
+                if self.at.get(old) == Some(&id) {
+                    self.at.remove(old);
                 }
+            }
+            // Unless it is a late one from where the peer was before.
+            if now.contains(&from) {
                 self.at.insert(from, id);
             }
             return;
@@ -310,8 +315,10 @@ impl Desk {
         if let Some(entry) = self.sessions.at(from) {
             if entry.inlet.is_closed() {
                 self.sessions.remove_closed();
-            } else if let Some(packet) = entry.channel.open(raw, from) {
-                entry.inlet.put(packet, from);
+            } else if let Some(packet) = entry.channel.try_open(raw, from, true) {
+                if let Some(packet) = packet {
+                    entry.inlet.put(packet, from);
+                }
                 return;
             }
         }

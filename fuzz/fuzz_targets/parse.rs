@@ -2,12 +2,15 @@
 //! being serialised and parsed again.
 #![no_main]
 
-use delp::wire::{CodedPacket, DelpPacket, HelloPacket, SourcePacket};
+use delp::wire::{CodedPacket, DelpPacket, HelloPacket, LinkPacket, SourcePacket};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(p) = HelloPacket::parse(data) {
         assert_eq!(HelloPacket::parse(&p.serialise()).unwrap(), p);
+    }
+    if let Ok(p) = LinkPacket::parse(data) {
+        assert_eq!(LinkPacket::parse(&p.serialise()).unwrap(), p);
     }
     match DelpPacket::parse(data) {
         Ok(DelpPacket::Source(p)) => {

@@ -14,8 +14,9 @@ use bytes::Bytes;
 
 use delp::codec::{Decoder, DecoderEvent, Encoder, EncoderOutput};
 use delp::config::{BackpressureMode, DecoderConfig, EncoderConfig, Field, MatrixStrategy};
+use delp::links::{TwoLinks, Via};
 use delp::policy::{FecRateController, FeedbackPolicy};
-use delp::wire::{CommonHeader, DelpPacket, FeedbackPacket};
+use delp::wire::{CommonHeader, DelpPacket};
 use delp::{
     AnyAckPolicy, ConstantFecRate, ConstantFeedbackPolicy, HybridFecRate, LossAwareFeedbackPolicy,
     NoCongestionControl,
@@ -235,16 +236,10 @@ impl Channel {
 struct Links {
     first: Channel,
     second: Option<(Spread, Channel)>,
-    /// The last packet took the second one, or with [`Spread::Switch`] the last
-    /// symbol did.
+    /// The last packet took the second one.
     on_second: bool,
-    /// With [`Spread::Switch`]: the first symbol since the last change of the link,
-    /// and when the latest one that is known to have arrived was sent, or the time
-    /// of that change if it is later.
-    since: u32,
-    heard: u64,
-    /// How long to go without news before changing the link.
-    patience_us: u64,
+    /// Chooses with [`Spread::Switch`].
+    chooser: TwoLinks,
 }
 
 impl Links {
@@ -261,68 +256,30 @@ impl Links {
             on_second: sc
                 .second_link
                 .is_some_and(|l| l.spread == Spread::Alternate),
-            since: 0,
-            heard: 0,
-            // A round trip, and a bit more than the time between two reports from a
-            // receiver that misses nothing.
-            patience_us: 2 * sc.delay_us.max(sc.second_link.map_or(0, |l| l.delay_us))
-                + 2 * sc.jitter_us
-                + u64::from(sc.feedback_every + 8) * sc.interval_us,
-        }
-    }
-
-    fn switches(&self) -> bool {
-        matches!(self.second, Some((Spread::Switch, _)))
-    }
-
-    /// Symbols take the other link from `next` on.
-    fn switch(&mut self, now: u64, next: u32) {
-        self.on_second = !self.on_second;
-        self.since = next;
-        self.heard = now;
-    }
-
-    /// Symbol `id` is about to be sent.
-    fn before_symbol(&mut self, now: u64, id: u32) {
-        if self.switches() && now > self.heard + self.patience_us {
-            self.switch(now, id);
-        }
-    }
-
-    /// The acknowledgements tell which link loses packets, as the sender knows
-    /// which one each symbol took.
-    fn on_feedback(&mut self, now: u64, next: u32, interval_us: u64, p: &FeedbackPacket) {
-        if !self.switches() {
-            return;
-        }
-        let Some(high) = p.acked_ids().last().or(p.first_src_id.checked_sub(1)) else {
-            return;
-        };
-        self.heard = self.heard.max(u64::from(high) * interval_us);
-        let from = self.since.max(p.first_src_id);
-        if p.nb_missing_src > 0 && (from..high).any(|id| !p.is_acked(id)) {
-            self.switch(now, next);
+            chooser: TwoLinks::new(delp::links::Spread::Switch),
         }
     }
 
     /// Over the first and over the second link: whether the packet is sent there,
     /// and when it arrives if it does.
-    fn send(&mut self, now: u64, coded: bool) -> [Option<Option<u64>>; 2] {
+    fn send(&mut self, now: u64, symbol: Option<u32>) -> [Option<Option<u64>>; 2] {
         let Some((spread, second)) = &mut self.second else {
             return [Some(self.first.send(now)), None];
         };
         let (on_first, on_second) = match spread {
             Spread::Switch => {
-                let second_link = self.on_second != coded;
-                (!second_link, second_link)
+                let time = Duration::from_micros(now);
+                let via = match symbol {
+                    Some(id) => self.chooser.symbol(id, time),
+                    None => self.chooser.coded(time),
+                };
+                (via != Via::Second, via != Via::First)
             }
-            Spread::Repair => (!coded, coded),
+            Spread::Repair => (symbol.is_some(), symbol.is_none()),
             Spread::Alternate => (self.on_second, !self.on_second),
             Spread::Duplicate => (true, true),
         };
-        if *spread != Spread::Switch {
-            self.on_second = on_second;
-        }
+        self.on_second = on_second;
         [
             on_first.then(|| self.first.send(now)),
             on_second.then(|| second.send(now)),
@@ -471,7 +428,6 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
                 if let Some(gap) = sc.fill_gaps_us.filter(|&gap| gap < sc.interval_us) {
                     push(&mut events, now + gap, Event::Gap);
                 }
-                forward.before_symbol(now, id);
                 enc.submit_source(symbol)?
             }
             Event::Gap if enc.loss_rate() >= GAP_MIN_LOSS => {
@@ -480,7 +436,7 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
             Event::Feedback(raw) => {
                 if let DelpPacket::Feedback(p) = DelpPacket::parse(raw)? {
                     enc.handle_feedback(0, &p);
-                    forward.on_feedback(now, enc.next_source_id(), sc.interval_us, &p);
+                    forward.chooser.on_feedback(&p, time);
                 }
                 if sc.repair_at_once {
                     enc.generate_repair()?
@@ -491,20 +447,20 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
             Event::Gap | Event::Data(_) | Event::Deadline => Vec::new(),
         };
         for out in sent {
-            let (raw, coded) = match out {
+            let (raw, symbol) = match out {
                 EncoderOutput::Source(b) => {
                     report.source_sent += 1;
-                    (b, false)
+                    (b, Some(enc.next_source_id() - 1))
                 }
                 EncoderOutput::Coded(b) => {
                     let header = CommonHeader::parse(&b)?.hdr_len_bytes();
                     report.coded_header_bytes += header as u64;
                     report.max_coded_header = report.max_coded_header.max(header);
                     report.coded_sent += 1;
-                    (b, true)
+                    (b, None)
                 }
             };
-            for arrival in forward.send(now, coded).into_iter().flatten() {
+            for arrival in forward.send(now, symbol).into_iter().flatten() {
                 report.sent += 1;
                 report.sent_bytes += raw.len() as u64;
                 match arrival {
@@ -719,7 +675,7 @@ mod tests {
                 ..scenario()
             };
             let mut links = Links::new(&sc, 1);
-            [false, false, true, false].map(|coded| links.send(0, coded))
+            [Some(0), Some(1), None, Some(2)].map(|symbol| links.send(0, symbol))
         };
         const FIRST: [Option<Option<u64>>; 2] = [Some(Some(20_000)), None];
         const SECOND: [Option<Option<u64>>; 2] = [None, Some(Some(30_000))];

@@ -26,6 +26,7 @@ use tokio::net::UdpSocket;
 use crate::codec::decoder::Decoder;
 use crate::codec::encoder::Encoder;
 use crate::config::{DecoderConfig, EncoderConfig};
+use crate::links::Spread;
 use crate::policy::{CongestionControl, FecRateController, FeedbackPolicy, WindowPolicy};
 
 use super::channel::Channel;
@@ -47,6 +48,11 @@ where
 {
     sender: FecSender<W, C, F>,
     receiver: FecReceiver<P>,
+    #[cfg(feature = "secure")]
+    channel: Channel,
+    /// Whether the other end knows what to do with a second link.
+    #[cfg(feature = "secure")]
+    peer_takes_links: bool,
 }
 
 impl<W, C, F, P> DelpSession<W, C, F, P>
@@ -89,6 +95,10 @@ where
             receiver: FecReceiver::new(decoder, Arc::clone(socket), remote)
                 .with_channel(channel.clone())
                 .with_link(rx_link),
+            #[cfg(feature = "secure")]
+            channel,
+            #[cfg(feature = "secure")]
+            peer_takes_links: false,
         }
     }
 
@@ -96,6 +106,70 @@ where
     pub fn pacing(mut self, on: bool) -> Self {
         self.sender = self.sender.pacing(on);
         self
+    }
+
+    /// See [`FecSender::spread`].
+    pub fn spread(mut self, spread: Spread) -> Self {
+        self.sender = self.sender.spread(spread);
+        self
+    }
+
+    /// Use a second link to the other end, too, for example a mobile network next to
+    /// Wi-Fi, so that the session goes on without a pause when one of them fails.
+    ///
+    /// `socket` has to be bound to the address of the interface that the second link
+    /// begins at, or be tied to it in another way; otherwise the system may send
+    /// everything over the same one.  `remote` is where the other end can be reached
+    /// from there, usually the same address as over the first link.
+    ///
+    /// Only one end does this, usually the one that called
+    /// [`SessionBuilder::connect`].  The other one learns of it by itself, and then
+    /// uses both links as well.  How is up to each end: see [`Self::spread`].  The
+    /// second link is used once something has come over it, and a link over which
+    /// nothing has come for two seconds is left out until it works again.  What cannot
+    /// be sent over it counts as lost, whatever the reason.
+    ///
+    /// Each end sends a small packet over each link every half second, also while
+    /// there is nothing else to send, and feedback takes both links.  This is not
+    /// meant to add up their bandwidths, and [`Self::pacing`] takes the two for one.
+    ///
+    /// Fails with [`Unsupported`](std::io::ErrorKind::Unsupported) without a
+    /// [`key`](SessionBuilder::key), if the other end is a version that does not know
+    /// second links, or if the session comes from a [`Listener`]; and with
+    /// [`AlreadyExists`](std::io::ErrorKind::AlreadyExists) if there is one already.
+    /// Call it before [`Self::split`], within a Tokio runtime.
+    #[cfg(feature = "secure")]
+    pub fn add_link(&mut self, socket: UdpSocket, remote: SocketAddr) -> TransportResult<()> {
+        use std::io::{Error, ErrorKind};
+        let refuse = |kind, why: &str| Err(Error::new(kind, why).into());
+        if !self.channel.is_sealed() {
+            return refuse(ErrorKind::Unsupported, "a second link requires a key");
+        }
+        if !self.peer_takes_links {
+            let why = "the other end does not know second links";
+            return refuse(ErrorKind::Unsupported, why);
+        }
+        let halves = self.sender.link().zip(self.receiver.link());
+        let Some(inlet) = halves.and_then(|(tx, rx)| demux::Inlet::beside(tx, rx)) else {
+            let why = "the end that connects has to add the second link";
+            return refuse(ErrorKind::Unsupported, why);
+        };
+        let socket = Arc::new(socket);
+        {
+            let mut routes = self.channel.routes();
+            if routes.has_second_socket() {
+                return refuse(ErrorKind::AlreadyExists, "there is a second link already");
+            }
+            routes.add(Arc::clone(&socket), remote);
+        }
+        tokio::spawn(super::second_link::run(self.channel.clone(), socket, inlet));
+        Ok(())
+    }
+
+    /// Whether there are two links at the moment that both work.
+    #[cfg(feature = "secure")]
+    pub fn has_two_links(&self) -> bool {
+        self.channel.routes().two_work()
     }
 
     // ── Split ─────────────────────────────────────────────────────────────
@@ -434,6 +508,10 @@ impl SessionBuilder {
         let (encoder, decoder) = self.adaptive(enc_cfg, dec_cfg.build()?);
         let mut session = DelpSession::over(encoder, decoder, established.channel, links, remote);
         session.sender = session.sender.with_sharing(share);
+        #[cfg(feature = "secure")]
+        {
+            session.peer_takes_links = peer.takes_links;
+        }
         session.sender.hand_over(&established.early);
         Ok(session)
     }
