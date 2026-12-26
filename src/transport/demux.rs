@@ -80,6 +80,21 @@ pub(super) fn inlet() -> (Inlet, (Link, Link)) {
 
 #[cfg(feature = "secure")]
 impl Inlet {
+    /// For the two halves of a session, in addition to the socket that they read.
+    /// `None` if a listener does that for them.
+    pub(super) fn beside(sender: &Link, receiver: &Link) -> Option<Self> {
+        Some(Self {
+            sender: receiver.peer.clone()?,
+            receiver: sender.peer.clone()?,
+        })
+    }
+
+    /// Wait until both halves of the session are gone.
+    pub(super) async fn closed(&self) {
+        self.sender.closed().await;
+        self.receiver.closed().await;
+    }
+
     pub(super) fn put(&self, raw: &[u8], src: SocketAddr) {
         let half = if is_feedback(raw) {
             &self.sender

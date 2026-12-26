@@ -61,6 +61,7 @@ impl Hello {
                 confirmed: false,
                 takes_trimmed: true,
                 takes_shared: true,
+                takes_links: true,
             },
             key,
             peer_key: PublicKey::default(),

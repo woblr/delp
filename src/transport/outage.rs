@@ -95,6 +95,11 @@ impl Outcomes {
         }
     }
 
+    /// A datagram could not be sent over one of two links, for whatever reason.
+    pub(super) fn count_unsent(&self) {
+        self.unsent.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(super) fn unsent(&self) -> u64 {
         self.unsent.load(Ordering::Relaxed)
     }

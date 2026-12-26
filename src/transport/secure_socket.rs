@@ -8,6 +8,7 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 
 use crate::config::EncoderConfig;
+use crate::links::Via;
 
 use super::channel::Channel;
 use super::demux::Datagram;
@@ -86,7 +87,7 @@ impl SecureSocket {
     /// What the system cannot send at the moment, for example because the network is
     /// down, is lost without an error: see [`is_temporary`](super::is_temporary).
     pub async fn send(&self, datagram: &[u8]) -> Result<()> {
-        self.channel.send_to(datagram, self.remote()).await?;
+        self.channel.send(datagram, Via::First).await?;
         Ok(())
     }
 

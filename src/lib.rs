@@ -87,6 +87,7 @@
 //! │    decoder   — Decoder<P> + matrix + buffer        │
 //! ├────────────────────────────────────────────────────┤
 //! │  pace        — Congestion control                  │
+//! │  links       — Choice between two links            │
 //! └────────────────────────────────────────────────────┘
 //! ```
 //!
@@ -111,6 +112,7 @@ pub mod codec;
 pub mod config;
 pub mod error;
 pub mod gf;
+pub mod links;
 pub mod message;
 pub mod pace;
 pub mod policy;

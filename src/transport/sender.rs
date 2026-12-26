@@ -33,6 +33,7 @@ use tokio::time::{sleep, sleep_until, timeout, Instant, Sleep};
 
 use crate::codec::encoder::{Encoder, EncoderOutput};
 use crate::config::BackpressureMode;
+use crate::links::{Spread, TwoLinks, Via};
 use crate::message;
 use crate::pace::{PacedPath, FEEDBACK_DELAY, INITIAL_WAIT, MAX_WAIT};
 use crate::policy::defaults::HybridFecRate;
@@ -72,6 +73,8 @@ where
     /// Connection to the receiver half when both share the socket.
     link: Option<Link>,
     path: Path,
+    /// Chooses the link for each packet while there are two.
+    links: TwoLinks,
     /// Fires when pacing permits the next packet.
     pause: Option<Pin<Box<Sleep>>>,
     /// Whether the receiver finds all messages in a symbol that several share.
@@ -233,6 +236,7 @@ where
             receiver_id,
             rx_buf: vec![0u8; 65536],
             link: None,
+            links: TwoLinks::default(),
             pause: None,
             share: true,
         }
@@ -258,6 +262,29 @@ where
         self
     }
 
+    /// How to use two links, if there are two (default: [`Spread::Switch`]).  Concerns
+    /// what this end sends; the other end decides for itself.  See
+    /// [`DelpSession::add_link`](super::DelpSession::add_link).
+    pub fn spread(mut self, spread: Spread) -> Self {
+        self.links = TwoLinks::new(spread);
+        self
+    }
+
+    /// Which link a packet takes that is sent now: this source symbol, or a coded
+    /// packet.
+    fn way(&mut self, source: Option<SourceSymbolId>) -> Via {
+        if !self.channel.routes().two_work() {
+            self.links.forget();
+            // The channel knows which one works.
+            return Via::First;
+        }
+        let now = self.path.epoch.elapsed();
+        match source {
+            Some(id) => self.links.symbol(id, now),
+            None => self.links.coded(now),
+        }
+    }
+
     pub(super) fn with_sharing(mut self, on: bool) -> Self {
         self.share = on;
         self
@@ -266,6 +293,11 @@ where
     pub(super) fn with_link(mut self, link: Link) -> Self {
         self.link = Some(link);
         self
+    }
+
+    #[cfg(feature = "secure")]
+    pub(super) fn link(&self) -> Option<&Link> {
+        self.link.as_ref()
     }
 
     pub(super) fn with_channel(mut self, channel: Channel) -> Self {
@@ -312,7 +344,8 @@ where
             if id.is_none() {
                 self.pause().await?;
             }
-            let len = self.channel.send_to(&raw, self.remote()).await?;
+            let via = self.way(id);
+            let len = self.channel.send(&raw, via).await?;
             self.path.on_send(id, len);
         }
         Ok(())
@@ -434,7 +467,8 @@ where
         match self.encoder.generate_coded()? {
             None => Ok(false),
             Some(EncoderOutput::Coded(raw) | EncoderOutput::Source(raw)) => {
-                let len = self.channel.send_to(&raw, self.remote()).await?;
+                let via = self.way(None);
+                let len = self.channel.send(&raw, via).await?;
                 self.path.on_send(None, len);
                 Ok(true)
             }
@@ -466,7 +500,8 @@ where
             for pkt in self.encoder.generate_repair()? {
                 let (EncoderOutput::Coded(raw) | EncoderOutput::Source(raw)) = pkt;
                 self.pause().await?;
-                let len = self.channel.send_to(&raw, self.remote()).await?;
+                let via = self.way(None);
+                let len = self.channel.send(&raw, via).await?;
                 self.path.on_send(None, len);
             }
         }
@@ -526,7 +561,8 @@ where
                 }
             }
             if let Some(raw) = &flush.packet {
-                if let Poll::Ready(res) = self.channel.poll_send_to(cx, raw, self.remote()) {
+                let via = self.way(None);
+                if let Poll::Ready(res) = self.channel.poll_send(cx, raw, via) {
                     let len = res?;
                     flush.packet = None;
                     self.path.on_send(None, len);
@@ -626,7 +662,13 @@ where
         };
         if demux::is_feedback(raw) {
             let from = receiver_at(src, &self.channel, self.receiver_id);
-            ingest_feedback(&mut self.encoder, &mut self.path, raw, from)
+            ingest_feedback(
+                &mut self.encoder,
+                &mut self.path,
+                &mut self.links,
+                raw,
+                from,
+            )
         } else {
             // Data for the receiver half, if there is one.
             if let Some(link) = &self.link {
@@ -638,7 +680,13 @@ where
 
     fn ingest(&mut self, raw: &[u8], src: SocketAddr) -> bool {
         let from = receiver_at(src, &self.channel, self.receiver_id);
-        ingest_feedback(&mut self.encoder, &mut self.path, raw, from)
+        ingest_feedback(
+            &mut self.encoder,
+            &mut self.path,
+            &mut self.links,
+            raw,
+            from,
+        )
     }
 
     // ── Accessors ─────────────────────────────────────────────────────────
@@ -656,7 +704,8 @@ where
     ///
     /// If the ends share a key, it changes when the other end's does, for example
     /// because a NAT has forgotten it or it has moved to another network: the
-    /// session goes on with wherever the latest genuine datagram came from.
+    /// session goes on with wherever the latest genuine datagram came from.  If there
+    /// are two links, this is the address over the first one while that works.
     pub fn remote(&self) -> SocketAddr {
         self.channel.remote()
     }
@@ -675,7 +724,7 @@ where
     }
 
     /// Datagrams among them that the system could not send, for example because the
-    /// network was down.  In a [`DelpSession`](super::DelpSession), this includes
+    /// network was down, over one link at least.  In a [`DelpSession`](super::DelpSession), this includes
     /// feedback.
     pub fn unsent(&self) -> u64 {
         self.channel.unsent()
@@ -709,6 +758,8 @@ where
 {
     inner: FecSender<W, C, F>,
     pending: VecDeque<Packet>,
+    /// Which link the first of them takes, if it has been asked for.
+    via: Option<Via>,
     /// Running while blocked; sends another coded packet when it fires.
     probe: Option<Pin<Box<Sleep>>>,
     close_timeout: Duration,
@@ -729,6 +780,7 @@ where
         Self {
             inner: FecSender::new(encoder, socket, remote),
             pending: VecDeque::new(),
+            via: None,
             probe: None,
             close_timeout: Duration::from_secs(1),
             closing: None,
@@ -769,12 +821,12 @@ where
         while !self.pending.is_empty() {
             ready!(self.inner.poll_pause(cx))?;
             let (id, raw) = &self.pending[0];
-            let len = ready!(self
-                .inner
-                .channel
-                .poll_send_to(cx, raw, self.inner.remote()))?;
+            // Asked for once, not each time that the socket is not ready.
+            let via = *self.via.get_or_insert_with(|| self.inner.way(*id));
+            let len = ready!(self.inner.channel.poll_send(cx, raw, via))?;
             self.inner.path.on_send(*id, len);
             self.pending.pop_front();
+            self.via = None;
         }
         Poll::Ready(Ok(()))
     }
@@ -850,6 +902,7 @@ where
 fn ingest_feedback<W, C, F>(
     encoder: &mut Encoder<W, C, F>,
     path: &mut Path,
+    links: &mut TwoLinks,
     raw: &[u8],
     from: ReceiverId,
 ) -> bool
@@ -862,6 +915,7 @@ where
         Ok(fp) => {
             encoder.handle_feedback(from, &fp);
             path.on_feedback(&fp, encoder.window_size());
+            links.on_feedback(&fp, path.epoch.elapsed());
             true
         }
         Err(_) => false,

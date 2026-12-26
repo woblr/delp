@@ -24,6 +24,7 @@ use tokio::time::{sleep_until, Instant, Sleep};
 use tracing::debug;
 
 use crate::codec::decoder::{Decoder, DecoderEvent};
+use crate::links::Via;
 use crate::message::Reassembler;
 use crate::pace::FEEDBACK_DELAY;
 use crate::policy::{FeedbackPolicy, SourceSymbolId};
@@ -106,6 +107,11 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
         self
     }
 
+    #[cfg(feature = "secure")]
+    pub(super) fn link(&self) -> Option<&Link> {
+        self.link.as_ref()
+    }
+
     pub(super) fn with_channel(mut self, channel: Channel) -> Self {
         self.channel = channel;
         self
@@ -159,8 +165,9 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
             }
         };
         for fb in feedback {
-            // Best-effort: a lost feedback packet is superseded by the next.
-            let _ = self.channel.send_to(&fb, self.channel.remote()).await;
+            // Best-effort: a lost feedback packet is superseded by the next.  It is
+            // small, and the sender depends on it, so it takes every link.
+            let _ = self.channel.send(&fb, Via::Both).await;
         }
         Ok(())
     }
@@ -433,7 +440,7 @@ impl<P: FeedbackPolicy + Unpin> futures_core::Stream for FecReceiver<P> {
             };
             for fb in feedback {
                 // Best-effort: a lost feedback packet is superseded by the next.
-                let _ = this.channel.try_send_to(&fb, this.channel.remote());
+                let _ = this.channel.try_send(&fb, Via::Both);
             }
         }
     }

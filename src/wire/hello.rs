@@ -35,6 +35,9 @@ pub struct HelloPacket {
     /// Whether that end finds all messages in a symbol that several share (bit 1
     /// of the options).  Earlier versions send 0.
     pub takes_shared: bool,
+    /// Whether that end knows [`LinkPacket`](super::LinkPacket)s (bit 2 of the
+    /// options).  Earlier versions send 0.
+    pub takes_links: bool,
 }
 
 impl HelloPacket {
@@ -44,6 +47,7 @@ impl HelloPacket {
     pub const SIZE: usize = 20;
     const TAKES_TRIMMED: u8 = 1;
     const TAKES_SHARED: u8 = 2;
+    const TAKES_LINKS: u8 = 4;
 
     /// Whether the datagram claims to be such a packet.
     pub fn matches(raw: &[u8]) -> bool {
@@ -84,6 +88,7 @@ impl HelloPacket {
             confirmed: body[13] != 0,
             takes_trimmed: body[14] & Self::TAKES_TRIMMED != 0,
             takes_shared: body[14] & Self::TAKES_SHARED != 0,
+            takes_links: body[14] & Self::TAKES_LINKS != 0,
         };
         if hello.symbol_size == 0 {
             return Err(DelpError::InvalidSymbolSize(0));
@@ -111,7 +116,8 @@ impl HelloPacket {
         out.push(u8::from(self.confirmed));
         out.push(
             u8::from(self.takes_trimmed) * Self::TAKES_TRIMMED
-                + u8::from(self.takes_shared) * Self::TAKES_SHARED,
+                + u8::from(self.takes_shared) * Self::TAKES_SHARED
+                + u8::from(self.takes_links) * Self::TAKES_LINKS,
         );
         out.push(0);
         out
@@ -133,6 +139,7 @@ mod tests {
             confirmed: true,
             takes_trimmed: true,
             takes_shared: true,
+            takes_links: true,
         }
     }
 
@@ -161,6 +168,7 @@ mod tests {
             let old = HelloPacket {
                 takes_trimmed,
                 takes_shared: false,
+                takes_links: false,
                 ..hello()
             };
             assert_eq!(HelloPacket::parse(&raw).unwrap(), old);

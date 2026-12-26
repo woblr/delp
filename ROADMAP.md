@@ -4,12 +4,12 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 
 ## Next
 
-1. **Pacing on shared links.** Up to four paced flows share the links in the tests evenly. On 960 random links (500–10 000 packets/s, 8–200 ms RTT, queues from 12 packets to 4 round trips, 1–8 flows, simulated) more than 20 % of the packets are dropped in 0 of 160 cases with one flow, 7 with two, 13 with three and 81 with eight: with several flows a queue that never empties hides what the round trip would be without it. Next to a modelled TCP flow a paced one gets only 1–12 % of a link with a long queue. Real networks and real TCP are untested. All of that has to come before turning pacing on by default.
+1. **Pacing on shared links.** Up to four paced flows share the links in the tests evenly. On 960 random links (500–10 000 packets/s, 8–200 ms RTT, queues from 12 packets to 4 round trips, 1–8 flows, simulated) more than 20 % of the packets are dropped in 0 of 160 cases with one flow, 7 with two, 13 with three and 81 with eight: with several flows a queue that never empties hides what the round trip would be without it. Next to a modelled TCP flow a paced one gets only 1–12 % of a link with a long queue. Real networks and real TCP are untested. On a machine that is busy with other programs, a paced sender can become far too slow and stay so for seconds: with six copies of `slow_link_is_filled_but_not_flooded` at once, 54 of 180 took more than 2.5 s instead of 1.8 s, up to 16 s, mostly without a single packet dropped. All of that has to come before turning pacing on by default.
 2. **An independent review of the encryption.** The primitives are established ones, the handshake around them is delp's own. An established protocol such as Noise would replace it, but it needs the two ends to agree on who starts.
 3. **AVX-512, and faster code for other architectures.** The GFNI kernel uses 32-byte vectors; 64-byte ones need Rust 1.89 for the target feature. On aarch64 GF(2⁴) still goes through fewer than 48 symbols one by one. 32-bit ARM, RISC-V and others look up every byte in tables: the faster portable code reads 64 bits at any address, which some of them cannot do in one step, and was not measured there. CI has no guaranteed GFNI: some of its x86-64 runners have it and some do not, and the kernel is only tested on those that do.
 4. **JavaScript in real browsers.** `delp-js` is only tested in Node.js, over a simulated link. Missing are a run in browsers over WebRTC or WebTransport, where timers are coarser than pacing would like, and a package on npm. Rust's own tests do not run on WebAssembly either; a test compares the SIMD code with the portable one instead.
 5. **More for `delp tunnel`.** A serving end decrypts the datagrams of all other ends in one task, which has not been measured with many busy ones. With 10 datagrams per second, filling gaps between them made no clear difference, and each takes about 3.7 packets. Real VPNs, games and links are untested.
-6. **Several links at once.** A session with a key is recognised wherever its packets come from, so one end could send over Wi-Fi and a mobile network at the same time. The simulations below say what for: symbols on one link, coded packets on the other, and a change as soon as acknowledgements show a loss or stop; copies of all packets for those who can pay for twice as many. The first needs no change to the wire format, as the sender knows which link each symbol took. Missing are the same in the transport, with acknowledgements over both links instead of the latest one, and a time to wait for them that comes from measured round trips. With short bursts it gains little, and a slower link is used as much as its losses allow, whatever the delay costs; copying only the packets that matter most was not tried.
+6. **Two links in `delp tunnel`, and in real networks.** Sessions can use two links (below), but `delp tunnel` has no options for it, and only emulated links were tried. A link that fails in one direction only is recognised by its losses alone, and repair packets go on taking it after 200 ms; the answers to the signs of life would tell. Pacing measures two links as if they were one. A slower link is used as much as its losses allow, whatever the delay costs; copying only the packets that matter most was not tried.
 
 ## Done
 
@@ -321,9 +321,32 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | 10 %, 10 ms; second link 2 %, 60 ms delay | 2.7 %, 26 % | 6.5 %, 36 % | 1.7 %, 43 % | 2.2 %, 16 % | 0.16 %, 115 % |
 
   Sending only the repair over the second link gains nothing unless that link is much better, and next to a slow one it is worse. Alternating helps with short bursts, but an outage of one link takes half of the packets for as long as it lasts. Changing the link is good for outages and for links of unequal quality, for at most 4 points more packets. The run with bursts of 2 s has only about ten of them on each link, so its numbers are rough. Nothing was limited in capacity, and real networks were not tried.
+- Sessions over two links (`DelpSession::add_link`, `delp::links::TwoLinks`). The end that has two sockets tells the other one over each which link it is, so the other needs no setup. A link is left out while nothing comes over it for 2 s, or for 100 ms while three packets that take both came over the other one. The handshake tells whether the other end knows this; `HelloPacket` has a new field for it. Symbols of 200 bytes, one per 5 ms for 3.5 s, over two emulated links with a 25 ms one-way delay, of which first one and then the other is down for a second; a test in a debug build on a busy machine, 24 runs, none lost for good. Without optimisation, rebuilding what a single link loses takes part of its delay; the outage alone makes 1 s of it:
+
+  | | Longest delay | Later than 400 ms, of 700 |
+  |---|---|---|
+  | One link, down for a second once | 1.76–2.40 s | 201–254 |
+  | Two links, from the end that added the second | 0.18–0.39 s | 0 |
+  | Two links, from the other end | 0.12–0.40 s | 0–1 |
+
+  `delp sim --spread switch` now uses the same code as the transport. It no longer has to know the time between symbols and the delays, and while a link is silent, repair does not take it either. As in the table above, a million symbols each; symbols lost or later than 100 ms, packets beyond one per symbol, and the longest delay:
+
+  | Loss, burst | Before | Now |
+  |---|---|---|
+  | 2 %, independent | 0.017 %, 5 %, 160 ms | 0.015 %, 5 %, 145 ms |
+  | 2 %, 10 ms | 0.28 %, 5 %, 226 ms | 0.28 %, 5 %, 228 ms |
+  | 10 %, 10 ms | 2.2 %, 24 %, 324 ms | 2.3 %, 25 %, 324 ms |
+  | 5 %, 50 ms | 2.4 %, 11 %, 433 ms | 3.0 %, 12 %, 338 ms |
+  | 5 %, 500 ms | 0.99 %, 12 %, 2098 ms | 0.80 %, 4 %, 363 ms |
+  | 2 %, 2 s | 0.17 %, 5 %, 1920 ms | 0.073 %, 2 %, 173 ms |
+  | 30 %, 10 ms; second link 1 % | 1.4 %, 9 %, 543 ms | 1.4 %, 9 %, 370 ms |
+  | 10 %, 10 ms; second link 2 %, 60 ms delay | 2.2 %, 16 %, 341 ms | 2.3 %, 16 %, 367 ms |
+
+  So it is better for outages and a bit worse for bursts of 50 ms. The rows with long bursts have few of them, so they are rough.
 
 ## Tried or considered, not worth it for now
 
+- **Keeping repair off a link after every loss, not only after silence.** Good for outages, but where symbols are 20 ms apart and gaps are filled, 2.1 % instead of 0.4 % came late (simulated, 5 % loss, 500 ms at a time): there a coded packet over the other link replaces a lost symbol at once. For the same reason repair does not avoid a silent link if symbols are more than 8 ms apart.
 - **Adding up symbols in groups before multiplying, with AVX2, GFNI or NEON over GF(2⁸).** It reads every symbol twice, and the multiplication it saves is fast there. 64 symbols of 1200 bytes: 42 → 31 GB/s with AVX2 on an EPYC 7763, and 30 → 17 on an Apple M1. On a Neoverse N2 it was 17 → 20, and 17 → 24 with 128. On WebAssembly with 64 symbols, encoding was 11 % faster on x86-64 and 14 % slower on the Neoverse N2.
 
 - **Waiting for an overtaken symbol until it is more likely lost than late.** With odds of 1 instead of 16, 0.54 % instead of 0.076 % came late at 2 % loss and 10 ms of jitter, for 5.7 % instead of 10.0 % overhead. A higher `margin` that brings the overhead back up to 12.0 % still left 0.086 % late. Odds of 32 save less: 3.4 % overhead instead of 2.9 % without loss and with 20 ms of jitter.

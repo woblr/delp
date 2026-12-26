@@ -212,6 +212,7 @@ async fn ignores_strangers_and_nonsense() {
         confirmed: false,
         takes_trimmed: true,
         takes_shared: true,
+        takes_links: true,
     };
     let mut unknown_field = hello.serialise();
     unknown_field[16] = 16;

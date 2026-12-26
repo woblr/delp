@@ -403,6 +403,7 @@ mod tests {
                 confirmed: false,
                 takes_trimmed: true,
                 takes_shared: true,
+                takes_links: true,
             },
             key: random(),
             peer_key: random(),

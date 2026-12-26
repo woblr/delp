@@ -1,0 +1,298 @@
+//! Sessions over two links, each of which may fail.
+#![cfg(feature = "secure")]
+
+mod common;
+
+use std::io::ErrorKind;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use delp::links::Spread;
+use delp::policy::defaults::{HybridFecRate, LossAwareFeedbackPolicy};
+use delp::policy::{AnyAckPolicy, NoCongestionControl};
+use delp::transport::session::SessionBuilder;
+use delp::transport::{DelpSession, TransportError};
+use tokio::net::UdpSocket;
+use tokio::time::{interval, sleep, timeout, Instant};
+
+use common::free_addr;
+
+/// Only reached if something hangs, also on a busy machine.
+const LIMIT: Duration = Duration::from_secs(30);
+const DELAY: Duration = Duration::from_millis(25);
+const SIZE: usize = 200;
+
+type Session =
+    DelpSession<AnyAckPolicy, NoCongestionControl, HybridFecRate, LossAwareFeedbackPolicy>;
+
+fn builder() -> SessionBuilder {
+    SessionBuilder::new()
+        .symbol_size(SIZE)
+        .window_capacity(1024)
+        .unordered(true)
+        .key([42; 32])
+}
+
+/// A link to `dest` that takes 25 ms each way while it works.
+struct Relay {
+    inside: SocketAddr,
+    up: Arc<AtomicBool>,
+    carried: Arc<AtomicU64>,
+}
+
+impl Relay {
+    async fn new(dest: SocketAddr) -> Self {
+        let bind = || async { Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()) };
+        let (inside, outside) = (bind().await, bind().await);
+        let relay = Self {
+            inside: inside.local_addr().unwrap(),
+            up: Arc::new(AtomicBool::new(true)),
+            carried: Arc::default(),
+        };
+        let client = Arc::new(Mutex::new(dest));
+        for (from, to, there) in [(&inside, &outside, true), (&outside, &inside, false)] {
+            let (from, to, client) = (Arc::clone(from), Arc::clone(to), Arc::clone(&client));
+            let (up, carried) = (Arc::clone(&relay.up), Arc::clone(&relay.carried));
+            tokio::spawn(async move {
+                let mut buf = [0; 4096];
+                loop {
+                    let Ok((n, src)) = from.recv_from(&mut buf).await else {
+                        continue;
+                    };
+                    if there {
+                        *client.lock().unwrap() = src;
+                    }
+                    if !up.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    carried.fetch_add(1, Ordering::Relaxed);
+                    let (to, raw) = (Arc::clone(&to), buf[..n].to_vec());
+                    let addr = if there { dest } else { *client.lock().unwrap() };
+                    tokio::spawn(async move {
+                        sleep(DELAY).await;
+                        let _ = to.send_to(&raw, addr).await;
+                    });
+                }
+            });
+        }
+        relay
+    }
+
+    fn set_up(&self, up: bool) {
+        self.up.store(up, Ordering::Relaxed);
+    }
+}
+
+/// A session of one end that has two links, unless it is told not to use the second,
+/// and one that listens.
+async fn pair(two: bool) -> (Session, Session, [Relay; 2]) {
+    let addr = free_addr();
+    let mut listener = builder().listen(addr).await.unwrap();
+    let relays = [Relay::new(addr).await, Relay::new(addr).await];
+    let connect = builder().connect(free_addr(), relays[0].inside, LIMIT);
+    let mut client = connect.await.unwrap();
+    let mut served = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+    if two {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.add_link(socket, relays[1].inside).unwrap();
+        timeout(LIMIT, meet(&mut client, &mut served))
+            .await
+            .unwrap();
+    }
+    (client, served, relays)
+}
+
+/// Both ends have to read for the links to be found.
+async fn meet(client: &mut Session, served: &mut Session) {
+    while !(client.has_two_links() && served.has_two_links()) {
+        tokio::select! {
+            _ = client.receiver_mut().recv_source() => unreachable!(),
+            _ = served.receiver_mut().recv_source() => unreachable!(),
+            () = sleep(Duration::from_millis(5)) => {}
+        }
+    }
+}
+
+/// Send a symbol every 5 ms for `time` while something happens to the links, and
+/// return how long each took.  Fails if one is lost for good.
+async fn stream(
+    from: Session,
+    to: Session,
+    time: Duration,
+    events: impl std::future::Future<Output = ()>,
+) -> Vec<Duration> {
+    let n = time.as_millis() as u32 / 5;
+    let begin = Instant::now();
+    let (mut tx, mut from_rx) = from.split();
+    let (mut to_tx, mut rx) = to.split();
+    let sending = async {
+        let mut tick = interval(Duration::from_millis(5));
+        for i in 0..n {
+            tick.tick().await;
+            let mut data = i.to_be_bytes().to_vec();
+            data.extend((begin.elapsed().as_micros() as u64).to_be_bytes());
+            data.resize(SIZE, 0);
+            tx.recv_feedback().await.unwrap();
+            tx.send_source(Bytes::from(data)).await.unwrap();
+        }
+        assert!(tx.flush(LIMIT).await.unwrap());
+        std::future::pending::<()>().await
+    };
+    let receiving = async {
+        let mut times = vec![None; n as usize];
+        for _ in 0..n {
+            let (id, data) = rx.recv_source().await.unwrap();
+            let sent = u64::from_be_bytes(data[4..12].try_into().unwrap());
+            let time = begin.elapsed().saturating_sub(Duration::from_micros(sent));
+            assert_eq!(times[id as usize].replace(time), None);
+        }
+        times.into_iter().flatten().collect()
+    };
+    let everything = async {
+        tokio::select! {
+            times = async { tokio::join!(receiving, events).0 } => times,
+            () = sending => unreachable!(),
+            _ = from_rx.recv_source() => unreachable!(),
+            _ = async { loop { to_tx.wait_feedback().await.unwrap() } } => unreachable!(),
+        }
+    };
+    timeout(LIMIT, everything).await.expect("symbols are lost")
+}
+
+fn later_than(ms: u64, times: &[Duration]) -> usize {
+    let limit = Duration::from_millis(ms);
+    times.iter().filter(|&&time| time > limit).count()
+}
+
+/// The first link is down for a second, and then the second one is.
+async fn outages(relays: &[Relay; 2]) {
+    for relay in relays {
+        sleep(Duration::from_millis(500)).await;
+        relay.set_up(false);
+        sleep(Duration::from_secs(1)).await;
+        relay.set_up(true);
+    }
+}
+
+const OUTAGES: Duration = Duration::from_millis(3500);
+
+/// The longest delay of a stream through outages, and how many symbols come later
+/// than 800 ms.
+async fn worst(two: bool, back: bool) -> (Duration, usize) {
+    let (client, served, relays) = pair(two).await;
+    let (from, to) = if back {
+        (served, client)
+    } else {
+        (client, served)
+    };
+    let times = stream(from, to, OUTAGES, outages(&relays)).await;
+    let max = *times.iter().max().unwrap();
+    println!(
+        "two links: {two}, back: {back}, longest delay: {max:?}, later than 400 ms: {} of {}",
+        later_than(400, &times),
+        times.len()
+    );
+    (max, later_than(800, &times))
+}
+
+// Separate tests, as rebuilding all that a single link loses keeps a thread busy
+// without optimisation, which would delay the others.
+
+/// Shows that the outages are ones: the symbols of the first 200 ms of one second
+/// come later than 800 ms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn one_link_alone_delays_what_it_loses() {
+    let (_, late) = worst(false, false).await;
+    assert!(late > 30, "{late}");
+}
+
+/// The failure of the first link is noticed after about 200 ms, and what it has lost
+/// is repaired soon after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn goes_on_when_either_link_fails() {
+    let (max, late) = worst(true, false).await;
+    assert!(late < 10, "{late}, {max:?}");
+}
+
+/// From the end that has not added the second link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn the_other_end_goes_on_too() {
+    let (max, late) = worst(true, true).await;
+    assert!(late < 10, "{late}, {max:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn duplicates_bridge_an_outage_without_delay() {
+    let (client, served, relays) = pair(true).await;
+    let client = client.spread(Spread::Duplicate);
+    let times = stream(client, served, OUTAGES, outages(&relays)).await;
+    let slow = times.iter().filter(|&&time| time > 3 * DELAY).count();
+    println!("late: {slow} of {}", times.len());
+    // Some may be on a busy machine.
+    assert!(slow < times.len() / 10);
+    // The one that is down takes nothing, but each takes the rest.
+    for relay in &relays {
+        assert!(relay.carried.load(Ordering::Relaxed) > times.len() as u64 / 2);
+    }
+}
+
+/// Without a listener, both ends read their own sockets.
+#[tokio::test]
+async fn an_accepted_session_has_two_links_too() {
+    let addr = free_addr();
+    let relays = [Relay::new(addr).await, Relay::new(addr).await];
+    let (client, served) = tokio::join!(
+        builder().connect(free_addr(), relays[0].inside, LIMIT),
+        builder().accept(addr, LIMIT),
+    );
+    let (mut client, mut served) = (client.unwrap(), served.unwrap());
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.add_link(socket, relays[1].inside).unwrap();
+    timeout(LIMIT, meet(&mut client, &mut served))
+        .await
+        .unwrap();
+    // For good, and also what is on its way back.
+    relays[0].set_up(false);
+    for (from, to) in [(0, 1), (1, 0), (0, 1), (1, 0)] {
+        let ends = [&mut client, &mut served];
+        let message = format!("from {from}");
+        ends[from]
+            .sender_mut()
+            .send_message(message.as_bytes())
+            .await
+            .unwrap();
+        let [a, b] = ends;
+        let (from, to) = if to == 1 { (a, b) } else { (b, a) };
+        let got = async {
+            tokio::select! {
+                got = to.receiver_mut().recv_message() => got.unwrap(),
+                _ = async { from.sender_mut().flush(LIMIT).await.unwrap();
+                    std::future::pending::<()>().await } => unreachable!(),
+            }
+        };
+        assert_eq!(timeout(LIMIT, got).await.unwrap(), message.as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn refuses_links_that_cannot_work() {
+    let kind = |session: &mut Session, socket| match session.add_link(socket, free_addr()) {
+        Err(TransportError::Io(e)) => e.kind(),
+        other => panic!("{other:?}"),
+    };
+    let bind = || async { UdpSocket::bind("127.0.0.1:0").await.unwrap() };
+    let (mut client, mut served, _relays) = pair(true).await;
+    assert_eq!(kind(&mut client, bind().await), ErrorKind::AlreadyExists);
+    assert_eq!(kind(&mut served, bind().await), ErrorKind::Unsupported);
+
+    // Nobody could tell whose packets come over it.
+    let plain = SessionBuilder::new();
+    let mut plain = plain
+        .build_adaptive(free_addr(), free_addr())
+        .await
+        .unwrap();
+    assert_eq!(kind(&mut plain, bind().await), ErrorKind::Unsupported);
+}

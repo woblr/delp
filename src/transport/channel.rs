@@ -1,21 +1,26 @@
 //! The socket as the two halves of a session see it: datagrams go through
-//! [`Channel::send_to`] and come through [`Channel::open`], which take care of
+//! [`Channel::send`] and come through [`Channel::open`], which take care of
 //! encryption and of late handshake packets.
 
 use std::borrow::Cow;
 use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{ready, Context, Poll};
 
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
+
+use crate::links::Via;
+#[cfg(feature = "secure")]
+use crate::wire::LinkPacket;
 
 use super::contact::Contact;
 use super::demux::is_feedback;
 use super::handshake::Greeting;
 use super::outage::{is_unreachable, Outcomes};
+use super::routes::{Route, Routes};
 #[cfg(feature = "secure")]
 use super::secure::SessionKeys;
 
@@ -23,7 +28,7 @@ use super::secure::SessionKeys;
 pub(super) struct Channel {
     pub(super) socket: Arc<UdpSocket>,
     /// Shared by all clones.
-    remote: Arc<Mutex<Remote>>,
+    routes: Arc<Mutex<Routes>>,
     /// Shared by all clones.
     pub(super) contact: Contact,
     outcomes: Arc<Outcomes>,
@@ -38,21 +43,11 @@ pub(super) struct Channel {
     pub(super) listener: Option<super::listener::Alive>,
 }
 
-/// Where the other end is.
-struct Remote {
-    addr: SocketAddr,
-    /// The counter of the latest datagram, which came from there.
-    as_of: Option<u64>,
-}
-
 impl Channel {
     pub(super) fn new(socket: Arc<UdpSocket>, remote: SocketAddr) -> Self {
         Self {
             socket,
-            remote: Arc::new(Mutex::new(Remote {
-                addr: remote,
-                as_of: None,
-            })),
+            routes: Arc::new(Mutex::new(Routes::new(remote))),
             contact: Contact::new(),
             outcomes: Arc::default(),
             greeting: None,
@@ -66,11 +61,11 @@ impl Channel {
     /// The address of the other end.  If the ends share a key, this follows it:
     /// a NAT on the way may forget it, or it may move to another network.
     pub(super) fn remote(&self) -> SocketAddr {
-        self.lock_remote().addr
+        self.routes().get(Via::First).0.addr
     }
 
-    fn lock_remote(&self) -> std::sync::MutexGuard<'_, Remote> {
-        self.remote.lock().unwrap_or_else(PoisonError::into_inner)
+    pub(super) fn routes(&self) -> MutexGuard<'_, Routes> {
+        self.routes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether only what the other end sealed is let through, wherever it is.
@@ -140,31 +135,55 @@ impl Channel {
         raw.into()
     }
 
-    /// A datagram that the system cannot send at the moment is lost like any other,
+    /// Returns the length of the datagram, or of both if it takes two links.
+    ///
+    /// One that the system cannot send at the moment is lost like any other,
     /// except if none was ever sent: then the address is probably wrong.
-    pub(super) async fn send_to(&self, raw: &[u8], to: SocketAddr) -> io::Result<usize> {
+    pub(super) async fn send(&self, raw: &[u8], via: Via) -> io::Result<usize> {
+        let (route, copy) = self.routes().get(via);
+        let copied = copy.map_or(0, |copy| self.send_copy(raw, &copy));
         let sealed = self.seal(raw);
-        let result = self.socket.send_to(&sealed, to).await;
-        self.settle(result, sealed.len())
+        let result = self.socket_of(&route).send_to(&sealed, route.addr).await;
+        Ok(copied + self.settle(result, sealed.len())?)
     }
 
-    /// See [`Self::send_to`].
-    pub(super) fn try_send_to(&self, raw: &[u8], to: SocketAddr) -> io::Result<usize> {
+    /// See [`Self::send`].
+    pub(super) fn try_send(&self, raw: &[u8], via: Via) -> io::Result<usize> {
+        let (route, copy) = self.routes().get(via);
+        let copied = copy.map_or(0, |copy| self.send_copy(raw, &copy));
         let sealed = self.seal(raw);
-        let result = self.socket.try_send_to(&sealed, to);
-        self.settle(result, sealed.len())
+        let result = self.socket_of(&route).try_send_to(&sealed, route.addr);
+        Ok(copied + self.settle(result, sealed.len())?)
     }
 
-    /// See [`Self::send_to`].
-    pub(super) fn poll_send_to(
+    /// See [`Self::send`].
+    pub(super) fn poll_send(
         &self,
         cx: &mut Context<'_>,
         raw: &[u8],
-        to: SocketAddr,
+        via: Via,
     ) -> Poll<io::Result<usize>> {
+        let (route, copy) = self.routes().get(via);
         let sealed = self.seal(raw);
-        let result = self.socket.poll_send_to(cx, &sealed, to);
-        result.map(|result| self.settle(result, sealed.len()))
+        let socket = self.socket_of(&route);
+        let result = ready!(socket.poll_send_to(cx, &sealed, route.addr));
+        let copied = copy.map_or(0, |copy| self.send_copy(raw, &copy));
+        Poll::Ready(Ok(copied + self.settle(result, sealed.len())?))
+    }
+
+    fn socket_of<'a>(&'a self, route: &'a Route) -> &'a UdpSocket {
+        route.socket.as_ref().unwrap_or(&self.socket)
+    }
+
+    /// Send right now or not at all: the same goes over the other link, too.
+    pub(super) fn send_copy(&self, raw: &[u8], route: &Route) -> usize {
+        // Sealed on its own, as repetitions are rejected.
+        let sealed = self.seal(raw);
+        let result = self.socket_of(route).try_send_to(&sealed, route.addr);
+        if result.is_err() {
+            self.outcomes.count_unsent();
+        }
+        sealed.len()
     }
 
     fn settle(&self, result: io::Result<usize>, len: usize) -> io::Result<usize> {
@@ -187,19 +206,41 @@ impl Channel {
         #[cfg(feature = "secure")]
         if let Some(keys) = &self.keys {
             let (packet, counter) = keys.open(raw)?;
-            self.on_genuine(packet, counter, src);
-            return Some(packet);
+            return self.on_genuine(packet, counter, src, None);
         }
         self.contact.on_heard(is_feedback(raw));
         Some(raw)
     }
 
-    /// Like [`Self::open`] for a datagram that may well belong to another session.
+    /// Like [`Self::open`] for a datagram that a listener has read.  `Some(None)` if
+    /// it belongs to this session, but there is nothing in it for its halves.  If it
+    /// does not, it only counts as rejected if it was `expected` to.
     #[cfg(feature = "secure")]
-    pub(super) fn try_open<'a>(&self, raw: &'a mut [u8], src: SocketAddr) -> Option<&'a [u8]> {
-        let (packet, counter) = self.keys.as_ref()?.try_open(raw)?;
-        self.on_genuine(packet, counter, src);
-        Some(packet)
+    pub(super) fn try_open<'a>(
+        &self,
+        raw: &'a mut [u8],
+        src: SocketAddr,
+        expected: bool,
+    ) -> Option<Option<&'a [u8]>> {
+        let keys = self.keys.as_ref()?;
+        let (packet, counter) = if expected {
+            keys.open(raw)?
+        } else {
+            keys.try_open(raw)?
+        };
+        Some(self.on_genuine(packet, counter, src, None))
+    }
+
+    /// Like [`Self::open`] for a datagram from the socket of a second link.
+    #[cfg(feature = "secure")]
+    pub(super) fn open_second<'a>(
+        &self,
+        raw: &'a mut [u8],
+        src: SocketAddr,
+        socket: &Arc<UdpSocket>,
+    ) -> Option<&'a [u8]> {
+        let (packet, counter) = self.keys.as_ref()?.open(raw)?;
+        self.on_genuine(packet, counter, src, Some(socket))
     }
 
     /// See [`SessionKeys::distance`].
@@ -208,18 +249,44 @@ impl Channel {
         self.keys.as_ref()?.distance(raw)
     }
 
-    /// The other end sealed `packet`, which came from `src`.
+    /// The other end sealed `packet`, which came from `src` to the socket of the
+    /// second link or to the one that the session began with.  Returns it if it is
+    /// for the halves of the session.
     #[cfg(feature = "secure")]
-    fn on_genuine(&self, packet: &[u8], counter: u64, src: SocketAddr) {
-        self.contact.on_heard(is_feedback(packet));
-        let mut remote = self.lock_remote();
-        // Not one that was overtaken on its way from where the other end was before.
-        if Some(counter) > remote.as_of {
-            *remote = Remote {
+    fn on_genuine<'a>(
+        &self,
+        packet: &'a [u8],
+        counter: u64,
+        src: SocketAddr,
+        second: Option<&Arc<UdpSocket>>,
+    ) -> Option<&'a [u8]> {
+        let feedback = is_feedback(packet);
+        self.contact.on_heard(feedback);
+        let link = LinkPacket::matches(packet).then(|| LinkPacket::parse(packet));
+        let link = match link {
+            Some(link) => Some(link.ok()?),
+            None => None,
+        };
+        let told = link.map(|link| link.second);
+        // An answer only goes back where it was asked for.
+        let both = feedback || link.is_some_and(|link| !link.answer);
+        self.routes()
+            .on_genuine(counter, src, second.is_some(), told, both);
+        let Some(link) = link else {
+            return Some(packet);
+        };
+        if !link.answer {
+            let back = Route {
+                socket: second.cloned(),
                 addr: src,
-                as_of: Some(counter),
             };
+            let answer = LinkPacket {
+                answer: true,
+                ..link
+            };
+            self.send_copy(&answer.serialise(), &back);
         }
+        None
     }
 
     /// Datagrams dropped because they were not sealed by the other end.
@@ -244,21 +311,25 @@ mod tests {
         let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
         let forbidden = FORBIDDEN.parse().unwrap();
         let channel = Channel::new(Arc::clone(&socket), forbidden);
+        let point_at = |addr| *channel.routes() = Routes::new(addr);
         let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let fine = other.local_addr().unwrap();
 
-        assert!(channel.send_to(b"one", forbidden).await.is_err());
+        assert!(channel.send(b"one", Via::First).await.is_err());
         assert_eq!(channel.unsent(), 0);
-        channel.send_to(b"two", fine).await.unwrap();
-        assert_eq!(channel.send_to(b"three", forbidden).await.unwrap(), 5);
-        let polled = poll_fn(|cx| channel.poll_send_to(cx, b"four", forbidden)).await;
+        point_at(fine);
+        channel.send(b"two", Via::First).await.unwrap();
+        point_at(forbidden);
+        assert_eq!(channel.send(b"three", Via::First).await.unwrap(), 5);
+        let polled = poll_fn(|cx| channel.poll_send(cx, b"four", Via::First)).await;
         assert_eq!(polled.unwrap(), 4);
         assert_eq!(channel.clone().unsent(), 2);
         // Would never work.
+        point_at(fine);
         let too_long = vec![0; 70_000];
-        assert!(channel.send_to(&too_long, fine).await.is_err());
+        assert!(channel.send(&too_long, Via::First).await.is_err());
 
-        channel.send_to(b"five", fine).await.unwrap();
+        channel.send(b"five", Via::First).await.unwrap();
         let mut buf = [0; 10];
         for expected in [&b"two"[..], b"five"] {
             let n = other.recv(&mut buf).await.unwrap();
@@ -281,7 +352,7 @@ mod tests {
             (6, third, third),
             (7, first, first),
         ] {
-            channel.on_genuine(b"packet", counter, from);
+            channel.on_genuine(b"packet", counter, from, None);
             assert_eq!(half.remote(), now, "{counter}");
         }
     }
