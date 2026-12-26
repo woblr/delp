@@ -145,18 +145,24 @@ pub(super) struct Established {
 pub(super) struct Greeting {
     envelope: Envelope,
     ours: Hello,
-    remote: SocketAddr,
 }
 
 impl Greeting {
     /// Returns `true` if `raw` belongs to a handshake, whatever became of it.
-    pub(super) fn answer(&self, raw: &[u8], src: SocketAddr, socket: &UdpSocket) -> bool {
+    /// The peer is at `remote`.
+    pub(super) fn answer(
+        &self,
+        raw: &[u8],
+        src: SocketAddr,
+        remote: SocketAddr,
+        socket: &UdpSocket,
+    ) -> bool {
         match self.envelope.open(raw) {
             Opened::Hello(theirs) => {
                 // Another ID means that the peer has started over.  This session
                 // cannot go on with it, so do not pretend it could.
-                if src == self.remote {
-                    self.answer_hello(&theirs, socket);
+                if src == remote {
+                    self.answer_hello(&theirs, src, socket);
                 }
                 true
             }
@@ -166,7 +172,7 @@ impl Greeting {
     }
 
     /// Returns `false` if this is not from the end that the session is with.
-    pub(super) fn answer_hello(&self, theirs: &Hello, socket: &UdpSocket) -> bool {
+    pub(super) fn answer_hello(&self, theirs: &Hello, src: SocketAddr, socket: &UdpSocket) -> bool {
         // Our own may be sent back to us.
         if theirs.id() == self.ours.id() {
             return true;
@@ -175,7 +181,7 @@ impl Greeting {
             return false;
         }
         if !theirs.packet.confirmed {
-            let _ = socket.try_send_to(&self.envelope.close(&self.ours), self.remote);
+            let _ = socket.try_send_to(&self.envelope.close(&self.ours), src);
         }
         true
     }
@@ -203,7 +209,7 @@ pub(super) async fn shake_hands(
     #[cfg(not(feature = "secure"))]
     let public = PublicKey::default();
     let mut ours = Hello::first(config, public);
-    let mut channel = Channel::new(Arc::new(socket));
+    let mut channel = Channel::new(Arc::new(socket), remote);
     let socket = Arc::clone(&channel.socket);
     let mut peer = None;
     let mut early = Vec::new();
@@ -292,11 +298,7 @@ pub(super) async fn shake_hands(
             }
         };
         if let Some(peer) = peer.filter(|_| done) {
-            channel.greeting = Some(Arc::new(Greeting {
-                envelope,
-                ours,
-                remote,
-            }));
+            channel.greeting = Some(Arc::new(Greeting { envelope, ours }));
             return Ok(Established {
                 peer,
                 channel,
@@ -439,7 +441,7 @@ impl Reception {
                 }
                 let mut ours = Hello::first(&self.config, secret.public());
                 (ours.packet.peer_nonce, ours.peer_key) = theirs.id();
-                let mut channel = Channel::new(Arc::clone(&self.socket));
+                let mut channel = Channel::new(Arc::clone(&self.socket), from);
                 channel.keys = Some(Arc::new(keys));
                 self.candidates.push_back(Candidate {
                     addr: from,
@@ -488,7 +490,6 @@ impl Reception {
         c.channel.greeting = Some(Arc::new(Greeting {
             envelope: self.envelope.clone(),
             ours: c.ours,
-            remote: c.addr,
         }));
         let established = Established {
             peer: c.packet,

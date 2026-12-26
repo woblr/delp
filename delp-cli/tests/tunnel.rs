@@ -295,7 +295,7 @@ fn does_not_wait_for_the_timeout_to_connect_anew() {
     let socket = program(near);
     let port = ask(&socket, b"one", LIMIT).expect("no answer");
 
-    // The serving end does not know the new address.
+    // The session goes on, or a new one begins if this takes too long.
     forget.store(true, Ordering::Relaxed);
     let same = ask(&socket, b"two", LIMIT).expect("no answer after a change of address");
     assert!(!forget.load(Ordering::Relaxed));

@@ -45,7 +45,6 @@ use super::{TransportError, TransportResult};
 pub struct FecReceiver<P: FeedbackPolicy> {
     decoder: Decoder<P>,
     channel: Channel,
-    encoder_addr: SocketAddr,
     /// Decoded symbols waiting to be consumed by the caller.
     ready: VecDeque<(SourceSymbolId, Bytes)>,
     messages: Reassembler,
@@ -85,8 +84,7 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
         Self {
             messages: reassembler(&decoder, Reassembler::DEFAULT_MAX_LEN),
             decoder,
-            channel: Channel::new(socket),
-            encoder_addr,
+            channel: Channel::new(socket, encoder_addr),
             ready: VecDeque::new(),
             rx_buf: vec![0u8; 65536],
             link: None,
@@ -147,7 +145,7 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
     /// Wait for and process one UDP datagram, or the next deadline.
     ///
     /// Recovered symbols end up in `ready`; feedback packets are sent back to
-    /// `encoder_addr`.
+    /// the encoder.
     async fn process_one(&mut self) -> TransportResult<()> {
         let deadline = self.deadline();
         let feedback = tokio::select! {
@@ -162,7 +160,7 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
         };
         for fb in feedback {
             // Best-effort: a lost feedback packet is superseded by the next.
-            let _ = self.channel.send_to(&fb, self.encoder_addr).await;
+            let _ = self.channel.send_to(&fb, self.channel.remote()).await;
         }
         Ok(())
     }
@@ -348,8 +346,10 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
     pub fn socket(&self) -> &Arc<UdpSocket> {
         &self.channel.socket
     }
+    /// Where feedback goes.  May change if the ends share a key: see
+    /// [`FecSender::remote`](super::FecSender::remote).
     pub fn encoder_addr(&self) -> SocketAddr {
-        self.encoder_addr
+        self.channel.remote()
     }
 
     /// How many decoded symbols are queued and waiting for the caller.
@@ -433,7 +433,7 @@ impl<P: FeedbackPolicy + Unpin> futures_core::Stream for FecReceiver<P> {
             };
             for fb in feedback {
                 // Best-effort: a lost feedback packet is superseded by the next.
-                let _ = this.channel.try_send_to(&fb, this.encoder_addr);
+                let _ = this.channel.try_send_to(&fb, this.channel.remote());
             }
         }
     }

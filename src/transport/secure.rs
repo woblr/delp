@@ -174,9 +174,9 @@ impl SessionKeys {
         out
     }
 
-    /// Returns what the other end sealed, unless the datagram is forged, damaged
-    /// or a repetition.
-    pub(super) fn open<'a>(&self, raw: &'a mut [u8]) -> Option<&'a [u8]> {
+    /// Returns what the other end sealed and its counter, unless the datagram is
+    /// forged, damaged or a repetition.
+    pub(super) fn open<'a>(&self, raw: &'a mut [u8]) -> Option<(&'a [u8], u64)> {
         let opened = self.try_open(raw);
         if opened.is_none() {
             self.rejected.fetch_add(1, Ordering::Relaxed);
@@ -184,7 +184,8 @@ impl SessionKeys {
         opened
     }
 
-    fn try_open<'a>(&self, raw: &'a mut [u8]) -> Option<&'a [u8]> {
+    /// Like [`Self::open`], but failure does not count as a rejected datagram.
+    pub(super) fn try_open<'a>(&self, raw: &'a mut [u8]) -> Option<(&'a [u8], u64)> {
         if raw.len() < OVERHEAD || !raw.starts_with(&DATA) {
             return None;
         }
@@ -199,7 +200,25 @@ impl SessionKeys {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(counter)
-            .then_some(body)
+            .then_some((&*body, counter))
+    }
+
+    /// How far the counter of a datagram is from the latest one seen here, `None`
+    /// if it is out of reach.  Tells at little cost which session a datagram may
+    /// belong to, but anybody can write any counter.
+    pub(super) fn distance(&self, raw: &[u8]) -> Option<u64> {
+        /// More than are lost while a peer moves to another network.
+        const MAX_AHEAD: u64 = 1 << 17;
+        let counter = raw.strip_prefix(&DATA)?.first_chunk()?;
+        let counter = u64::from_be_bytes(*counter);
+        let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let latest = seen.top * 64;
+        let most = if counter >= latest {
+            MAX_AHEAD
+        } else {
+            Seen::WORDS * 64
+        };
+        Some(counter.abs_diff(latest)).filter(|&d| d <= most)
     }
 
     pub(super) fn rejected(&self) -> u64 {
@@ -322,9 +341,28 @@ mod tests {
         assert!(pair().1.open(&mut sealed.clone()).is_none());
 
         // None of these attempts spoils the genuine one, which counts once.
-        assert_eq!(b.open(&mut sealed.clone()).unwrap(), plain);
+        assert_eq!(b.open(&mut sealed.clone()).unwrap(), (&plain[..], 0));
         assert!(b.open(&mut sealed.clone()).is_none());
         assert_eq!(b.rejected(), (sealed.len() * 9 + 1) as u64);
+    }
+
+    #[test]
+    fn distance_tells_sessions_apart() {
+        let (a, b) = pair();
+        for _ in 0..100_000 {
+            a.counter.fetch_add(1, Ordering::Relaxed);
+        }
+        let early = a.seal(b"early");
+        assert!(b.distance(&early).unwrap() >= 100_000);
+        b.open(&mut early.clone()).unwrap();
+        assert!(b.distance(&a.seal(b"next")).unwrap() < 100);
+        // A session that has only just begun, and one far ahead.
+        assert_eq!(b.distance(&pair().0.seal(b"other")), None);
+        a.counter.fetch_add(1 << 20, Ordering::Relaxed);
+        assert_eq!(b.distance(&a.seal(b"far")), None);
+        for bad in [&b""[..], &DATA, &HELLO, &early[..11]] {
+            assert_eq!(b.distance(bad), None);
+        }
     }
 
     /// Compares with a set of everything seen.

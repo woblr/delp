@@ -65,8 +65,7 @@ where
 {
     encoder: Encoder<W, C, F>,
     channel: Channel,
-    remote: SocketAddr,
-    /// Stable receiver ID derived from the remote address.
+    /// Stable receiver ID derived from the remote address at the beginning.
     receiver_id: ReceiverId,
     /// Temporary receive buffer — reused across `recv_feedback` calls.
     rx_buf: Vec<u8>,
@@ -226,12 +225,11 @@ where
     /// of the decoder.
     pub fn new(encoder: Encoder<W, C, F>, socket: Arc<UdpSocket>, remote: SocketAddr) -> Self {
         let receiver_id = addr_to_receiver_id(remote);
-        let channel = Channel::new(socket);
+        let channel = Channel::new(socket, remote);
         Self {
             encoder,
             path: Path::new(channel.contact.clone()),
             channel,
-            remote,
             receiver_id,
             rx_buf: vec![0u8; 65536],
             link: None,
@@ -314,7 +312,7 @@ where
             if id.is_none() {
                 self.pause().await?;
             }
-            let len = self.channel.send_to(&raw, self.remote).await?;
+            let len = self.channel.send_to(&raw, self.remote()).await?;
             self.path.on_send(id, len);
         }
         Ok(())
@@ -436,7 +434,7 @@ where
         match self.encoder.generate_coded()? {
             None => Ok(false),
             Some(EncoderOutput::Coded(raw) | EncoderOutput::Source(raw)) => {
-                let len = self.channel.send_to(&raw, self.remote).await?;
+                let len = self.channel.send_to(&raw, self.remote()).await?;
                 self.path.on_send(None, len);
                 Ok(true)
             }
@@ -468,7 +466,7 @@ where
             for pkt in self.encoder.generate_repair()? {
                 let (EncoderOutput::Coded(raw) | EncoderOutput::Source(raw)) = pkt;
                 self.pause().await?;
-                let len = self.channel.send_to(&raw, self.remote).await?;
+                let len = self.channel.send_to(&raw, self.remote()).await?;
                 self.path.on_send(None, len);
             }
         }
@@ -528,7 +526,7 @@ where
                 }
             }
             if let Some(raw) = &flush.packet {
-                if let Poll::Ready(res) = self.channel.poll_send_to(cx, raw, self.remote) {
+                if let Poll::Ready(res) = self.channel.poll_send_to(cx, raw, self.remote()) {
                     let len = res?;
                     flush.packet = None;
                     self.path.on_send(None, len);
@@ -627,7 +625,8 @@ where
             return false;
         };
         if demux::is_feedback(raw) {
-            ingest_feedback(&mut self.encoder, &mut self.path, raw, src)
+            let from = receiver_at(src, &self.channel, self.receiver_id);
+            ingest_feedback(&mut self.encoder, &mut self.path, raw, from)
         } else {
             // Data for the receiver half, if there is one.
             if let Some(link) = &self.link {
@@ -638,7 +637,8 @@ where
     }
 
     fn ingest(&mut self, raw: &[u8], src: SocketAddr) -> bool {
-        ingest_feedback(&mut self.encoder, &mut self.path, raw, src)
+        let from = receiver_at(src, &self.channel, self.receiver_id);
+        ingest_feedback(&mut self.encoder, &mut self.path, raw, from)
     }
 
     // ── Accessors ─────────────────────────────────────────────────────────
@@ -652,8 +652,13 @@ where
     pub fn socket(&self) -> &Arc<UdpSocket> {
         &self.channel.socket
     }
+    /// The address of the other end.
+    ///
+    /// If the ends share a key, it changes when the other end's does, for example
+    /// because a NAT has forgotten it or it has moved to another network: the
+    /// session goes on with wherever the latest genuine datagram came from.
     pub fn remote(&self) -> SocketAddr {
-        self.remote
+        self.channel.remote()
     }
     pub fn receiver_id(&self) -> ReceiverId {
         self.receiver_id
@@ -764,7 +769,10 @@ where
         while !self.pending.is_empty() {
             ready!(self.inner.poll_pause(cx))?;
             let (id, raw) = &self.pending[0];
-            let len = ready!(self.inner.channel.poll_send_to(cx, raw, self.inner.remote))?;
+            let len = ready!(self
+                .inner
+                .channel
+                .poll_send_to(cx, raw, self.inner.remote()))?;
             self.inner.path.on_send(*id, len);
             self.pending.pop_front();
         }
@@ -843,7 +851,7 @@ fn ingest_feedback<W, C, F>(
     encoder: &mut Encoder<W, C, F>,
     path: &mut Path,
     raw: &[u8],
-    src: SocketAddr,
+    from: ReceiverId,
 ) -> bool
 where
     W: WindowPolicy,
@@ -852,11 +860,21 @@ where
 {
     match FeedbackPacket::parse(raw) {
         Ok(fp) => {
-            encoder.handle_feedback(addr_to_receiver_id(src), &fp);
+            encoder.handle_feedback(from, &fp);
             path.on_feedback(&fp, encoder.window_size());
             true
         }
         Err(_) => false,
+    }
+}
+
+/// Who sent feedback from `src`.  With a key, only the one receiver of the session
+/// can have, whatever its address is by now.
+fn receiver_at(src: SocketAddr, channel: &Channel, only: ReceiverId) -> ReceiverId {
+    if channel.is_sealed() {
+        only
+    } else {
+        addr_to_receiver_id(src)
     }
 }
 

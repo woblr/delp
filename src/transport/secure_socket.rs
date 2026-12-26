@@ -24,7 +24,6 @@ use super::TransportResult;
 /// same properties.  The two do not work with each other.
 pub struct SecureSocket {
     channel: Channel,
-    remote: SocketAddr,
     /// What arrived during the handshake.
     early: VecDeque<Datagram>,
     /// Not the caller's, which may be too short for a late handshake packet.
@@ -50,7 +49,7 @@ impl SecureSocket {
         let envelope = Envelope::Sealed(SharedKey::new(key));
         let established =
             handshake::shake_hands(socket, remote, &no_parameters()?, limit, envelope).await?;
-        Ok(Self::new(established.channel, remote, established.early))
+        Ok(Self::new(established.channel, established.early))
     }
 
     /// Wait for the first peer that calls [`Self::connect`] with the same key, for
@@ -61,22 +60,22 @@ impl SecureSocket {
         limit: Duration,
     ) -> TransportResult<Self> {
         let key = SharedKey::new(key);
-        let (established, remote) =
-            handshake::accept(socket, &no_parameters()?, limit, key).await?;
-        Ok(Self::new(established.channel, remote, established.early))
+        let (established, _) = handshake::accept(socket, &no_parameters()?, limit, key).await?;
+        Ok(Self::new(established.channel, established.early))
     }
 
-    fn new(channel: Channel, remote: SocketAddr, early: Vec<Datagram>) -> Self {
+    fn new(channel: Channel, early: Vec<Datagram>) -> Self {
         Self {
             channel,
-            remote,
             early: early.into(),
             rx_buf: vec![0; 65536],
         }
     }
 
+    /// The address of the peer.  Follows it if it changes: it is where the latest
+    /// genuine datagram came from that [`Self::recv`] has read.
     pub fn remote(&self) -> SocketAddr {
-        self.remote
+        self.channel.remote()
     }
 
     /// Datagrams dropped so far because they were forged, damaged or repeated.
@@ -87,7 +86,7 @@ impl SecureSocket {
     /// What the system cannot send at the moment, for example because the network is
     /// down, is lost without an error: see [`is_temporary`](super::is_temporary).
     pub async fn send(&self, datagram: &[u8]) -> Result<()> {
-        self.channel.send_to(datagram, self.remote).await?;
+        self.channel.send_to(datagram, self.remote()).await?;
         Ok(())
     }
 
@@ -122,9 +121,6 @@ impl SecureSocket {
 
     /// Decrypt the first `n` bytes of `rx_buf`.
     fn open(&mut self, n: usize, from: SocketAddr) -> Option<&[u8]> {
-        if from != self.remote {
-            return None;
-        }
         self.channel.open(&mut self.rx_buf[..n], from)
     }
 }

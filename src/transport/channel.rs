@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
 use tokio::io::ReadBuf;
@@ -23,6 +23,8 @@ use super::secure::SessionKeys;
 pub(super) struct Channel {
     pub(super) socket: Arc<UdpSocket>,
     /// Shared by all clones.
+    remote: Arc<Mutex<Remote>>,
+    /// Shared by all clones.
     pub(super) contact: Contact,
     outcomes: Arc<Outcomes>,
     /// Present if the session began with a handshake.
@@ -36,10 +38,21 @@ pub(super) struct Channel {
     pub(super) listener: Option<super::listener::Alive>,
 }
 
+/// Where the other end is.
+struct Remote {
+    addr: SocketAddr,
+    /// The counter of the latest datagram, which came from there.
+    as_of: Option<u64>,
+}
+
 impl Channel {
-    pub(super) fn new(socket: Arc<UdpSocket>) -> Self {
+    pub(super) fn new(socket: Arc<UdpSocket>, remote: SocketAddr) -> Self {
         Self {
             socket,
+            remote: Arc::new(Mutex::new(Remote {
+                addr: remote,
+                as_of: None,
+            })),
             contact: Contact::new(),
             outcomes: Arc::default(),
             greeting: None,
@@ -48,6 +61,24 @@ impl Channel {
             #[cfg(feature = "secure")]
             listener: None,
         }
+    }
+
+    /// The address of the other end.  If the ends share a key, this follows it:
+    /// a NAT on the way may forget it, or it may move to another network.
+    pub(super) fn remote(&self) -> SocketAddr {
+        self.lock_remote().addr
+    }
+
+    fn lock_remote(&self) -> std::sync::MutexGuard<'_, Remote> {
+        self.remote.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether only what the other end sealed is let through, wherever it is.
+    pub(super) fn is_sealed(&self) -> bool {
+        #[cfg(feature = "secure")]
+        return self.keys.is_some();
+        #[cfg(not(feature = "secure"))]
+        false
     }
 
     fn has_listener(&self) -> bool {
@@ -149,18 +180,46 @@ impl Channel {
     /// for the session in it.
     pub(super) fn open<'a>(&self, raw: &'a mut [u8], src: SocketAddr) -> Option<&'a [u8]> {
         if let Some(greeting) = &self.greeting {
-            if greeting.answer(raw, src, &self.socket) {
+            if greeting.answer(raw, src, self.remote(), &self.socket) {
                 return None;
             }
         }
         #[cfg(feature = "secure")]
         if let Some(keys) = &self.keys {
-            let packet = keys.open(raw)?;
-            self.contact.on_heard(is_feedback(packet));
+            let (packet, counter) = keys.open(raw)?;
+            self.on_genuine(packet, counter, src);
             return Some(packet);
         }
         self.contact.on_heard(is_feedback(raw));
         Some(raw)
+    }
+
+    /// Like [`Self::open`] for a datagram that may well belong to another session.
+    #[cfg(feature = "secure")]
+    pub(super) fn try_open<'a>(&self, raw: &'a mut [u8], src: SocketAddr) -> Option<&'a [u8]> {
+        let (packet, counter) = self.keys.as_ref()?.try_open(raw)?;
+        self.on_genuine(packet, counter, src);
+        Some(packet)
+    }
+
+    /// See [`SessionKeys::distance`].
+    #[cfg(feature = "secure")]
+    pub(super) fn distance(&self, raw: &[u8]) -> Option<u64> {
+        self.keys.as_ref()?.distance(raw)
+    }
+
+    /// The other end sealed `packet`, which came from `src`.
+    #[cfg(feature = "secure")]
+    fn on_genuine(&self, packet: &[u8], counter: u64, src: SocketAddr) {
+        self.contact.on_heard(is_feedback(packet));
+        let mut remote = self.lock_remote();
+        // Not one that was overtaken on its way from where the other end was before.
+        if Some(counter) > remote.as_of {
+            *remote = Remote {
+                addr: src,
+                as_of: Some(counter),
+            };
+        }
     }
 
     /// Datagrams dropped because they were not sealed by the other end.
@@ -183,8 +242,8 @@ mod tests {
     #[tokio::test]
     async fn what_cannot_be_sent_is_lost_unless_nothing_ever_was() {
         let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
-        let channel = Channel::new(Arc::clone(&socket));
         let forbidden = FORBIDDEN.parse().unwrap();
+        let channel = Channel::new(Arc::clone(&socket), forbidden);
         let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let fine = other.local_addr().unwrap();
 
@@ -204,6 +263,26 @@ mod tests {
         for expected in [&b"two"[..], b"five"] {
             let n = other.recv(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], expected);
+        }
+    }
+
+    #[cfg(feature = "secure")]
+    #[tokio::test]
+    async fn only_newer_datagrams_change_the_address() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let [first, second, third] = [1, 2, 3].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        let channel = Channel::new(socket, first);
+        let half = channel.clone();
+        // Already that of the first datagram counts.
+        for (counter, from, now) in [
+            (0, second, second),
+            (5, third, third),
+            (3, second, third),
+            (6, third, third),
+            (7, first, first),
+        ] {
+            channel.on_genuine(b"packet", counter, from);
+            assert_eq!(half.remote(), now, "{counter}");
         }
     }
 
@@ -233,7 +312,7 @@ mod tests {
             .unwrap();
         assert!(is_unreachable(&plain.recv(&mut [0; 10]).unwrap_err()));
 
-        let channel = Channel::new(Arc::clone(&socket));
+        let channel = Channel::new(Arc::clone(&socket), addr);
         let mut buf = [0; 10];
         refuse().await;
         let e = channel.try_recv_from(&mut buf).unwrap_err();
