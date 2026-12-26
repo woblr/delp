@@ -9,7 +9,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 3. **AVX-512, and faster code for other architectures.** The GFNI kernel uses 32-byte vectors; 64-byte ones need Rust 1.89 for the target feature. On aarch64 GF(2⁴) still goes through fewer than 48 symbols one by one. 32-bit ARM, RISC-V and others look up every byte in tables: the faster portable code reads 64 bits at any address, which some of them cannot do in one step, and was not measured there. CI has no guaranteed GFNI: some of its x86-64 runners have it and some do not, and the kernel is only tested on those that do.
 4. **JavaScript in real browsers.** `delp-js` is only tested in Node.js, over a simulated link. Missing are a run in browsers over WebRTC or WebTransport, where timers are coarser than pacing would like, and a package on npm. Rust's own tests do not run on WebAssembly either; a test compares the SIMD code with the portable one instead.
 5. **More for `delp tunnel`.** A serving end decrypts the datagrams of all other ends in one task, which has not been measured with many busy ones. With 10 datagrams per second, filling gaps between them made no clear difference, and each takes about 3.7 packets. Real VPNs, games and links are untested.
-6. **Two links in `delp tunnel`, and in real networks.** Sessions can use two links (below), but `delp tunnel` has no options for it, and only emulated links were tried. A link that fails in one direction only is recognised by its losses alone, and repair packets go on taking it after 200 ms; the answers to the signs of life would tell. Pacing measures two links as if they were one. A slower link is used as much as its losses allow, whatever the delay costs; copying only the packets that matter most was not tried.
+6. **Two links in real networks.** Sessions and `delp tunnel` can use two links (below), but only emulated ones were tried. A link that fails in one direction only is recognised by its losses alone, and repair packets go on taking it after 200 ms; the answers to the signs of life would tell. After an outage, `--max-overhead` also slows down the repair of what it cost: with 2 instead of 0.5, the p99 latency went from 601 to 376 ms where the links failed in turn (one run). Pacing measures two links as if they were one. A slower link is used as much as its losses allow, whatever the delay costs; copying only the packets that matter most was not tried. If a session of the tunnel began over the second link, that one's socket is not opened anew when its address changes. On macOS and Windows a link has to be given by its address, not by the name of its interface.
 
 ## Done
 
@@ -343,6 +343,18 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | 10 %, 10 ms; second link 2 %, 60 ms delay | 2.2 %, 16 %, 341 ms | 2.3 %, 16 %, 367 ms |
 
   So it is better for outages and a bit worse for bursts of 50 ms. The rows with long bursts have few of them, so they are rough.
+- Two links in `delp tunnel` (`--second-link`, `--second-peer`, `--duplicate`), and `DelpSession::second_link`, which adds or replaces a second link while a session is running. A session also begins over the second link if the first does not answer within half a second. Real tunnels over two emulated links with a 25 ms one-way delay, 200 datagrams of 200 bytes per second one way, 40 s for each run, all three at the same time; datagrams later than 100 ms, and packets there and bytes both ways per datagram, headers included. None were lost for good:
+
+  | Losses | One link | Two links | `--duplicate` |
+  |---|---|---|---|
+  | None (2 runs) | 0.1–0.2 %, 1.0, 281 | 0.2–0.5 %, 1.0, 289 | 0.2–0.5 %, 2.0, 566 |
+  | Each link down for 1 s in 5, in turn (2 runs) | 20 %, 1.3, 452 | 5.4–5.7 %, 1.1, 333 | 0.1–0.3 %, 1.6, 457 |
+  | 10 % on each, for 500 ms at a time (4 runs) | 5.2–9.8 %, 1.1, 333 | 2.8–5.6 %, 1.1, 318 | 0.4–2.7 %, 1.9, 551 |
+  | 5 % on each in each direction by itself, for 500 ms at a time (4 runs) | 1.2–7.9 %, 1.0, 324 | 0.4–3.0 %, 1.0, 298 | 0.3–1.8 %, 1.8, 523 |
+  | 10 % on each, for 10 ms at a time (3 runs) | 3.7–4.6 %, 1.3, 377 | 2.9–3.9 %, 1.3, 385 | 0.2–0.8 %, 2.0, 581 |
+  | First link 30 %, for 10 ms at a time, second 1 % (2 runs) | 22–28 %, 1.5, 525 | 1.2–2.2 %, 1.1, 312 | 0.2–0.5 %, 2.0, 561 |
+
+  While neither link worked, everything took the first one only. If the second came back first, a new session could begin before the old one got an answer, and what was sent meanwhile was gone: in 3 of 8 runs with outages of 2.1 to 2.6 s. Now everything takes both then, and the old session goes on if it gets an answer at the same time: none of 8, and the first answer came 20 to 80 ms after the link was back (270 ms once) instead of 70 to 410 ms. The machine was busy with other programs.
 
 ## Tried or considered, not worth it for now
 

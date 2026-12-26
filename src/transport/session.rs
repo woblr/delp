@@ -32,9 +32,9 @@ use crate::policy::{CongestionControl, FecRateController, FeedbackPolicy, Window
 use super::channel::Channel;
 use super::demux::{self, Link};
 use super::handshake::{shake_hands, Envelope, Established};
-#[cfg(feature = "secure")]
-use super::Listener;
 use super::{FecReceiver, FecSender, TransportResult};
+#[cfg(feature = "secure")]
+use super::{Listener, SecondLink};
 
 // ── DelpSession ───────────────────────────────────────────────────────────
 
@@ -137,9 +137,27 @@ where
     /// [`key`](SessionBuilder::key), if the other end is a version that does not know
     /// second links, or if the session comes from a [`Listener`]; and with
     /// [`AlreadyExists`](std::io::ErrorKind::AlreadyExists) if there is one already.
-    /// Call it before [`Self::split`], within a Tokio runtime.
+    /// Call it before [`Self::split`], within a Tokio runtime; [`Self::second_link`]
+    /// is for links that come and go later.
     #[cfg(feature = "secure")]
     pub fn add_link(&mut self, socket: UdpSocket, remote: SocketAddr) -> TransportResult<()> {
+        use std::io::{Error, ErrorKind};
+        let link = self.second_link()?;
+        if self.channel.routes().has_second_socket() {
+            let why = "there is a second link already";
+            return Err(Error::new(ErrorKind::AlreadyExists, why).into());
+        }
+        link.open(socket, remote);
+        Ok(())
+    }
+
+    /// For adding a second link once the session is split, and for replacing it, for
+    /// example when its interface has got another address.  Does nothing by itself.
+    ///
+    /// See [`Self::add_link`], also for when it fails with
+    /// [`Unsupported`](std::io::ErrorKind::Unsupported).
+    #[cfg(feature = "secure")]
+    pub fn second_link(&self) -> TransportResult<SecondLink> {
         use std::io::{Error, ErrorKind};
         let refuse = |kind, why: &str| Err(Error::new(kind, why).into());
         if !self.channel.is_sealed() {
@@ -154,16 +172,7 @@ where
             let why = "the end that connects has to add the second link";
             return refuse(ErrorKind::Unsupported, why);
         };
-        let socket = Arc::new(socket);
-        {
-            let mut routes = self.channel.routes();
-            if routes.has_second_socket() {
-                return refuse(ErrorKind::AlreadyExists, "there is a second link already");
-            }
-            routes.add(Arc::clone(&socket), remote);
-        }
-        tokio::spawn(super::second_link::run(self.channel.clone(), socket, inlet));
-        Ok(())
+        Ok(SecondLink::new(self.channel.clone(), inlet))
     }
 
     /// Whether there are two links at the moment that both work.
@@ -438,8 +447,21 @@ impl SessionBuilder {
     ) -> TransportResult<
         DelpSession<AnyAckPolicy, NoCongestionControl, HybridFecRate, LossAwareFeedbackPolicy>,
     > {
-        let (enc_cfg, _) = self.configs(128, 32)?;
         let socket = UdpSocket::bind(bind_addr).await?;
+        self.connect_from(socket, remote, limit).await
+    }
+
+    /// Like [`connect`](Self::connect), but with a socket that is there already, for
+    /// example as it has to be tied to an interface.
+    pub async fn connect_from(
+        self,
+        socket: UdpSocket,
+        remote: SocketAddr,
+        limit: Duration,
+    ) -> TransportResult<
+        DelpSession<AnyAckPolicy, NoCongestionControl, HybridFecRate, LossAwareFeedbackPolicy>,
+    > {
+        let (enc_cfg, _) = self.configs(128, 32)?;
         let established =
             shake_hands(socket, remote, &enc_cfg, limit, self.envelope.clone()).await?;
         self.establish(enc_cfg, established, demux::pair(), remote)

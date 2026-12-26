@@ -254,6 +254,15 @@ enum TunnelCmd {
         /// Address of the end that runs `delp tunnel serve`.
         #[arg(long)]
         peer: SocketAddr,
+        /// Use a second link, too, and go on without a pause when either fails: the
+        /// IP address of the network interface that it begins at, or on Linux its
+        /// name, which also works after its address has changed.  The system chooses
+        /// the first link.
+        #[arg(long, value_name = "ADDR|INTERFACE")]
+        second_link: Option<tunnel::Origin>,
+        /// Address of the serving end over the second link (default: the same).
+        #[arg(long, value_name = "ADDR")]
+        second_peer: Option<SocketAddr>,
         #[command(flatten)]
         options: TunnelOptions,
     },
@@ -298,6 +307,11 @@ struct TunnelOptions {
     /// less.
     #[arg(long)]
     no_sharing: bool,
+    /// Send everything over both links if there are two, instead of over the one
+    /// that works better.  Loses the least, for twice the packets.  Concerns what
+    /// this end sends.
+    #[arg(long)]
+    duplicate: bool,
     /// Connect anew after this many seconds without a sign of the other end.
     #[arg(long, default_value = "10")]
     timeout_secs: u64,
@@ -313,6 +327,7 @@ impl TunnelOptions {
             max_overhead: self.max_overhead,
             gap_kbps: self.gap_kbps,
             sharing: !self.no_sharing,
+            duplicate: self.duplicate,
             silence: Duration::from_secs(self.timeout_secs),
         })
     }
@@ -398,8 +413,20 @@ async fn main() -> anyhow::Result<()> {
                 TunnelCmd::Connect {
                     listen,
                     peer,
+                    second_link,
+                    second_peer,
                     options,
-                } => options.with(tunnel::Role::Connect { listen, peer })?,
+                } => {
+                    let two = second_link.is_some() || second_peer.is_some();
+                    options.with(tunnel::Role::Connect {
+                        listen,
+                        first: tunnel::Path { from: None, peer },
+                        second: two.then(|| tunnel::Path {
+                            from: second_link,
+                            peer: second_peer.unwrap_or(peer),
+                        }),
+                    })?
+                }
                 TunnelCmd::Serve {
                     bind,
                     forward,

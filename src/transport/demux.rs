@@ -60,6 +60,7 @@ impl Link {
 
 /// Where a listener puts the datagrams of one session.
 #[cfg(feature = "secure")]
+#[derive(Clone)]
 pub(super) struct Inlet {
     sender: mpsc::Sender<Datagram>,
     receiver: mpsc::Sender<Datagram>,

@@ -50,6 +50,18 @@ pub fn tunnel(args: &[&str], addrs: [(&str, SocketAddr); 2], key: &str) -> Tunne
     Tunnel(spawn(command.stdout(Stdio::null())))
 }
 
+/// An end that connects over two links.
+pub fn connect_two(
+    listen: SocketAddr,
+    links: [SocketAddr; 2],
+    extra: &[&str],
+    key: &str,
+) -> Tunnel {
+    let second = links[1].to_string();
+    let args = [&["connect", "--second-peer", &second][..], extra].concat();
+    tunnel(&args, [("--listen", listen), ("--peer", links[0])], key)
+}
+
 pub fn connect(listen: SocketAddr, peer: SocketAddr, key: &str) -> Tunnel {
     tunnel(&["connect"], [("--listen", listen), ("--peer", peer)], key)
 }
@@ -90,7 +102,7 @@ pub fn lossy_link(dest: SocketAddr, percent: u64) -> SocketAddr {
 /// Packets that a link was given.
 #[derive(Default)]
 pub struct Count {
-    /// On their way to the destination.
+    /// On their way to the destination, also those that are lost.
     pub there: AtomicU32,
     pub back: AtomicU32,
 }
@@ -136,6 +148,58 @@ pub fn counting_link(dest: SocketAddr, percent: u64) -> (SocketAddr, Arc<Count>)
         }
     });
     (addr, count)
+}
+
+/// A link to `dest` with a one-way delay of 10 ms that works while the flag is set.
+/// Like a NAT, it has a socket of its own for each address that sends to it, so that
+/// sessions that one end begins over the same link do not get in each other's way.
+pub fn switched_link(dest: SocketAddr, up: bool) -> (SocketAddr, Arc<AtomicBool>, Arc<Count>) {
+    let up = Arc::new(AtomicBool::new(up));
+    let count = Arc::new(Count::default());
+    let inside = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let addr = inside.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel::<(Instant, Arc<UdpSocket>, SocketAddr, Vec<u8>)>();
+    std::thread::spawn(move || {
+        for (at, socket, to, raw) in rx {
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            let _ = socket.send_to(&raw, to);
+        }
+    });
+    let (works, counter) = (up.clone(), count.clone());
+    let pass = move |raw: &[u8], socket: &Arc<UdpSocket>, to: SocketAddr| {
+        let there = to == dest;
+        let count = if there { &counter.there } else { &counter.back };
+        count.fetch_add(1, Ordering::Relaxed);
+        if works.load(Ordering::Relaxed) {
+            let at = Instant::now() + Duration::from_millis(10);
+            let _ = tx.send((at, socket.clone(), to, raw.to_vec()));
+        }
+    };
+    std::thread::spawn(move || {
+        let mut buf = [0; 65_536];
+        let mut outside = HashMap::new();
+        loop {
+            let Ok((n, from)) = inside.recv_from(&mut buf) else {
+                continue;
+            };
+            let socket = outside.entry(from).or_insert_with(|| {
+                let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+                let (back, inside, pass) = (socket.clone(), inside.clone(), pass.clone());
+                std::thread::spawn(move || {
+                    let mut buf = [0; 65_536];
+                    loop {
+                        // Fails on some systems if nobody listens at `dest`.
+                        if let Ok((n, _)) = back.recv_from(&mut buf) {
+                            pass(&buf[..n], &inside, from);
+                        }
+                    }
+                });
+                socket
+            });
+            pass(&buf[..n], socket, dest);
+        }
+    });
+    (addr, up, count)
 }
 
 /// A link to `dest` through a NAT, with a socket of its own for each address that

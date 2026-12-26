@@ -49,6 +49,8 @@ pub use listener::Listener;
 pub use outage::is_temporary;
 pub use receiver::FecReceiver;
 #[cfg(feature = "secure")]
+pub use second_link::SecondLink;
+#[cfg(feature = "secure")]
 pub use secure_socket::{random_key, SecureSocket};
 pub use sender::{FecSender, SinkSender};
 pub use session::DelpSession;
