@@ -55,6 +55,16 @@ function choice(name, value, choices) {
   return choices[value];
 }
 
+function bytesOf(data) {
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  if (data instanceof ArrayBuffer) {
+    return new Uint8Array(data);
+  }
+  throw new TypeError("data must be an ArrayBuffer or a view of one");
+}
+
 export async function load(source) {
   const { exports: wasm } = await instantiate(source);
 
@@ -87,24 +97,38 @@ export async function load(source) {
     }
   }
 
-  /** Copy `data` in.  Returns its address and length. */
-  function give(data) {
-    let bytes;
-    if (ArrayBuffer.isView(data)) {
-      bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-    } else if (data instanceof ArrayBuffer) {
-      bytes = new Uint8Array(data);
-    } else {
-      throw new TypeError("data must be an ArrayBuffer or a view of one");
-    }
-    if (bytes.length > capacity) {
-      const larger = Math.max(bytes.length, 2 * capacity, 2048);
+  /** Make room for `len` bytes at `input`. */
+  function reserve(len) {
+    if (len > capacity) {
+      const larger = Math.max(len, 2 * capacity, 2048);
       const at = alloc(larger);
       wasm.delp_dealloc(input, capacity);
       [input, capacity] = [at, larger];
     }
+  }
+
+  /** Copy `data` in.  Returns its address and length. */
+  function give(data) {
+    const bytes = bytesOf(data);
+    reserve(bytes.length);
     new Uint8Array(wasm.memory.buffer).set(bytes, input);
     return [input, bytes.length];
+  }
+
+  /** Copy several in, behind a list of their addresses and lengths.  Returns the
+   * address of the list and the length of it. */
+  function giveAll(list) {
+    const all = Array.from(list, bytesOf);
+    let at = 8 * all.length;
+    reserve(all.reduce((sum, bytes) => sum + bytes.length, at));
+    const [memory, entries] = [new Uint8Array(wasm.memory.buffer), view()];
+    all.forEach((bytes, i) => {
+      entries.setUint32(input + 8 * i, input + at, true);
+      entries.setUint32(input + 8 * i + 4, bytes.length, true);
+      memory.set(bytes, input + at);
+      at += bytes.length;
+    });
+    return [input, all.length];
   }
 
   /** Copy out the data that a `poll` function has left at OUT. */
@@ -189,6 +213,10 @@ export async function load(source) {
 
     sendMessage(data) {
       check(wasm.delp_encoder_send_message(this.#handle.at, ...give(data)));
+    }
+
+    sendMessages(messages) {
+      check(wasm.delp_encoder_send_messages(this.#handle.at, ...giveAll(messages)));
     }
 
     sendSymbol(data) {

@@ -238,6 +238,36 @@ test("unordered messages do not wait for a lost one", () => {
   encoder.free();
 });
 
+test("several messages share symbols", () => {
+  const { Encoder, Decoder } = simd;
+  const random = generator(5);
+  // The second list needs more memory for its arguments than the first.
+  for (const lengths of [[], [10, 0, 82, 1, 250, 98, 5, 6], Array(3000).fill(8)]) {
+    const messages = lengths.map((length) => bytes(random, length));
+    const encoder = new Encoder({ symbolSize: 100, window: 300, fec: [0, 1] });
+    const decoder = new Decoder({ symbolSize: 100 });
+    encoder.sendMessages(messages.values());
+    const packets = [...drain(() => encoder.pollPacket(0))];
+    assert.equal(packets.length, { 0: 0, 8: 7, 3000: 300 }[lengths.length]);
+    for (const packet of packets) {
+      decoder.receive(packet, 0);
+    }
+    assert.deepEqual([...drain(() => decoder.pollMessage())], messages);
+    encoder.free();
+    decoder.free();
+  }
+  const encoder = new Encoder({ symbolSize: 100, window: 1, fec: [0, 1] });
+  const [one, long] = [new Uint8Array(1), new Uint8Array(98)];
+  assert.throws(() => encoder.sendMessages([one, long]), code("SIZE"));
+  assert.throws(() => encoder.sendMessages([one, "text"]), TypeError);
+  assert.throws(() => encoder.sendMessages(one), TypeError);
+  assert.equal(encoder.unacknowledged, 0);
+  encoder.sendMessages([one, one]);
+  assert.throws(() => encoder.sendMessages([one]), code("WINDOW_FULL"));
+  assert.equal(encoder.unacknowledged, 1);
+  encoder.free();
+});
+
 test("trimmed packets are as long as their messages", () => {
   const { Encoder, Decoder } = simd;
   const lengths = [1, 700, 40];

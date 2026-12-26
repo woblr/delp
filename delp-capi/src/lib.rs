@@ -145,6 +145,13 @@ pub unsafe extern "C" fn delp_config_init(config: *mut delp_config) {
     }
 }
 
+#[repr(C)]
+#[allow(non_camel_case_types)]
+pub struct delp_message {
+    pub data: *const c_void,
+    pub len: usize,
+}
+
 // ── Encoder ───────────────────────────────────────────────────────────────
 
 enum Fec {
@@ -364,7 +371,19 @@ impl delp_encoder {
         let size = self.codec.config().symbol_size();
         let symbols = message::split(data, size).map_err(|_| SIZE)?;
         let needed = data.len().div_ceil(size - message::OVERHEAD).max(1);
-        // Take all of it or nothing.
+        self.send_all(needed, symbols)
+    }
+
+    fn send_messages(&mut self, messages: &[&[u8]]) -> Outcome {
+        let size = self.codec.config().symbol_size();
+        let symbols: Vec<_> = message::split_all(messages, size)
+            .map_err(|_| SIZE)?
+            .collect();
+        self.send_all(symbols.len(), symbols)
+    }
+
+    /// Take all of the `needed` symbols or none.
+    fn send_all(&mut self, needed: usize, symbols: impl IntoIterator<Item = Bytes>) -> Outcome {
         if needed > self.codec.window_capacity() {
             return Err(SIZE);
         }
@@ -409,6 +428,30 @@ pub unsafe extern "C" fn delp_encoder_send_message(
         // SAFETY: the caller passes NULL or valid pointers.
         let encoder = unsafe { encoder.as_mut() }.ok_or(INVALID_ARGUMENT)?;
         encoder.send_message(unsafe { slice(data, len) }?)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn delp_encoder_send_messages(
+    encoder: *mut delp_encoder,
+    messages: *const delp_message,
+    count: usize,
+) -> c_int {
+    guard(|| {
+        // SAFETY: the caller passes NULL or valid pointers.
+        let encoder = unsafe { encoder.as_mut() }.ok_or(INVALID_ARGUMENT)?;
+        let messages = match (messages.is_null(), count) {
+            (_, 0) => &[],
+            (true, _) => return Err(INVALID_ARGUMENT),
+            // SAFETY: as above, for `count` of them.
+            (false, _) => unsafe { std::slice::from_raw_parts(messages, count) },
+        };
+        let messages = messages
+            .iter()
+            // SAFETY: as above.
+            .map(|message| unsafe { slice(message.data, message.len) })
+            .collect::<Result<Vec<_>, _>>()?;
+        encoder.send_messages(&messages)
     })
 }
 
