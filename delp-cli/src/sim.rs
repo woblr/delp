@@ -556,6 +556,38 @@ mod tests {
         assert!(h.residual_loss() < 0.001);
     }
 
+    /// Packets that overtake each other are not lost: no repair for them, and no
+    /// flood of feedback.  Real losses are still repaired.
+    #[test]
+    fn reordering_is_not_mistaken_for_loss() {
+        let run = |loss, jitter_us| {
+            let sc = Scenario {
+                symbols: 10_000,
+                window: 128,
+                loss,
+                burst: 1.5,
+                jitter_us,
+                rate: Rate::Hybrid(1.25),
+                feedback_every: 32,
+                feedback_busy: Some(4),
+                ..scenario()
+            };
+            simulate_many(&sc, MatrixStrategy::Vandermonde, 3).unwrap()
+        };
+        for jitter_us in [2_000, 20_000] {
+            let r = run(0.0, jitter_us);
+            assert!(r.overhead() < 0.035, "{} overhead", r.overhead());
+            assert!(r.feedback_sent * 15 < r.source_sent);
+            assert_eq!(r.undelivered, 0);
+        }
+        let r = run(0.005, 10_000);
+        assert!(r.overhead() < 0.07, "{} overhead", r.overhead());
+        assert_eq!(r.undelivered, 0);
+        // Repair does not wait for longer than the jitter.
+        let steady = run(0.005, 0);
+        assert!(r.latency_ms(0.99) <= steady.latency_ms(0.99) + 10.0);
+    }
+
     /// A player with a fixed delay cares about symbols that come in time, not
     /// about recovering every one of them.
     #[test]
