@@ -16,9 +16,14 @@
 //! and its answers find their way back.  An empty message only shows that the
 //! sender is still there.  Datagrams that wait to be sent at the same time share
 //! a packet if they fit.
+//!
+//! The connecting end may have two links to the serving end, for example Wi-Fi and
+//! a mobile network.  It takes care of both; the other end learns of them by itself.
 
 use std::collections::HashMap;
+use std::future::{pending, Future};
 use std::hash::Hash;
+use std::io;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,11 +38,12 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout, Instant};
 
 use delp::config::BackpressureMode;
+use delp::links::Spread;
 use delp::policy::defaults::{HybridFecRate, LossAwareFeedbackPolicy};
 use delp::policy::{AnyAckPolicy, NoCongestionControl};
 use delp::transport::session::SessionBuilder;
 use delp::transport::{
-    Contact, DelpSession, FecReceiver, FecSender, TransportError, TransportResult,
+    Contact, DelpSession, FecReceiver, FecSender, SecondLink, TransportError, TransportResult,
 };
 
 type Session =
@@ -77,6 +83,13 @@ const ASK_AFTER: Duration = Duration::from_millis(500);
 const ASK_EVERY: Duration = Duration::from_millis(250);
 /// Acknowledge repair packets at most this often while nothing is missing.
 const CALM_FEEDBACK: Duration = Duration::from_millis(50);
+/// If nobody answers over the first link for this long, call over the second, too.
+const HEAD_START: Duration = Duration::from_millis(500);
+/// Open the socket of a second link anew after this long without an answer over it,
+/// this often: its interface may have been missing, or have another address now.
+const REOPEN: Duration = Duration::from_secs(3);
+/// How long a link has to work, or not to, before that is worth telling.
+const STEADY: Duration = Duration::from_secs(1);
 
 pub struct Config {
     pub role: Role,
@@ -90,21 +103,76 @@ pub struct Config {
     pub gap_kbps: u32,
     /// Whether datagrams that wait at the same time may share a packet.
     pub sharing: bool,
+    /// Whether everything takes both links if there are two.
+    pub duplicate: bool,
     /// Consider the other end gone after this long without a message.
     pub silence: Duration,
 }
 
 pub enum Role {
-    /// Take datagrams at `listen` and carry them to the end that serves at `peer`.
+    /// Take datagrams at `listen` and carry them to the end that serves, over one
+    /// link or two.
     Connect {
         listen: SocketAddr,
-        peer: SocketAddr,
+        first: Path,
+        second: Option<Path>,
     },
     /// Wait for other ends at `bind` and pass their datagrams on to `forward`.
     Serve {
         bind: SocketAddr,
         forward: SocketAddr,
     },
+}
+
+/// A link to the end that serves.
+#[derive(Debug, Clone)]
+pub struct Path {
+    /// Where it begins.  `None` to let the system choose.
+    pub from: Option<Origin>,
+    /// Address of the end that serves.
+    pub peer: SocketAddr,
+}
+
+/// Where a link begins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    Addr(IpAddr),
+    /// Name of a network interface.
+    Interface(String),
+}
+
+impl std::str::FromStr for Origin {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        if let Ok(ip) = s.parse() {
+            return Ok(Self::Addr(ip));
+        }
+        if cfg!(target_os = "linux") {
+            return Ok(Self::Interface(s.to_owned()));
+        }
+        Err("only the IP address of an interface works on this system, not its name".into())
+    }
+}
+
+impl Path {
+    async fn open(&self) -> io::Result<UdpSocket> {
+        let bind = match self.from {
+            Some(Origin::Addr(ip)) => (ip, 0).into(),
+            _ => any_addr(self.peer),
+        };
+        let socket = UdpSocket::bind(bind).await?;
+        #[cfg(target_os = "linux")]
+        if let Some(Origin::Interface(name)) = &self.from {
+            socket.bind_device(Some(name.as_bytes()))?;
+        }
+        Ok(socket)
+    }
+
+    async fn call(&self, cfg: &Config) -> TransportResult<Session> {
+        let socket = self.open().await?;
+        builder(cfg).connect_from(socket, self.peer, ATTEMPT).await
+    }
 }
 
 /// A message with a datagram and the flow it belongs to.
@@ -130,13 +198,84 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     ensure!(!cfg.silence.is_zero(), "--timeout-secs must be at least 1");
 
     match cfg.role {
-        Role::Connect { listen, peer } => connect(&cfg, listen, peer).await,
+        Role::Connect {
+            listen,
+            ref first,
+            ref second,
+        } => {
+            if let Some(path) = second {
+                let fits = match path.from {
+                    Some(Origin::Addr(ip)) => ip.is_ipv4() == path.peer.is_ipv4(),
+                    _ => true,
+                };
+                ensure!(
+                    fits,
+                    "the second link cannot begin at an IPv4 address and lead to an IPv6 one, \
+                     or the other way round"
+                );
+            }
+            connect(&cfg, listen, Paths { first, second }).await
+        }
         Role::Serve { bind, forward } => serve(cfg, bind, forward).await,
     }
 }
 
+/// The ways to the end that serves.
+#[derive(Clone, Copy)]
+struct Paths<'a> {
+    first: &'a Path,
+    second: &'a Option<Path>,
+}
+
+/// A session, and whether it was begun over the second link.
+type Begun = (Session, bool);
+
+impl Paths<'_> {
+    /// Begin a session over the first link, or over the second if that is quicker by
+    /// far, as the first one may be down.
+    async fn call(self, cfg: &Config) -> TransportResult<Begun> {
+        let first = async { Ok((self.first.call(cfg).await?, false)) };
+        let Some(second) = self.second else {
+            return first.await;
+        };
+        let second = async { Ok((second.call(cfg).await?, true)) };
+        sooner(first, second, HEAD_START).await
+    }
+}
+
+/// The result of `first`, or that of `second` if it succeeds before.  That one begins
+/// after `head_start`, or when `first` has failed.  If both fail, why `first` did.
+async fn sooner<T, E>(
+    first: impl Future<Output = Result<T, E>>,
+    second: impl Future<Output = Result<T, E>>,
+    head_start: Duration,
+) -> Result<T, E> {
+    tokio::pin!(first, second);
+    let failed = tokio::select! {
+        result = &mut first => match result {
+            Ok(value) => return Ok(value),
+            Err(e) => Some(e),
+        },
+        () = sleep(head_start) => None,
+    };
+    if let Some(e) = failed {
+        return second.await.map_err(|_| e);
+    }
+    tokio::select! {
+        result = &mut first => match result {
+            Ok(value) => Ok(value),
+            Err(e) => second.await.map_err(|_| e),
+        },
+        result = &mut second => match result {
+            Ok(value) => Ok(value),
+            Err(_) => first.await,
+        },
+    }
+}
+
 /// Ends only if it cannot work.
-async fn connect(cfg: &Config, listen: SocketAddr, peer: SocketAddr) -> anyhow::Result<()> {
+async fn connect(cfg: &Config, listen: SocketAddr, paths: Paths<'_>) -> anyhow::Result<()> {
+    let peer = paths.first.peer;
     let socket = UdpSocket::bind(listen)
         .await
         .with_context(|| format!("binding {listen}"))?;
@@ -152,19 +291,21 @@ async fn connect(cfg: &Config, listen: SocketAddr, peer: SocketAddr) -> anyhow::
         let session = match replacement.take() {
             Some(session) => Ok(session),
             None => tokio::select! {
-                session = builder(cfg).connect(any_addr(peer), peer, ATTEMPT) => session,
+                session = paths.call(cfg) => session,
                 // Would be out of date by the time there is a session.
                 () = async { while outgoing.recv().await.is_some() {} } => unreachable!(),
             },
         };
         let error = match session {
-            Ok(session) => {
-                println!("connected to {peer}");
+            Ok((session, over_second)) => {
+                println!("connected to {}", session.sender().remote());
                 complaint.clear();
                 let contact = session.sender().contact();
+                let link = session.second_link();
                 tokio::select! {
                     error = carry(session, &mut local, &mut outgoing, cfg) => error,
-                    session = replace(contact, cfg, peer) => {
+                    never = keep_second_link(link, paths, over_second) => match never {},
+                    session = replace(contact, cfg, paths) => {
                         eprintln!("no answer from the old session, beginning a new one");
                         replacement = Some(session);
                         continue;
@@ -193,7 +334,7 @@ fn is_cut_off(contact: &Contact) -> bool {
 
 /// Wait until a session does not work any more but a new one does.  If the link
 /// was interrupted, whichever hears from the other end first goes on.
-async fn replace(contact: Contact, cfg: &Config, peer: SocketAddr) -> Session {
+async fn replace(contact: Contact, cfg: &Config, paths: Paths<'_>) -> Begun {
     const CHECK: Duration = Duration::from_millis(20);
     loop {
         while !is_cut_off(&contact) {
@@ -208,11 +349,105 @@ async fn replace(contact: Contact, cfg: &Config, peer: SocketAddr) -> Session {
             biased;
             () = answered => {}
             // From another port, which the other end and any NAT take for new.
-            session = builder(cfg).connect(any_addr(peer), peer, ATTEMPT) => match session {
-                Ok(session) => return session,
+            session = paths.call(cfg) => match session {
+                Ok(session) => {
+                    // If the links work again, the old one may be about to get its
+                    // answer, and it still has what was sent meanwhile.
+                    sleep(2 * CHECK).await;
+                    if is_cut_off(&contact) {
+                        return session;
+                    }
+                }
                 // The old session ends as well if this goes on.
                 Err(_) => sleep(RETRY).await,
             },
+        }
+    }
+}
+
+/// Add the link that a session was not begun over to it, and open it anew when it
+/// does not work.  Says which links do.
+async fn keep_second_link(
+    link: TransportResult<SecondLink>,
+    paths: Paths<'_>,
+    over_second: bool,
+) -> Never {
+    const CHECK: Duration = Duration::from_millis(100);
+    let Some(second) = paths.second else {
+        return pending().await;
+    };
+    let link = match link {
+        Ok(link) => link,
+        Err(e) => {
+            eprintln!("using one link only: {e}");
+            return pending().await;
+        }
+    };
+    let (added, names) = if over_second {
+        (paths.first, ["second", "first"])
+    } else {
+        (second, ["first", "second"])
+    };
+
+    let mut opened: Option<Instant> = None;
+    // Whether the link has ever worked.  If so, `told` is about it.
+    let mut answered = false;
+    // What went wrong last, not to repeat it.
+    let mut complaint = String::new();
+    let mut status = Steady::new([true, false]);
+    let mut told = [true, false];
+    loop {
+        let down = !status.now[1] && status.since.elapsed() >= REOPEN;
+        if opened.is_none_or(|at| down && at.elapsed() >= REOPEN) {
+            let problem = match added.open().await {
+                Ok(socket) => {
+                    link.open(socket, added.peer);
+                    // The first time it had no time to answer.
+                    let silent = opened.is_some() && !answered;
+                    silent.then(|| "no answer".to_owned())
+                }
+                Err(e) => Some(e.to_string()),
+            };
+            opened = Some(Instant::now());
+            if let Some(problem) = problem.filter(|p| *p != complaint) {
+                eprintln!("{} link: {problem}; still trying", names[1]);
+                complaint = problem;
+            }
+        }
+        sleep(CHECK).await;
+        status.update(link.working());
+        answered |= status.now[1];
+        if status.since.elapsed() >= STEADY && status.now != told {
+            match status.now {
+                [true, true] => {
+                    println!("both links work");
+                    complaint.clear();
+                }
+                [false, true] => eprintln!("{} link down, using the other one", names[0]),
+                [true, false] => eprintln!("{} link down, using the other one", names[1]),
+                // Said elsewhere if it goes on.
+                [false, false] => {}
+            }
+            told = status.now;
+        }
+    }
+}
+
+/// Which links work, and since when that has not changed.
+struct Steady {
+    now: [bool; 2],
+    since: Instant,
+}
+
+impl Steady {
+    fn new(now: [bool; 2]) -> Self {
+        let since = Instant::now();
+        Self { now, since }
+    }
+
+    fn update(&mut self, now: [bool; 2]) {
+        if now != self.now {
+            *self = Self::new(now);
         }
     }
 }
@@ -306,6 +541,11 @@ async fn carry(
     let silence = cfg.silence;
     let batch = if cfg.sharing { BATCH } else { 1 };
     let mut allowance = Allowance::new(cfg.gap_kbps);
+    let session = if cfg.duplicate {
+        session.spread(Spread::Duplicate)
+    } else {
+        session
+    };
     let (mut tx, rx) = session.split();
     let mut rx = rx
         .max_message_len(FLOW_LEN + MAX_DATAGRAM)
@@ -741,6 +981,44 @@ mod tests {
             assert!(!allowance.is_left());
             allowance.save(10);
             assert_eq!(allowance.is_left(), some);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_second_call_is_for_when_the_first_does_not_get_through() {
+        const HEAD: Duration = Duration::from_millis(500);
+        let after = |ms: u64, result: Result<&'static str, &'static str>| async move {
+            sleep(Duration::from_millis(ms)).await;
+            result
+        };
+        // Milliseconds and results of the first and the second, and in all.
+        for (first, second, ms, result) in [
+            ((400, Ok("1")), (0, Ok("2")), 400, Ok("1")),
+            ((9000, Ok("1")), (50, Ok("2")), 550, Ok("2")),
+            ((600, Ok("1")), (500, Ok("2")), 600, Ok("1")),
+            // At once, without waiting for the head start.
+            ((10, Err("1")), (50, Ok("2")), 60, Ok("2")),
+            ((600, Err("1")), (500, Ok("2")), 1000, Ok("2")),
+            ((900, Ok("1")), (50, Err("2")), 900, Ok("1")),
+            ((10, Err("1")), (50, Err("2")), 60, Err("1")),
+            ((900, Err("1")), (50, Err("2")), 900, Err("1")),
+        ] {
+            let begin = Instant::now();
+            let got = sooner(after(first.0, first.1), after(second.0, second.1), HEAD).await;
+            assert_eq!((begin.elapsed().as_millis(), got), (ms, result));
+        }
+    }
+
+    #[test]
+    fn a_link_begins_at_an_address_or_an_interface() {
+        let addr = |s: &str| Ok(Origin::Addr(s.parse().unwrap()));
+        assert_eq!("192.0.2.1".parse(), addr("192.0.2.1"));
+        assert_eq!("2001:db8::1".parse(), addr("2001:db8::1"));
+        let name = "wwan0".parse::<Origin>();
+        if cfg!(target_os = "linux") {
+            assert_eq!(name, Ok(Origin::Interface("wwan0".into())));
+        } else {
+            assert!(name.is_err());
         }
     }
 

@@ -1,6 +1,7 @@
-//! Reads the socket of a second link that this end has added to a session, and
-//! keeps both links open.
+//! [`SecondLink`] — reads the socket of a second link that this end has added to a
+//! session, and keeps both links open.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,8 +19,41 @@ const FIRST_SIGNS: Duration = Duration::from_millis(50);
 /// For how long to try that often.
 const EAGER: Duration = Duration::from_secs(1);
 
-/// Runs until both halves of the session are gone.
-pub(super) async fn run(channel: Channel, socket: Arc<UdpSocket>, inlet: Inlet) {
+/// The second link of a session, which can be opened at any time and more than once.
+/// Made by [`DelpSession::second_link`](super::DelpSession::second_link), and of use
+/// while the halves of the session are busy elsewhere.
+#[derive(Clone)]
+pub struct SecondLink {
+    channel: Channel,
+    inlet: Inlet,
+}
+
+impl SecondLink {
+    pub(super) fn new(channel: Channel, inlet: Inlet) -> Self {
+        Self { channel, inlet }
+    }
+
+    /// Use this socket, in place of that of any second link so far, whose own is
+    /// closed soon after.  See [`DelpSession::add_link`](super::DelpSession::add_link)
+    /// for what it has to be like.
+    ///
+    /// The other end follows as it does when an address changes.  Until it has
+    /// answered, everything takes the first link.  Call this within a Tokio runtime.
+    pub fn open(&self, socket: UdpSocket, remote: SocketAddr) {
+        let socket = Arc::new(socket);
+        self.channel.routes().add(Arc::clone(&socket), remote);
+        tokio::spawn(run(self.channel.clone(), socket, self.inlet.clone()));
+    }
+
+    /// Whether the link that the session began with and the second one work, as far
+    /// as this end can tell: something has come over them of late.
+    pub fn working(&self) -> [bool; 2] {
+        self.channel.routes().working()
+    }
+}
+
+/// Runs until both halves of the session are gone or the socket is replaced.
+async fn run(channel: Channel, socket: Arc<UdpSocket>, inlet: Inlet) {
     let mut buf = vec![0u8; 65536];
     let begin = Instant::now();
     let mut last = None;
@@ -29,6 +63,9 @@ pub(super) async fn run(channel: Channel, socket: Arc<UdpSocket>, inlet: Inlet) 
         tokio::select! {
             () = inlet.closed() => return,
             _ = tick.tick() => {
+                if !channel.routes().is_second(&socket) {
+                    return;
+                }
                 let eager = begin.elapsed() < EAGER && !channel.routes().two_work();
                 if eager || last.is_none_or(|at: Instant| at.elapsed() >= SIGN_OF_LIFE) {
                     last = Some(Instant::now());

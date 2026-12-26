@@ -90,7 +90,7 @@ impl Routes {
     }
 
     /// This end has a second socket for a second link.  Not used until something
-    /// comes over it.
+    /// comes over it.  Takes the place of one that was added before.
     #[cfg(feature = "secure")]
     pub(super) fn add(&mut self, socket: Arc<UdpSocket>, remote: SocketAddr) {
         let mut way = Way::new(remote, Some(socket));
@@ -102,6 +102,13 @@ impl Routes {
     #[cfg(feature = "secure")]
     pub(super) fn has_second_socket(&self) -> bool {
         self.second.as_ref().is_some_and(|way| way.socket.is_some())
+    }
+
+    /// Whether this is the socket of the second link, not one that was replaced.
+    #[cfg(feature = "secure")]
+    pub(super) fn is_second(&self, socket: &Arc<UdpSocket>) -> bool {
+        let second = self.second.as_ref().and_then(|way| way.socket.as_ref());
+        second.is_some_and(|second| Arc::ptr_eq(second, socket))
     }
 
     /// The other end sealed the datagram with this counter, which came from `src`,
@@ -138,9 +145,15 @@ impl Routes {
         other.missed += u32::from(both);
     }
 
+    /// Whether the first and the second link work.
+    pub(super) fn working(&self) -> [bool; 2] {
+        let second = self.second.as_ref();
+        [self.first.is_alive(), second.is_some_and(Way::is_alive)]
+    }
+
     /// Whether there are two links that both work.
     pub(super) fn two_work(&self) -> bool {
-        self.first.is_alive() && self.second.as_ref().is_some_and(Way::is_alive)
+        self.working() == [true; 2]
     }
 
     /// Where a packet goes that should take these links, and where its copy does.
@@ -155,8 +168,9 @@ impl Routes {
                 Via::Both => (self.first.route(), Some(second.route())),
             },
             (false, true) => (second.route(), None),
-            // Also if neither does, as over a link that is not there any more.
-            _ => (self.first.route(), None),
+            (true, false) => (self.first.route(), None),
+            // Either may be the first to work again.
+            (false, false) => (self.first.route(), Some(second.route())),
         }
     }
 
@@ -214,8 +228,13 @@ mod tests {
         }
         routes.on_genuine(6, addr(3), false, None, false);
         assert!(routes.two_work());
+        // Nobody knows which one will work again first.
         advance(SILENCE).await;
-        assert_eq!(ports(&routes, Via::Both), (3, None));
+        for via in [Via::First, Via::Second, Via::Both] {
+            assert_eq!(ports(&routes, via), (3, Some(4)));
+        }
+        routes.on_genuine(7, addr(4), false, None, false);
+        assert_eq!(ports(&routes, Via::First), (4, None));
     }
 
     /// Over a link with loss, one or two packets in a row may be missing.

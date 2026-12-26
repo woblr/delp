@@ -277,6 +277,56 @@ async fn an_accepted_session_has_two_links_too() {
     }
 }
 
+/// As when an interface gets another address, or appears late: the session is split
+/// already.
+#[tokio::test]
+async fn a_second_link_can_be_replaced_at_any_time() {
+    let addr = free_addr();
+    let mut listener = builder().listen(addr).await.unwrap();
+    let relays = [Relay::new(addr).await, Relay::new(addr).await];
+    let bind = || async { UdpSocket::bind("127.0.0.1:0").await.unwrap() };
+    let connect = builder().connect_from(bind().await, relays[0].inside, LIMIT);
+    let client = connect.await.unwrap();
+    let served = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+    let link = client.second_link().unwrap();
+    assert_eq!(link.working(), [true, false]);
+
+    let ((_tx, mut rx), (_served_tx, mut served_rx)) = (client.split(), served.split());
+    let steps = async {
+        // Nobody is there.
+        link.open(bind().await, free_addr());
+        sleep(Duration::from_millis(300)).await;
+        assert!(!link.working()[1]);
+        for _ in 0..2 {
+            let socket = bind().await;
+            let ours = socket.local_addr().unwrap();
+            link.open(socket, relays[1].inside);
+            assert!(!link.working()[1], "not before it has answered");
+            while link.working() != [true; 2] {
+                sleep(Duration::from_millis(5)).await;
+            }
+            // The one before is closed.
+            link.open(bind().await, relays[1].inside);
+            while UdpSocket::bind(ours).await.is_err() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        }
+        // The other end sends to where the link begins now.
+        relays[0].set_up(false);
+        while link.working() != [false, true] {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let steps = async {
+        tokio::select! {
+            () = steps => {}
+            _ = rx.recv_source() => unreachable!(),
+            _ = served_rx.recv_source() => unreachable!(),
+        }
+    };
+    timeout(LIMIT, steps).await.unwrap();
+}
+
 #[tokio::test]
 async fn refuses_links_that_cannot_work() {
     let kind = |session: &mut Session, socket| match session.add_link(socket, free_addr()) {
@@ -287,6 +337,7 @@ async fn refuses_links_that_cannot_work() {
     let (mut client, mut served, _relays) = pair(true).await;
     assert_eq!(kind(&mut client, bind().await), ErrorKind::AlreadyExists);
     assert_eq!(kind(&mut served, bind().await), ErrorKind::Unsupported);
+    assert!(served.second_link().is_err());
 
     // Nobody could tell whose packets come over it.
     let plain = SessionBuilder::new();
