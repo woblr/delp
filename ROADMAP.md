@@ -7,9 +7,8 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 1. **Pacing on shared links.** Up to four paced flows share the links in the tests evenly. On 960 random links (500–10 000 packets/s, 8–200 ms RTT, queues from 12 packets to 4 round trips, 1–8 flows, simulated) more than 20 % of the packets are dropped in 0 of 160 cases with one flow, 7 with two, 13 with three and 81 with eight: with several flows a queue that never empties hides what the round trip would be without it. Next to a modelled TCP flow a paced one gets only 1–12 % of a link with a long queue. Real networks and real TCP are untested. All of that has to come before turning pacing on by default.
 2. **An independent review of the encryption.** The primitives are established ones, the handshake around them is delp's own. An established protocol such as Noise would replace it, but it needs the two ends to agree on who starts.
 3. **AVX-512, and GF(2⁴) sums on aarch64.** The GFNI kernel uses 32-byte vectors; 64-byte ones need Rust 1.89 for the target feature. On aarch64 GF(2⁴) still goes through the symbols one by one. CI has no guaranteed GFNI: some of its x86-64 runners have it and some do not, and the kernel is only tested on those that do.
-4. **Sending several messages in one symbol from C and JavaScript.** They can receive them, but have no handshake to find out whether the other end can.
-5. **JavaScript in real browsers.** `delp-js` is only tested in Node.js, over a simulated link. Missing are a run in browsers over WebRTC or WebTransport, where timers are coarser than pacing would like, and a package on npm. Rust's own tests do not run on WebAssembly either; a test compares the SIMD code with the portable one instead.
-6. **More for `delp tunnel`.** A serving end decrypts the datagrams of all other ends in one task, which has not been measured with many busy ones. With 10 datagrams per second, filling gaps between them made no clear difference, and each takes about 3.7 packets. Real VPNs, games and links are untested.
+4. **JavaScript in real browsers.** `delp-js` is only tested in Node.js, over a simulated link. Missing are a run in browsers over WebRTC or WebTransport, where timers are coarser than pacing would like, and a package on npm. Rust's own tests do not run on WebAssembly either; a test compares the SIMD code with the portable one instead.
+5. **More for `delp tunnel`.** A serving end decrypts the datagrams of all other ends in one task, which has not been measured with many busy ones. With 10 datagrams per second, filling gaps between them made no clear difference, and each takes about 3.7 packets. Real VPNs, games and links are untested.
 
 ## Done
 
@@ -273,6 +272,16 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | 60/s of 100 bytes, 0 %, 40 ms | 1.14–1.15 → 1.05–1.07 | 0.29–0.31 → 0.12–0.15 | 222–230 → 189–200 |
 
   `delp send` gets about half as many acknowledgements over such a link without loss; its transfer times vary too much to tell a difference.
+- Several short messages in one symbol from C and JavaScript, too (`delp_encoder_send_messages`, `sendMessages`). It takes all of them or none. There is no handshake, so the application has to know that the other end can read them, as with `trim`. The JavaScript interface over a simulated link, symbols of 1200 bytes, `trim`, unordered delivery, a window of 256, a 25 ms one-way delay, 8 messages of 100 bytes every 1/60 s for 10 minutes (288 000 messages, one run each), losses in both directions; one `sendMessage` for each against one `sendMessages`, per message, bytes both ways and with IP and UDP headers:
+
+  | Link | Packets there | Bytes | Later than 100 ms | p99 latency |
+  |---|---|---|---|---|
+  | No loss | 1.02 → 0.13 | 143 → 109 | 0 → 0 | 25 → 25 ms |
+  | 2 % loss, 2 packets in a row | 1.05 → 0.13 | 151 → 113 | 0.12 % → 1.15 % | 75 → 109 ms |
+  | 10 % loss, 3 packets in a row | 1.24 → 0.16 | 185 → 139 | 1.2 % → 7.3 % | 109 → 242 ms |
+  | 10 % loss, for 10 ms at a time | 1.26 → 0.17 | 186 → 145 | 4.4 % → 3.5 % | 159 → 158 ms |
+
+  None were lost for good. As in `delp tunnel`, it is worse where a certain number of packets is lost in a row and better where the link is down for a certain time. On a link that takes 300 packets per second, with a queue of 50, all messages came within 29 ms; one by one, they need more packets than that, and 45 % were refused as the window was full. Without `trim`, 1263 → 158 bytes per message without loss.
 
 ## Tried or considered, not worth it for now
 

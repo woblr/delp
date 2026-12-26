@@ -13,6 +13,7 @@ export async function use(channel: { send(data: Uint8Array): void }): Promise<vo
   const decoder: Decoder = new delp.Decoder(receiving);
   try {
     encoder.sendMessage(new TextEncoder().encode("hello"));
+    encoder.sendMessages([new Uint8Array(3), new ArrayBuffer(4)]);
     encoder.repair();
   } catch (error) {
     if (!(error instanceof DelpError) || error.code !== "WINDOW_FULL") throw error;

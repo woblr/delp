@@ -88,6 +88,17 @@ export interface Encoder {
   /** Send a message of any length that fits in the window, at `symbolSize - 2`
    * bytes per symbol.  Do not mix this with `sendSymbol()`. */
   sendMessage(data: ArrayBuffer | ArrayBufferView): void;
+  /** Send several messages that are there at the same time, in order.  As many as
+   * fit into one symbol share it, at two bytes each on top of their length, which
+   * takes fewer packets than `sendMessage()` for each.  Longer ones are split as
+   * usual.  The receiver gets them one by one.
+   *
+   * Takes all of them or, if it throws, none.  Together they have to fit in the
+   * window.  A symbol that is lost for good costs all messages in it, and one that
+   * has to be repaired delays them all, which can make more of them late on links
+   * that lose packets.  The decoder needs no setting, but has to be of a version
+   * that knows this: earlier ones only see the first message in a symbol. */
+  sendMessages(messages: Iterable<ArrayBuffer | ArrayBufferView>): void;
   /** Send one symbol of `symbolSize` bytes. */
   sendSymbol(data: ArrayBuffer | ArrayBufferView): void;
   /** Prepare one repair packet for all symbols that are not acknowledged yet, if

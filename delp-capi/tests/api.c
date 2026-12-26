@@ -48,6 +48,9 @@ static void null_pointers(const delp_config *config) {
 
     CHECK(delp_encoder_send_message(NULL, "x", 1) == DELP_ERR_INVALID_ARGUMENT);
     CHECK(delp_encoder_send_message(e, NULL, 1) == DELP_ERR_INVALID_ARGUMENT);
+    const delp_message message = {"x", 1};
+    CHECK(delp_encoder_send_messages(NULL, &message, 1) == DELP_ERR_INVALID_ARGUMENT);
+    CHECK(delp_encoder_send_messages(e, NULL, 1) == DELP_ERR_INVALID_ARGUMENT);
     CHECK(delp_encoder_send_symbol(NULL, "x", 1) == DELP_ERR_INVALID_ARGUMENT);
     CHECK(delp_encoder_send_symbol(e, NULL, 1) == DELP_ERR_INVALID_ARGUMENT);
     CHECK(delp_encoder_repair(NULL) == DELP_ERR_INVALID_ARGUMENT);
@@ -299,8 +302,6 @@ static void long_messages(delp_config c) {
     delp_decoder_free(d);
 }
 
-/* More symbols than may be sent at once: the rest waits, and nothing gets lost or
- * reordered.  The receiver stays silent. */
 /* As `FecSender::send_messages` of the Rust library makes them. */
 static void shared_symbol(delp_config c) {
     static const uint8_t symbol[12] = {0xc0, 2, 'h', 'i', 0xc0, 0, 0xc0, 3, 'y', 'o', 'u'};
@@ -320,6 +321,59 @@ static void shared_symbol(delp_config c) {
     delp_decoder_free(d);
 }
 
+/* Messages that fit share symbols, others are split, and all or none are taken. */
+static void several_messages(delp_config c, int pacing) {
+    static uint8_t bytes[300];
+    /* In symbols of 100 bytes: 10 + 0 + 82 (98 with their lengths), 1 (as there
+     * is no room left for it), 250 (three symbols), 98 (all of one), 5 + 6. */
+    static const size_t lens[] = {10, 0, 82, 1, 250, 98, 5, 6};
+    enum { COUNT = sizeof lens / sizeof *lens, SYMBOLS = 7 };
+    delp_message messages[COUNT];
+    for (size_t i = 0; i < sizeof bytes; i++) bytes[i] = (uint8_t)(i * 31 % 251);
+    for (size_t i = 0; i < COUNT; i++) {
+        messages[i].data = lens[i] ? bytes + i : NULL;
+        messages[i].len = lens[i];
+    }
+    c.symbol_size = 100;
+    c.window = SYMBOLS;
+    c.pacing = pacing;
+    c.fec_numer = 0;
+    c.fec_denom = 1;
+    delp_encoder *e = encoder(&c);
+    delp_decoder *d = decoder(&c);
+    CHECK(delp_encoder_send_messages(e, NULL, 0) == DELP_OK);
+    messages[7].data = NULL;
+    CHECK(delp_encoder_send_messages(e, messages, COUNT) == DELP_ERR_INVALID_ARGUMENT);
+    messages[7].data = bytes + 7;
+    messages[7].len = 98;
+    CHECK(delp_encoder_send_messages(e, messages, COUNT) == DELP_ERR_SIZE);
+    messages[7].len = lens[7];
+    CHECK(delp_encoder_unacknowledged(e) == 0);
+    CHECK(delp_encoder_next_send(e, NULL) == 0);
+
+    CHECK(delp_encoder_send_messages(e, messages, COUNT) == DELP_OK);
+    CHECK(delp_encoder_unacknowledged(e) == SYMBOLS);
+    CHECK(delp_encoder_send_messages(e, messages, 1) == DELP_ERR_WINDOW_FULL);
+    CHECK(delp_encoder_unacknowledged(e) == SYMBOLS);
+    unsigned packets = 0;
+    uint64_t at;
+    while (delp_encoder_next_send(e, &at)) {
+        CHECK(delp_encoder_poll_packet(e, at, &data, &len) == 1);
+        CHECK(delp_decoder_receive(d, data, len, at) == DELP_OK);
+        packets++;
+    }
+    CHECK(packets == SYMBOLS);
+    for (size_t i = 0; i < COUNT; i++) {
+        CHECK(delp_decoder_poll_message(d, &data, &len) == 1 && len == lens[i]);
+        CHECK(memcmp(data, bytes + i, len) == 0);
+    }
+    CHECK(delp_decoder_poll_message(d, &data, &len) == 0);
+    delp_encoder_free(e);
+    delp_decoder_free(d);
+}
+
+/* More symbols than may be sent at once: the rest waits, and nothing gets lost or
+ * reordered.  The receiver stays silent. */
 static void paced(delp_config c, int evict) {
     char symbol[50] = {0};
     uint64_t now = UINT64_MAX / 2, at;
@@ -392,6 +446,8 @@ int main(void) {
         config.strategy = DELP_VANDERMONDE;
         long_messages(config);
         shared_symbol(config);
+        several_messages(config, 0);
+        several_messages(config, 1);
         unordered(config);
         trimmed(config);
     }
