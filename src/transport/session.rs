@@ -418,6 +418,7 @@ impl SessionBuilder {
     > {
         let peer = &established.peer;
         enc_cfg.trim &= peer.takes_trimmed;
+        let share = peer.takes_shared;
         let mut dec_cfg = DecoderConfig::builder(usize::from(peer.symbol_size))
             .field(peer.field)
             .max_matrix_rows(usize::from(peer.window).max(512))
@@ -426,7 +427,8 @@ impl SessionBuilder {
             dec_cfg = dec_cfg.max_wait(limit);
         }
         let (encoder, decoder) = self.adaptive(enc_cfg, dec_cfg.build()?);
-        let session = DelpSession::over(encoder, decoder, established.channel, links, remote);
+        let mut session = DelpSession::over(encoder, decoder, established.channel, links, remote);
+        session.sender = session.sender.with_sharing(share);
         session.sender.hand_over(&established.early);
         Ok(session)
     }

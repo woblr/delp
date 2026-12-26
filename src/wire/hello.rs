@@ -32,6 +32,9 @@ pub struct HelloPacket {
     /// Whether the decoder of the end that sent this takes packets from which
     /// zeros were left out (bit 0 of the options).  Earlier versions send 0.
     pub takes_trimmed: bool,
+    /// Whether that end finds all messages in a symbol that several share (bit 1
+    /// of the options).  Earlier versions send 0.
+    pub takes_shared: bool,
 }
 
 impl HelloPacket {
@@ -40,6 +43,7 @@ impl HelloPacket {
     /// Bytes this version writes, and needs.
     pub const SIZE: usize = 20;
     const TAKES_TRIMMED: u8 = 1;
+    const TAKES_SHARED: u8 = 2;
 
     /// Whether the datagram claims to be such a packet.
     pub fn matches(raw: &[u8]) -> bool {
@@ -79,6 +83,7 @@ impl HelloPacket {
             },
             confirmed: body[13] != 0,
             takes_trimmed: body[14] & Self::TAKES_TRIMMED != 0,
+            takes_shared: body[14] & Self::TAKES_SHARED != 0,
         };
         if hello.symbol_size == 0 {
             return Err(DelpError::InvalidSymbolSize(0));
@@ -104,11 +109,10 @@ impl HelloPacket {
             Field::Gf2_4 => 4,
         });
         out.push(u8::from(self.confirmed));
-        out.push(if self.takes_trimmed {
-            Self::TAKES_TRIMMED
-        } else {
-            0
-        });
+        out.push(
+            u8::from(self.takes_trimmed) * Self::TAKES_TRIMMED
+                + u8::from(self.takes_shared) * Self::TAKES_SHARED,
+        );
         out.push(0);
         out
     }
@@ -128,6 +132,7 @@ mod tests {
             field: Field::Gf2_4,
             confirmed: true,
             takes_trimmed: true,
+            takes_shared: true,
         }
     }
 
@@ -151,13 +156,16 @@ mod tests {
     #[test]
     fn options_are_off_in_earlier_versions() {
         let mut raw = hello().serialise();
-        raw[18] = 0;
-        let old = HelloPacket {
-            takes_trimmed: false,
-            ..hello()
-        };
-        assert_eq!(HelloPacket::parse(&raw).unwrap(), old);
-        assert_eq!(old.serialise(), raw);
+        for (options, takes_trimmed) in [(0, false), (1, true)] {
+            raw[18] = options;
+            let old = HelloPacket {
+                takes_trimmed,
+                takes_shared: false,
+                ..hello()
+            };
+            assert_eq!(HelloPacket::parse(&raw).unwrap(), old);
+            assert_eq!(old.serialise(), raw);
+        }
     }
 
     #[test]

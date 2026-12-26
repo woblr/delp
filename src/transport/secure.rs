@@ -364,6 +364,7 @@ mod tests {
                 field: crate::Field::Gf2_8,
                 confirmed: false,
                 takes_trimmed: true,
+                takes_shared: true,
             },
             key: random(),
             peer_key: random(),

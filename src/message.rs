@@ -10,10 +10,23 @@
 //! A message starts in a symbol of its own.  So if symbols are lost for good,
 //! only the messages they belong to are lost with them.
 //!
-//! `FecSender::send_message` and `FecReceiver::recv_message` use this by
-//! themselves.
+//! [`split_all`] lets short messages that are sent at the same time share a
+//! symbol instead.  Behind a message that is complete in its symbol, others may
+//! follow, each with two such bytes and complete, too:
+//!
+//! ```text
+//! [1][1][length][data][1][1][length][data]...[zeros up to symbol_size]
+//! ```
+//!
+//! Versions that predate this only see the first of them.
+//!
+//! `FecSender::send_message`, `FecSender::send_messages` and
+//! `FecReceiver::recv_message` use this by themselves.
 
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    vec::Vec,
+};
 
 use bytes::Bytes;
 
@@ -34,12 +47,65 @@ const LENGTH: u16 = LAST - 1;
 /// Fails if `symbol_size` leaves no room for data or is larger than
 /// [`MAX_SYMBOL_SIZE`].
 pub fn split(message: &[u8], symbol_size: usize) -> Result<impl Iterator<Item = Bytes> + '_> {
+    check(symbol_size)?;
+    Ok(symbols(message, symbol_size))
+}
+
+/// Turn several messages into symbols of `symbol_size` bytes, in order.  As many
+/// as fit into one symbol share it; those that are longer are [`split`].
+///
+/// If a symbol is lost for good, all messages in it are.
+pub fn split_all<M: AsRef<[u8]>>(
+    messages: &[M],
+    symbol_size: usize,
+) -> Result<impl Iterator<Item = Bytes> + '_> {
+    check(symbol_size)?;
+    let mut rest = messages;
+    let groups = core::iter::from_fn(move || {
+        let mut len = 0;
+        let fitting = rest.iter().take_while(|message| {
+            len += OVERHEAD + message.as_ref().len();
+            len <= symbol_size
+        });
+        let count = fitting.count().max(1).min(rest.len());
+        let (group, others) = rest.split_at(count);
+        rest = others;
+        (!group.is_empty()).then_some(group)
+    });
+    Ok(groups.flat_map(move |group| {
+        // Either several in one symbol or one in any number of them.
+        let (alone, shared) = match group {
+            [message] => (Some(symbols(message.as_ref(), symbol_size)), None),
+            _ => (None, Some(share(group, symbol_size))),
+        };
+        alone.into_iter().flatten().chain(shared)
+    }))
+}
+
+fn check(symbol_size: usize) -> Result<()> {
     if symbol_size <= OVERHEAD || symbol_size > MAX_SYMBOL_SIZE {
         return Err(DelpError::InvalidSymbolSize(symbol_size));
     }
+    Ok(())
+}
+
+/// One symbol with all of `messages`, which have to fit.
+fn share<M: AsRef<[u8]>>(messages: &[M], symbol_size: usize) -> Bytes {
+    let mut symbol = Vec::with_capacity(symbol_size);
+    for message in messages {
+        let message = message.as_ref();
+        let head = FIRST | LAST | message.len() as u16;
+        symbol.extend_from_slice(&head.to_be_bytes());
+        symbol.extend_from_slice(message);
+    }
+    symbol.resize(symbol_size, 0);
+    symbol.into()
+}
+
+fn symbols(message: &[u8], symbol_size: usize) -> impl Iterator<Item = Bytes> + '_ {
     let room = symbol_size - OVERHEAD;
     let count = message.len().div_ceil(room).max(1);
-    Ok((0..count).map(move |i| {
+    (0..count).map(move |i| {
         let start = i * room;
         let data = &message[start..message.len().min(start + room)];
         let mut head = data.len() as u16;
@@ -54,10 +120,10 @@ pub fn split(message: &[u8], symbol_size: usize) -> Result<impl Iterator<Item = 
         symbol.extend_from_slice(data);
         symbol.resize(symbol_size, 0);
         Bytes::from(symbol)
-    }))
+    })
 }
 
-fn head(symbol: &Bytes) -> u16 {
+fn head(symbol: &[u8]) -> u16 {
     match symbol.get(..OVERHEAD) {
         Some(head) => u16::from_be_bytes([head[0], head[1]]),
         None => 0,
@@ -88,6 +154,8 @@ fn run_end<'a>(
 pub struct Reassembler {
     /// The message under way, and the ID of the next symbol it needs.
     partial: Option<(Vec<u8>, SourceSymbolId)>,
+    /// Complete ones that shared a symbol with one that was returned.
+    others: VecDeque<Bytes>,
     max_len: usize,
     dropped: u64,
     /// Only if symbols come in any order.
@@ -117,6 +185,7 @@ impl Reassembler {
     pub fn new(max_len: usize) -> Self {
         Self {
             partial: None,
+            others: VecDeque::new(),
             max_len,
             dropped: 0,
             ahead: None,
@@ -138,7 +207,8 @@ impl Reassembler {
     }
 
     /// Take the next symbol, in the order in which the decoder delivers them.
-    /// Returns the message if it completes one.
+    /// Returns the message if it completes one.  If that shared the symbol with
+    /// others, [`Self::pop`] returns those: call it until there are none left.
     pub fn push(&mut self, id: SourceSymbolId, symbol: &Bytes) -> Option<Bytes> {
         let Some(ahead) = &mut self.ahead else {
             return self.append(id, symbol);
@@ -151,6 +221,12 @@ impl Reassembler {
         // At most one of them is a message: it has to contain this symbol.
         let in_order = self.advance();
         early.or(in_order)
+    }
+
+    /// The next message that came in the same symbol as the one that
+    /// [`Self::push`] returned.
+    pub fn pop(&mut self) -> Option<Bytes> {
+        self.others.pop_front()
     }
 
     /// With [`Self::unordered`]: no symbol before `next` will come any more.
@@ -185,6 +261,7 @@ impl Reassembler {
             complete = message.append(id, &symbol.take()?);
         }
         self.dropped += message.dropped;
+        self.others.append(&mut message.others);
         complete
     }
 
@@ -234,6 +311,9 @@ impl Reassembler {
                 None => return None,
             }
         };
+        if head & FIRST != 0 && head & LAST != 0 {
+            return self.complete_in(symbol);
+        }
         if message.len() + len > self.max_len {
             self.dropped += 1;
             return None;
@@ -247,6 +327,28 @@ impl Reassembler {
         }
         self.partial = Some((message, id.wrapping_add(1)));
         None
+    }
+
+    /// Take the messages from a symbol that contains nothing else.  Returns the
+    /// first.
+    fn complete_in(&mut self, symbol: &Bytes) -> Option<Bytes> {
+        let mut first = None;
+        let mut rest = symbol.clone();
+        while head(&rest) & (FIRST | LAST) == FIRST | LAST {
+            let end = OVERHEAD + usize::from(head(&rest) & LENGTH);
+            if end > rest.len() {
+                break;
+            }
+            let message = rest.split_to(end).slice(OVERHEAD..);
+            if message.len() > self.max_len {
+                self.dropped += 1;
+            } else if first.is_none() {
+                first = Some(message);
+            } else {
+                self.others.push_back(message);
+            }
+        }
+        first
     }
 
     /// Messages of which a part arrived that had to be dropped, because the rest
@@ -286,6 +388,43 @@ mod tests {
             }
             assert_eq!(r.dropped(), 0);
         }
+    }
+
+    /// All sequences of a few lengths: in order, together where they fit, and in
+    /// no more symbols than necessary for that.
+    #[test]
+    fn short_messages_share_symbols() {
+        const LENGTHS: [usize; 6] = [0, 1, 4, 8, 10, 25];
+        for n in 0..6usize.pow(5) {
+            let sent: Vec<_> = (0..5)
+                .map(|i| message(LENGTHS[n / 6usize.pow(i) % 6], i as usize))
+                .collect();
+            let (mut expected, mut left) = (0, 0);
+            for m in &sent {
+                if m.len() + 2 > left {
+                    expected += m.len().div_ceil(10).max(1);
+                    // What is behind the end of a long one stays empty.
+                    left = 12usize.saturating_sub(m.len() + 2);
+                } else {
+                    left -= m.len() + 2;
+                }
+            }
+            for mut r in [Reassembler::default(), Reassembler::unordered(100)] {
+                let mut got = Vec::new();
+                let mut count = 0;
+                for (id, symbol) in split_all(&sent, 12).unwrap().enumerate() {
+                    assert_eq!(symbol.len(), 12);
+                    got.extend(r.push(id as u32, &symbol));
+                    got.extend(core::iter::from_fn(|| r.pop()));
+                    count += 1;
+                }
+                assert_eq!(
+                    (&got, count),
+                    (&sent.iter().map(|m| m.clone().into()).collect(), expected)
+                );
+            }
+        }
+        assert!(split_all(&[b"a"], 2).is_err());
     }
 
     #[test]

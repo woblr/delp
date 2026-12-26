@@ -211,6 +211,7 @@ async fn ignores_strangers_and_nonsense() {
         field: Field::Gf2_8,
         confirmed: false,
         takes_trimmed: true,
+        takes_shared: true,
     };
     let mut unknown_field = hello.serialise();
     unknown_field[16] = 16;
@@ -280,32 +281,52 @@ async fn trims_packets_for_a_peer_that_takes_them() {
     }
 }
 
-/// A version that predates trimmed packets would drop them.
-#[tokio::test]
-async fn sends_full_packets_to_a_peer_that_does_not_know_others() {
+/// The first two packets that a version which announces these abilities gets after
+/// the handshake.
+async fn sent_to_a_peer_that(takes_trimmed: bool, takes_shared: bool) -> [Vec<u8>; 2] {
     let a = free_addr();
     let old = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let remote = old.local_addr().unwrap();
     let peer = tokio::spawn(async move {
         let mut buf = [0u8; 4096];
-        loop {
+        let mut packets = Vec::new();
+        while packets.len() < 2 {
             let (n, from) = old.recv_from(&mut buf).await.unwrap();
             let Ok(hello) = HelloPacket::parse(&buf[..n]) else {
-                return buf[..n].to_vec();
+                packets.push(buf[..n].to_vec());
+                continue;
             };
             let answer = HelloPacket {
                 nonce: 1,
                 peer_nonce: hello.nonce,
                 confirmed: true,
-                takes_trimmed: false,
+                takes_trimmed,
+                takes_shared,
                 ..hello
             };
             old.send_to(&answer.serialise(), from).await.unwrap();
         }
+        packets
     });
     let session = SessionBuilder::new().trim(true).connect(a, remote, LIMIT);
     let mut session = session.await.unwrap();
-    session.sender_mut().send_message(b"short").await.unwrap();
-    let packet = timeout(LIMIT, peer).await.unwrap().unwrap();
-    assert_eq!(packet.len(), 8 + 1024);
+    let sender = session.sender_mut();
+    let symbols = sender.send_messages(&["short", "too"]).await.unwrap();
+    assert_eq!(symbols, if takes_shared { 1 } else { 2 });
+    sender.send_message(b"last").await.unwrap();
+    let packets = timeout(LIMIT, peer).await.unwrap().unwrap();
+    packets.try_into().unwrap()
+}
+
+/// Earlier versions would drop trimmed packets, and only find the first message in
+/// a symbol that several share.
+#[tokio::test]
+async fn sends_what_the_peer_can_read() {
+    let [first, second] = sent_to_a_peer_that(false, false).await;
+    assert_eq!((first.len(), second.len()), (8 + 1024, 8 + 1024));
+    let [first, second] = sent_to_a_peer_that(true, false).await;
+    assert_eq!((&first[10..], &second[10..]), (&b"short"[..], &b"too"[..]));
+    let [first, second] = sent_to_a_peer_that(true, true).await;
+    assert_eq!(first[10..], *b"short\xc0\x03too");
+    assert_eq!(second[10..], *b"last");
 }

@@ -70,6 +70,8 @@ where
     path: Path,
     /// Fires when pacing permits the next packet.
     pause: Option<Pin<Box<Sleep>>>,
+    /// Whether the receiver finds all messages in a symbol that several share.
+    share: bool,
 }
 
 /// What [`FecSender::flush`] needs to know about the way to the receiver.
@@ -229,6 +231,7 @@ where
             rx_buf: vec![0u8; 65536],
             link: None,
             pause: None,
+            share: true,
         }
     }
 
@@ -249,6 +252,11 @@ where
     pub fn pacing(mut self, on: bool) -> Self {
         let now = self.path.epoch.elapsed();
         self.path.packets.set_pacing(on, now);
+        self
+    }
+
+    pub(super) fn with_sharing(mut self, on: bool) -> Self {
+        self.share = on;
         self
     }
 
@@ -320,19 +328,56 @@ where
     pub async fn send_message(&mut self, message: &[u8]) -> TransportResult<()> {
         let symbol_size = self.encoder.config().symbol_size();
         for symbol in message::split(message, symbol_size)? {
-            self.recv_feedback().await?;
-            while self.window_full() {
-                // Makes a silent receiver report, and repairs a loss.
-                match timeout(PROBE_INTERVAL, self.wait_feedback()).await {
-                    Ok(res) => res?,
-                    Err(_) => {
-                        self.send_coded().await?;
-                    }
-                }
-            }
-            self.send_source(symbol).await?;
+            self.send_when_possible(symbol).await?;
         }
         Ok(())
+    }
+
+    /// Send several messages that are there at the same time, in order.  As many
+    /// as fit into one symbol, at two bytes each on top of their length, share it,
+    /// which takes fewer packets than [`Self::send_message`] for each.
+    ///
+    /// The other end receives them one by one with
+    /// [`recv_message`](super::FecReceiver::recv_message).  A symbol that is lost
+    /// for good costs all messages in it.  Returns the number of symbols.
+    ///
+    /// Versions before this function was added only see the first message in a
+    /// symbol.  A session set up with a handshake knows, and then sends each in a
+    /// symbol of its own.  Without a handshake, do not use this with such a
+    /// receiver.
+    ///
+    /// Otherwise like [`Self::send_message`], also if it is cancelled: the messages
+    /// before that may have been sent.
+    pub async fn send_messages<M: AsRef<[u8]>>(
+        &mut self,
+        messages: &[M],
+    ) -> TransportResult<usize> {
+        let symbol_size = self.encoder.config().symbol_size();
+        let mut sent = 0;
+        // Without sharing, each is a group of its own.
+        let group = if self.share { messages.len() } else { 1 };
+        for messages in messages.chunks(group.max(1)) {
+            for symbol in message::split_all(messages, symbol_size)? {
+                self.send_when_possible(symbol).await?;
+                sent += 1;
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Process feedback, wait while the window is full, and send a symbol.
+    async fn send_when_possible(&mut self, symbol: Bytes) -> TransportResult<()> {
+        self.recv_feedback().await?;
+        while self.window_full() {
+            // Makes a silent receiver report, and repairs a loss.
+            match timeout(PROBE_INTERVAL, self.wait_feedback()).await {
+                Ok(res) => res?,
+                Err(_) => {
+                    self.send_coded().await?;
+                }
+            }
+        }
+        self.send_source(symbol).await
     }
 
     /// Whether the encoder would refuse another symbol.

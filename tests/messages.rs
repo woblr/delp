@@ -121,3 +121,46 @@ async fn messages_with_lost_symbols_are_left_out() {
     assert!(lost > 0);
     assert!((N as usize / 4..N as usize).contains(&got.len()));
 }
+
+/// Short and long ones in between, some of which share symbols.
+#[tokio::test]
+async fn messages_sent_together_arrive_one_by_one() {
+    const N: u32 = 210;
+    for unordered in [false, true] {
+        let (a, b) = (free_addr(), free_addr());
+        let link = lossy_link(a, b, 20, 7).await;
+        let builder = || SessionBuilder::new().symbol_size(500).unordered(unordered);
+        let (one, other) = tokio::join!(
+            builder().connect(a, link, LIMIT),
+            builder().connect(b, link, LIMIT)
+        );
+        let (mut tx, _rx) = one.unwrap().split();
+        let (_tx, mut rx) = other.unwrap().split();
+        let short = |i: u32| message(i / 6 * 7 + i % 6);
+        let sending = tokio::spawn(async move {
+            let messages: Vec<_> = (0..N).map(short).collect();
+            assert_eq!(tx.send_messages::<Vec<u8>>(&[]).await.unwrap(), 0);
+            let mut symbols = 0;
+            for group in messages.chunks(9) {
+                symbols += tx.send_messages(group).await.unwrap();
+            }
+            assert!(symbols < N as usize * 9 / 10, "{symbols} symbols");
+            assert!(tx.flush(LIMIT).await.unwrap());
+        });
+        let mut got = Vec::new();
+        for i in 0..N {
+            let m = timeout(LIMIT, rx.recv_message()).await;
+            got.push(m.unwrap_or_else(|_| panic!("only {i} came")).unwrap());
+        }
+        if unordered {
+            got.sort_by_key(|m| m[..4].to_vec());
+        }
+        for (i, m) in got.iter().enumerate() {
+            assert!(*m == short(i as u32), "message {i}");
+        }
+        tokio::select! {
+            res = sending => res.unwrap(),
+            _ = rx.recv_message() => panic!("one too many"),
+        }
+    }
+}

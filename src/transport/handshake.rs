@@ -59,6 +59,7 @@ impl Hello {
                 field: config.field(),
                 confirmed: false,
                 takes_trimmed: true,
+                takes_shared: true,
             },
             key,
             peer_key: PublicKey::default(),

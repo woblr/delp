@@ -301,7 +301,8 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
     }
 
     /// Receive the next message sent with
-    /// [`send_message`](super::FecSender::send_message), waiting as long as
+    /// [`send_message`](super::FecSender::send_message) or
+    /// [`send_messages`](super::FecSender::send_messages), waiting as long as
     /// necessary.
     ///
     /// Messages arrive in order, or each as soon as it is complete if the decoder
@@ -310,6 +311,9 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
     /// anything.
     pub async fn recv_message(&mut self) -> TransportResult<Bytes> {
         loop {
+            if let Some(message) = self.messages.pop() {
+                return Ok(message);
+            }
             while let Some((id, symbol)) = self.ready.pop_front() {
                 if let Some(message) = self.messages.push(id, &symbol) {
                     return Ok(message);
