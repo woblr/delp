@@ -12,6 +12,11 @@
 //! last ones of a stream.  Call [`FecSender::flush`] when there is nothing more
 //! to send for now, and [`FecSender::answer_feedback`] while waiting for symbols
 //! that are far apart.
+//!
+//! If the network is down for a moment, or the system cannot send a packet for
+//! another reason that may pass ([`is_temporary`](super::is_temporary)), the packet
+//! is lost like one that the link drops, and sending goes on.  Only if no packet was
+//! ever sent it is an error, as the address is probably wrong then.
 
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
@@ -296,7 +301,8 @@ where
     /// - [`TransportError::Codec`] if the symbol size does not match the
     ///   encoder configuration, or if the window is full and backpressure
     ///   policy is `Reject`.
-    /// - [`TransportError::Io`] on socket send failure.
+    /// - [`TransportError::Io`] on socket send failure, unless it may pass: see
+    ///   [`is_temporary`](super::is_temporary).
     pub async fn send_source(&mut self, data: Bytes) -> TransportResult<()> {
         while !self.encoder.can_send() {
             if let Ok(res) = timeout(CC_RETRY, self.wait_feedback()).await {
@@ -661,6 +667,13 @@ where
     /// Bytes in all datagrams sent so far, without IP and UDP headers.
     pub fn bytes_sent(&self) -> u64 {
         self.path.bytes_sent
+    }
+
+    /// Datagrams among them that the system could not send, for example because the
+    /// network was down.  In a [`DelpSession`](super::DelpSession), this includes
+    /// feedback.
+    pub fn unsent(&self) -> u64 {
+        self.channel.unsent()
     }
 }
 

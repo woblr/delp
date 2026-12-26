@@ -146,7 +146,7 @@ pub async fn run(
                 .await
                 .map_err(|_| anyhow!("timed out waiting for START"))??;
             if let Some(session) = on_start(&buf[..n], peer) {
-                break (session, Wire::Plain { socket, peer });
+                break (session, Wire::plain(socket, peer));
             }
         },
     };

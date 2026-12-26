@@ -419,7 +419,7 @@ async fn run_with<F: FecRateController>(cfg: Config, rate: F) -> anyhow::Result<
     let peer = cfg.dest;
     let wire = match &cfg.key {
         Some(key) => Wire::Sealed(SecureSocket::connect(socket, peer, key, cfg.silence).await?),
-        None => Wire::Plain { socket, peer },
+        None => Wire::plain(socket, peer),
     };
 
     let seed = std::time::SystemTime::now()

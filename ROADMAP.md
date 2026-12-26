@@ -239,6 +239,18 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | 100 bytes, as fast as the sender managed (8 runs of 2 s) | – | – | 84–94 % → 0.2–84 % |
 
   So it is worse where a certain number of packets is lost in a row, as those then stand for a longer time, and better where the link is down for a certain time; `--no-sharing` turns it off. In the last row, 31–38 % of the datagrams arrived at all before and 74–100 % after. The bytes that sharing saves may be used for repair packets that fill gaps, which are longer now. Without that, 4.5 % instead of 2.5 % came late in the fourth row and 3.4 % instead of 2.6 % in the fifth (3 runs each). The machine was busy with other programs.
+- A datagram that the system cannot send at the moment counts as lost (`is_temporary`, `FecSender::unsent`), in sessions, `SecureSocket`, `delp send` and `delp tunnel`. Before, one "network is unreachable" or a full queue of the network interface ended a session. It still is an error if nothing could ever be sent, as the address is probably wrong then, and during a handshake. Real tunnels over a relay with a 25 ms one-way delay, 50 datagrams of 100 bytes per second to an echo service; sending fails with ENETUNREACH for a while (an interposed `sendto` on macOS, not a real interface that goes down). Time from its end to the first answer to a datagram sent after it, and datagrams without an answer, of those sent from 1 s before to 3 s after:
+
+  | Sending fails for, at | Before | After |
+  |---|---|---|
+  | 20 ms, both ends (4 runs) | 1.10 s, 55 of 201 | 0.06 s, 0 |
+  | 0.5 s, both ends (4 runs) | 0.62 s, 55 of 225 | 0.06 s, 0 |
+  | 3 s, both ends (4 runs) | 0.12 s, 155 of 350 | 0.06 s, 0 |
+  | 20 ms, connecting end (5 runs) | 1.10 s, 55 of 201 | 0.06 s, 0 |
+  | 20 ms, serving end (5 runs) | 1.32–1.36 s, 65–67 of 201; once more than 5 s, 152 | 0.06 s, 0 |
+  | 0.5 s, serving end (5 runs) | 0.84–0.87 s, 65–66 of 225; once more than 5 s, 176 | 0.06 s, 0 |
+
+  Those sent meanwhile come late, but they come: the window still holds them. The machine was busy with other programs.
 
 ## Tried or considered, not worth it for now
 
