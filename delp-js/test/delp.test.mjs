@@ -151,6 +151,38 @@ test("SIMD computes the same as portable code", () => {
   }
 });
 
+test("SIMD and portable code send the same with large windows", () => {
+  // Coded packets over many symbols are computed in other ways than those over
+  // a few.  The window fills up, so that every number of symbols occurs.
+  const random = generator(5);
+  for (const fieldBits of [4, 8]) {
+    for (const symbolSize of [40, 255, 256, 1213]) {
+      const options = { symbolSize, fieldBits, window: 255, fec: [1, 1], evictOldest: true };
+      const encoders = [new simd.Encoder(options), new scalar.Encoder(options)];
+      const decoder = new simd.Decoder({ symbolSize, fieldBits });
+      const symbols = Array.from({ length: 260 }, () => bytes(random, symbolSize));
+      const delivered = [];
+      for (const symbol of symbols) {
+        const [packets, expected] = encoders.map((encoder) => {
+          encoder.sendSymbol(symbol);
+          return [...drain(() => encoder.pollPacket(0))];
+        });
+        assert.deepEqual(packets, expected, `${JSON.stringify(options)}`);
+        for (const packet of packets) {
+          if (random() < 0.25) continue;
+          decoder.receive(packet, 0);
+          delivered.push(...drain(() => decoder.pollSymbol()));
+        }
+      }
+      assert(delivered.length > 200, `only ${delivered.length} symbols`);
+      for (const { id, data } of delivered) {
+        assert.deepEqual(data, symbols[id]);
+      }
+      [...encoders, decoder].forEach((it) => it.free());
+    }
+  }
+});
+
 test("memory may grow and is released", () => {
   const random = generator(4);
   const message = bytes(random, 20_000_000);

@@ -43,8 +43,14 @@
 /// is an 8×8 matrix over GF(2).  `vgf2p8affineqb` applies one to 32 bytes at
 /// once, whatever the field polynomial is.
 ///
+/// **Sums over very many symbols:**
+///
+/// Symbols whose coefficients have bits in common can be added up before the
+/// multiplication.  See the module `grouped` and `mul_acc_grouped`.
+///
 /// All 256 nibble table pairs per field are computed at compile time (8 KB
 /// each), eliminating per-call table construction.
+use super::grouped;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 use super::tables::GF2_8_POLY;
 use super::tables::{GF2_4_EXP, GF2_4_LOG, GF2_4_ORDER, GF2_8_EXP, GF2_8_LOG};
@@ -282,7 +288,7 @@ pub fn mul_acc_gf2_8(dst: &mut [u8], src: &[u8], coef: u8) {
 /// `dst[i] ^= Σ coef * src[i]` over GF(2^8), for all `(src, coef)` in `sources`.
 ///
 /// Same result as [`mul_acc_gf2_8`] for one source after the other, but faster
-/// on x86-64 with AVX2, on aarch64 and on WebAssembly when there are several.
+/// when there are several, except on x86-64 with only SSSE3.
 ///
 /// # Panics
 /// Panics if a source is not as long as `dst`.
@@ -293,6 +299,7 @@ pub fn mul_acc_many_gf2_8(dst: &mut [u8], sources: &[(&[u8], u8)]) {
     }
     #[cfg(all(target_family = "wasm", target_feature = "simd128"))]
     if dispatch() == Dispatch::Simd128 {
+        let sources = mul_acc_grouped::<true>(dst, sources);
         return wasm_mul_acc_many(dst, sources, &GF2_8_TBL);
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -318,6 +325,12 @@ pub fn mul_acc_many_gf2_8(dst: &mut [u8], sources: &[(&[u8], u8)]) {
         } else {
             sources
         };
+    // Vectors are dealt with above, so this is for the portable code.
+    let sources = if dispatch() == Dispatch::Scalar {
+        mul_acc_grouped::<true>(dst, sources)
+    } else {
+        sources
+    };
     for &(src, coef) in sources {
         mul_acc_gf2_8(dst, src, coef);
     }
@@ -326,11 +339,13 @@ pub fn mul_acc_many_gf2_8(dst: &mut [u8], sources: &[(&[u8], u8)]) {
 /// `dst[i] ^= Σ coef * src[i]` over GF(2^4), for all `(src, coef)` in `sources`.
 ///
 /// Same result as [`mul_acc_gf2_4`] for one source after the other, but faster
-/// on x86-64 with AVX2 and on WebAssembly when there are several.
+/// on x86-64 with AVX2, on WebAssembly and in the portable code when there are
+/// several, and on aarch64 when there are many.
 ///
 /// # Panics
 /// Panics if a source is not as long as `dst`.
 pub fn mul_acc_many_gf2_4(dst: &mut [u8], sources: &[(&[u8], u8)]) {
+    let sources = mul_acc_grouped::<false>(dst, sources);
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if x86_mul_acc_many(dst, sources, &GF2_4_TBL, &GF2_4_MATRICES) {
         return;
@@ -342,6 +357,76 @@ pub fn mul_acc_many_gf2_4(dst: &mut [u8], sources: &[(&[u8], u8)]) {
     for &(src, coef) in sources {
         mul_acc_gf2_4(dst, src, coef);
     }
+}
+
+/// Whether 64-bit integers can be read at any address without a detour through
+/// single bytes.  Only for architectures where the code that needs it was
+/// measured to be faster than table lookups.
+const FAST_UNALIGNED: bool = cfg!(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_family = "wasm"
+));
+
+/// Do a part of `dst ^= Σ coef * src` with the functions in `grouped`, if this
+/// is faster on this CPU, and return the sources that are left.  Over GF(2^8) if
+/// `BYTES`, otherwise over GF(2^4).
+///
+/// Multiplying 32 bytes by a constant is so fast with AVX2 and GFNI, and 16 with
+/// NEON over GF(2^8), that reading each source twice takes longer.
+fn mul_acc_grouped<'a, 'b, const BYTES: bool>(
+    dst: &mut [u8],
+    mut sources: &'a [(&'b [u8], u8)],
+) -> &'a [(&'b [u8], u8)] {
+    type Kernel = unsafe fn(&mut [u8], &[(&[u8], u8)]);
+    // With fewer sources, or with shorter ones, the other kernels are faster.
+    let (by_groups, min_sources, min_len): (Kernel, usize, usize) = match dispatch() {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        Dispatch::Avx2 if !BYTES => (avx2_mul_acc_by_groups_gf2_4, 48, 256),
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        Dispatch::Neon if !BYTES => (neon_mul_acc_by_groups_gf2_4, 48, 256),
+        // At 64 sources it depends on the CPU which one is faster.
+        #[cfg(all(target_family = "wasm", target_feature = "simd128"))]
+        Dispatch::Simd128 => (
+            grouped::mul_acc_by_groups::<core::arch::wasm32::v128, BYTES>,
+            96,
+            256,
+        ),
+        Dispatch::Scalar if FAST_UNALIGNED => (grouped::mul_acc_by_groups::<u64, BYTES>, 48, 8),
+        #[allow(unreachable_patterns)]
+        _ => return sources,
+    };
+    if dst.len() < min_len {
+        return sources;
+    }
+    while sources.len() >= min_sources {
+        let (group, rest) = sources.split_at(sources.len().min(grouped::MAX_BY_GROUPS));
+        // SAFETY: the CPU has the features.
+        unsafe { by_groups(dst, group) };
+        sources = rest;
+    }
+    if dispatch() == Dispatch::Scalar {
+        while sources.len() >= 2 {
+            let (some, rest) = sources.split_at(sources.len().min(grouped::MAX_BY_BITS));
+            // SAFETY: integers need no features.
+            unsafe { grouped::mul_acc_by_bits::<u64, BYTES>(dst, some) };
+            sources = rest;
+        }
+    }
+    sources
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_mul_acc_by_groups_gf2_4(dst: &mut [u8], sources: &[(&[u8], u8)]) {
+    grouped::mul_acc_by_groups::<core::arch::x86_64::__m256i, false>(dst, sources);
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+unsafe fn neon_mul_acc_by_groups_gf2_4(dst: &mut [u8], sources: &[(&[u8], u8)]) {
+    grouped::mul_acc_by_groups::<core::arch::aarch64::uint8x16_t, false>(dst, sources);
 }
 
 /// `buf[i] = coef * buf[i]` over GF(2^8), in-place.
@@ -1217,7 +1302,7 @@ mod tests {
         // Around the block sizes and the limit on sources per pass, with a
         // `dst` that is not empty and coefficients that include 0, 1 and 255.
         for len in (0..=80).chain([127, 128, 129, 1200, 1400]) {
-            for n in [0, 1, 2, 3, 31, 32, 33, 70] {
+            for n in [0, 1, 2, 3, 31, 32, 33, 47, 48, 70, 129, 180] {
                 let data: Vec<Vec<u8>> = (0..n)
                     .map(|k| (0..len).map(|i| (i * 31 + k * 87 + i * k) as u8).collect())
                     .collect();

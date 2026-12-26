@@ -121,7 +121,7 @@ Runs a Cauchy session through 1 200 coded packets — well past the per-cycle li
 Library:
 
 - GF(2⁴) and GF(2⁸) finite-field arithmetic with compile-time log/exp tables (no `OnceLock` initialisation cost).
-- SIMD multiply-accumulate kernels for the hot path: GFNI with AVX2 (32 B per instruction), AVX2 (64 B/iter, 2× unrolled), SSSE3 (16 B/iter), aarch64 NEON (16 B/iter via `vqtbl1q_u8`), WebAssembly `simd128` (16 B/iter), scalar fallback. On x86-64 with AVX2, sums over several symbols load and store the result only once. On aarch64, sums over eight or more symbols in GF(2⁸) use carry-less multiplication and are reduced only once. Runtime dispatch, except on WebAssembly, which has none.
+- SIMD multiply-accumulate kernels for the hot path: GFNI with AVX2 (32 B per instruction), AVX2 (64 B/iter, 2× unrolled), SSSE3 (16 B/iter), aarch64 NEON (16 B/iter via `vqtbl1q_u8`), WebAssembly `simd128` (16 B/iter), scalar fallback. On x86-64 with AVX2, sums over several symbols load and store the result only once. On aarch64, sums over eight or more symbols in GF(2⁸) use carry-less multiplication and are reduced only once. Where it is faster, symbols are first added up in groups whose coefficients have bits in common, which takes few multiplications however many symbols there are: in the scalar code, on WebAssembly from 96 symbols on, and for GF(2⁴) from 48 on with AVX2 or NEON. Runtime dispatch, except on WebAssembly, which has none.
 - Two coefficient strategies switchable per encoder: Vandermonde and Cauchy. With GF(2⁴), Vandermonde coefficients are combined with a pseudorandom factor for every 15 symbols, as they would repeat otherwise. Versions before this change drop such coded packets and recover nothing from them, so update both ends if you use GF(2⁴).
 - Pluggable strategy traits for window eviction, congestion control, FEC rate, and feedback scheduling.
 - Late recovery: a symbol that has left the sender's window is given up only when the equations already received can no longer yield it. `DecoderConfig::late_recovery` turns this off for applications that prefer a gap over a delay.
@@ -202,7 +202,7 @@ function answer() {
 channel.onmessage = ({ data }) => { decoder.receive(data, performance.now()); answer(); };
 ```
 
-[delp.d.mts](delp-js/delp.d.mts) documents the interface. `delp.wasm` needs an engine with SIMD instructions; `delp-scalar.wasm` runs on others too, but encodes several times slower. Each has about 230 kB.
+[delp.d.mts](delp-js/delp.d.mts) documents the interface. `delp.wasm` needs an engine with SIMD instructions; `delp-scalar.wasm` runs on others too, but encodes 1.3 to 1.8 times slower with symbols of 1024 bytes. Each has about 300 kB.
 
 ## Performance
 
