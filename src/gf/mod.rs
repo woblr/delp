@@ -1,5 +1,6 @@
 pub mod gf2_4;
 pub mod gf2_8;
+mod grouped;
 pub mod simd;
 pub(crate) mod tables;
 

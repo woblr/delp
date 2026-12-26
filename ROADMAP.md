@@ -6,7 +6,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 
 1. **Pacing on shared links.** Up to four paced flows share the links in the tests evenly. On 960 random links (500–10 000 packets/s, 8–200 ms RTT, queues from 12 packets to 4 round trips, 1–8 flows, simulated) more than 20 % of the packets are dropped in 0 of 160 cases with one flow, 7 with two, 13 with three and 81 with eight: with several flows a queue that never empties hides what the round trip would be without it. Next to a modelled TCP flow a paced one gets only 1–12 % of a link with a long queue. Real networks and real TCP are untested. All of that has to come before turning pacing on by default.
 2. **An independent review of the encryption.** The primitives are established ones, the handshake around them is delp's own. An established protocol such as Noise would replace it, but it needs the two ends to agree on who starts.
-3. **AVX-512, and GF(2⁴) sums on aarch64.** The GFNI kernel uses 32-byte vectors; 64-byte ones need Rust 1.89 for the target feature. On aarch64 GF(2⁴) still goes through the symbols one by one. CI has no guaranteed GFNI: some of its x86-64 runners have it and some do not, and the kernel is only tested on those that do.
+3. **AVX-512, and faster code for other architectures.** The GFNI kernel uses 32-byte vectors; 64-byte ones need Rust 1.89 for the target feature. On aarch64 GF(2⁴) still goes through fewer than 48 symbols one by one. 32-bit ARM, RISC-V and others look up every byte in tables: the faster portable code reads 64 bits at any address, which some of them cannot do in one step, and was not measured there. CI has no guaranteed GFNI: some of its x86-64 runners have it and some do not, and the kernel is only tested on those that do.
 4. **JavaScript in real browsers.** `delp-js` is only tested in Node.js, over a simulated link. Missing are a run in browsers over WebRTC or WebTransport, where timers are coarser than pacing would like, and a package on npm. Rust's own tests do not run on WebAssembly either; a test compares the SIMD code with the portable one instead.
 5. **More for `delp tunnel`.** A serving end decrypts the datagrams of all other ends in one task, which has not been measured with many busy ones. With 10 datagrams per second, filling gaps between them made no clear difference, and each takes about 3.7 packets. Real VPNs, games and links are untested.
 
@@ -282,8 +282,25 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | 10 % loss, for 10 ms at a time | 1.26 → 0.17 | 186 → 145 | 4.4 % → 3.5 % | 159 → 158 ms |
 
   None were lost for good. As in `delp tunnel`, it is worse where a certain number of packets is lost in a row and better where the link is down for a certain time. On a link that takes 300 packets per second, with a queue of 50, all messages came within 29 ms; one by one, they need more packets than that, and 45 % were refused as the window was full. Without `trim`, 1263 → 158 bytes per message without loss.
+- Sums over many symbols with few multiplications (`src/gf/grouped.rs`). Symbols whose coefficients have bits in common are added up first, and only those sums are multiplied. It replaces the table lookups in the portable code, and other kernels where it is faster. The JavaScript interface in Node.js, one coded packet per symbol, best of 8 interleaved runs, MB/s before and after; the lowest and highest of 6 CI runners with x86-64 (AMD EPYC 9V74 and 9V45, Intel Xeon 8573C) for each, and one of two with a Neoverse N2, which hardly differ:
+
+  | Module, window, symbol size, loss | Encode, x86-64 | Decode, x86-64 | Encode, N2 | Decode, N2 |
+  |---|---|---|---|---|
+  | `delp-scalar`, 8, 1024, 0 % | 93–142 → 196–305 | 357–479 → 357–523 | 93 → 199 | 316 → 316 |
+  | `delp-scalar`, 64, 1024, 0 % | 14–23 → 83–137 | 284–417 → 302–448 | 15 → 77 | 271 → 269 |
+  | `delp-scalar`, 64, 1024, 10 % | 14–23 → 84–136 | 95–144 → 220–332 | 15 → 77 | 92 → 195 |
+  | `delp-scalar`, 64, 1024, 30 % | 14–23 → 83–136 | 41–65 → 153–233 | 15 → 77 | 42 → 133 |
+  | `delp-scalar`, 255, 1024, 10 % | 4–6 → 32–54 | 30–48 → 121–191 | 4 → 30 | 30 → 102 |
+  | `delp-scalar`, 64, 64, 0 % | 9–14 → 15–23 | 23–34 → 23–38 | 8 → 14 | 19 → 22 |
+  | `delp`, 64, 1024, 10 % | 113–198 → 115–196 | 242–379 → 242–371 | 134 → 134 | 220 → 221 |
+  | `delp`, 128, 1024, 10 % | 65–118 → 89–146 | 170–292 → 208–301 | 81 → 80 | 175 → 173 |
+  | `delp`, 255, 1024, 10 % | 37–68 → 54–88 | 131–210 → 145–227 | 48 → 47 | 119 → 119 |
+
+  The modules are 18 to 28 kB larger. Sums over GF(2⁴) alone, 1200-byte symbols, on the Neoverse N2: 18.0 → 33.4 GB/s with 48 symbols, 17.8 → 35.8 with 64 and 16.8 → 36.2 with 128. With AVX2 and no GFNI, 41 → 54 GB/s with 64 and 39 → 54 with 128, on an AMD EPYC 7763, measured with an earlier version of the same code. On an Apple M1 that was busy with other programs it was about 24 → 30 with 64. All other native kernels are as fast as before.
 
 ## Tried or considered, not worth it for now
+
+- **Adding up symbols in groups before multiplying, with AVX2, GFNI or NEON over GF(2⁸).** It reads every symbol twice, and the multiplication it saves is fast there. 64 symbols of 1200 bytes: 42 → 31 GB/s with AVX2 on an EPYC 7763, and 30 → 17 on an Apple M1. On a Neoverse N2 it was 17 → 20, and 17 → 24 with 128. On WebAssembly with 64 symbols, encoding was 11 % faster on x86-64 and 14 % slower on the Neoverse N2.
 
 - **Waiting for an overtaken symbol until it is more likely lost than late.** With odds of 1 instead of 16, 0.54 % instead of 0.076 % came late at 2 % loss and 10 ms of jitter, for 5.7 % instead of 10.0 % overhead. A higher `margin` that brings the overhead back up to 12.0 % still left 0.086 % late. Odds of 32 save less: 3.4 % overhead instead of 2.9 % without loss and with 20 ms of jitter.
 - **One acknowledgement in 50 ms also when coded packets arrive in a row.** With 10 datagrams per second the sender then kept probing while it waited: 13 % more bytes on the way there and 6 % more in all (one run). If such an answer only started the next 50 ms, it was still 5 % in all (six runs).
