@@ -198,6 +198,19 @@ enum Command {
         /// Mean length of a loss burst in packets (default: independent losses).
         #[arg(long)]
         burst: Option<f64>,
+        /// Mean time in milliseconds for which a link loses everything, however
+        /// many packets that are.
+        #[arg(long, value_name = "MS", conflicts_with = "burst")]
+        burst_ms: Option<f64>,
+        /// Add a second link with losses of its own, and send this over it.
+        #[arg(long, value_enum)]
+        spread: Option<sim::Spread>,
+        /// Average packet loss rate of the second link (default: as the first).
+        #[arg(long, requires = "spread")]
+        second_loss: Option<f64>,
+        /// One-way delay of the second link (default: as the first).
+        #[arg(long, value_name = "MS", requires = "spread")]
+        second_delay_ms: Option<f64>,
         /// Milliseconds between source symbols.
         #[arg(long, default_value = "1.0")]
         interval_ms: f64,
@@ -419,6 +432,10 @@ async fn main() -> anyhow::Result<()> {
             fill_gaps_ms,
             loss,
             burst,
+            burst_ms,
+            spread,
+            second_loss,
+            second_delay_ms,
             interval_ms,
             delay_ms,
             jitter_ms,
@@ -429,6 +446,7 @@ async fn main() -> anyhow::Result<()> {
             strategy,
         } => {
             let us = |ms: f64| (ms * 1000.0) as u64;
+            let burst_at = |loss| burst.unwrap_or_else(|| sim::independent_burst(loss));
             let sc = sim::Scenario {
                 symbols,
                 symbol_size,
@@ -451,7 +469,17 @@ async fn main() -> anyhow::Result<()> {
                 repair_at_once,
                 fill_gaps_us: fill_gaps_ms.map(us),
                 loss,
-                burst: burst.unwrap_or_else(|| sim::independent_burst(loss)),
+                burst: burst_at(loss),
+                burst_us: burst_ms.map(|ms| ms * 1000.0),
+                second_link: spread.map(|spread| {
+                    let loss = second_loss.unwrap_or(loss);
+                    sim::SecondLink {
+                        spread,
+                        loss,
+                        burst: burst_at(loss),
+                        delay_us: us(second_delay_ms.unwrap_or(delay_ms)),
+                    }
+                }),
                 interval_us: us(interval_ms),
                 delay_us: us(delay_ms),
                 jitter_us: us(jitter_ms),
