@@ -30,6 +30,7 @@ mod demux;
 mod handshake;
 #[cfg(feature = "secure")]
 mod listener;
+mod outage;
 pub mod receiver;
 #[cfg(feature = "secure")]
 mod secure;
@@ -42,6 +43,7 @@ pub use crate::pace::Pacer;
 pub use contact::Contact;
 #[cfg(feature = "secure")]
 pub use listener::Listener;
+pub use outage::is_temporary;
 pub use receiver::FecReceiver;
 #[cfg(feature = "secure")]
 pub use secure_socket::{random_key, SecureSocket};

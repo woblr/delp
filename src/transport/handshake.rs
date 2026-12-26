@@ -25,6 +25,7 @@ use crate::wire::HelloPacket;
 
 use super::channel::Channel;
 use super::demux::Datagram;
+use super::outage::is_unreachable;
 #[cfg(feature = "secure")]
 use super::secure::{self, Ephemeral, SharedKey};
 use super::TransportResult;
@@ -574,15 +575,6 @@ async fn send(socket: &UdpSocket, to: SocketAddr, raw: &[u8]) -> TransportResult
         Err(e) if !is_unreachable(&e) => Err(e.into()),
         _ => Ok(()),
     }
-}
-
-/// Some systems report that nobody listens at the other end, which only means
-/// that it is not there yet.
-fn is_unreachable(e: &Error) -> bool {
-    matches!(
-        e.kind(),
-        ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
-    )
 }
 
 #[cfg(all(test, feature = "secure"))]

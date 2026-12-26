@@ -84,6 +84,8 @@ impl SecureSocket {
         self.channel.rejected()
     }
 
+    /// What the system cannot send at the moment, for example because the network is
+    /// down, is lost without an error: see [`is_temporary`](super::is_temporary).
     pub async fn send(&self, datagram: &[u8]) -> Result<()> {
         self.channel.send_to(datagram, self.remote).await?;
         Ok(())
@@ -97,7 +99,7 @@ impl SecureSocket {
             return Ok(copy(&raw, buf));
         }
         loop {
-            let (n, from) = self.channel.socket.recv_from(&mut self.rx_buf).await?;
+            let (n, from) = self.channel.recv_from(&mut self.rx_buf).await?;
             if let Some(raw) = self.open(n, from) {
                 return Ok(copy(raw, buf));
             }
@@ -111,7 +113,7 @@ impl SecureSocket {
             return Ok(copy(&raw, buf));
         }
         loop {
-            let (n, from) = self.channel.socket.try_recv_from(&mut self.rx_buf)?;
+            let (n, from) = self.channel.try_recv_from(&mut self.rx_buf)?;
             if let Some(raw) = self.open(n, from) {
                 return Ok(copy(raw, buf));
             }
