@@ -102,6 +102,8 @@ Datagrams that wait to be sent at the same time share a packet if they fit; none
 
 `--field gf16` simulates GF(2⁴) instead of GF(2⁸).
 
+`--burst-ms 500` makes a link lose everything for 500 ms at a time on average, however many packets that are, instead of a number of packets in a row. `--spread` adds a second link with losses of its own (`--second-loss`, `--second-delay-ms`): `repair` sends coded packets over it, `alternate` every other packet, `duplicate` a copy of every packet, and `switch` keeps symbols on one link until one is reported lost or nothing is heard of them. Only the simulator can do this so far, the transport uses one link.
+
 `--symbol-size 1200 --data 60:200` fills each symbol with 60 to 200 bytes of data and reports the bytes sent; with `--trim`, the padding is left out of the packets.
 
 `--playout-ms` also reports the symbols that were lost or came later than that, which is what a player with a fixed delay cares about.

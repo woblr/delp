@@ -9,7 +9,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 3. **AVX-512, and faster code for other architectures.** The GFNI kernel uses 32-byte vectors; 64-byte ones need Rust 1.89 for the target feature. On aarch64 GF(2⁴) still goes through fewer than 48 symbols one by one. 32-bit ARM, RISC-V and others look up every byte in tables: the faster portable code reads 64 bits at any address, which some of them cannot do in one step, and was not measured there. CI has no guaranteed GFNI: some of its x86-64 runners have it and some do not, and the kernel is only tested on those that do.
 4. **JavaScript in real browsers.** `delp-js` is only tested in Node.js, over a simulated link. Missing are a run in browsers over WebRTC or WebTransport, where timers are coarser than pacing would like, and a package on npm. Rust's own tests do not run on WebAssembly either; a test compares the SIMD code with the portable one instead.
 5. **More for `delp tunnel`.** A serving end decrypts the datagrams of all other ends in one task, which has not been measured with many busy ones. With 10 datagrams per second, filling gaps between them made no clear difference, and each takes about 3.7 packets. Real VPNs, games and links are untested.
-6. **Several links at once.** A session with a key is recognised wherever its packets come from, so one end could send over Wi-Fi and a mobile network at the same time, with repair on the link that did not lose the packet. Missing are a scheduler, round-trip times and losses for each link, and answers over more than the latest one. `delp sim` should show first what it gains.
+6. **Several links at once.** A session with a key is recognised wherever its packets come from, so one end could send over Wi-Fi and a mobile network at the same time. The simulations below say what for: symbols on one link, coded packets on the other, and a change as soon as acknowledgements show a loss or stop; copies of all packets for those who can pay for twice as many. The first needs no change to the wire format, as the sender knows which link each symbol took. Missing are the same in the transport, with acknowledgements over both links instead of the latest one, and a time to wait for them that comes from measured round trips. With short bursts it gains little, and a slower link is used as much as its losses allow, whatever the delay costs; copying only the packets that matter most was not tried.
 
 ## Done
 
@@ -307,6 +307,20 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | 500 ms, 0 % | 1.58–1.59 s, 3 of 7 | 0.06 s, 0 |
 
   The connecting end did not send anything special. A real change from one network to another was not tried.
+- Two links in `delp sim` (`--spread`), and losses that last for a time instead of a number of packets (`--burst-ms`), as the latter would last longer on a link that gets fewer packets. A million symbols each, one per ms, `HybridFecRate`, `LossAwareFeedbackPolicy`, unordered, repair at once, a window of 256, a 25 ms one-way delay; both links lose the same share, independently of each other, unless noted, and acknowledgements take both. Symbols lost or later than 100 ms, and packets sent beyond one per symbol:
+
+  | Loss, burst | One link | `repair` | `alternate` | `switch` | `duplicate` |
+  |---|---|---|---|---|---|
+  | 2 %, independent | 0.017 %, 5 % | 0.015 %, 5 % | 0.02 %, 5 % | 0.015 %, 5 % | 0 %, 104 % |
+  | 2 %, 10 ms | 0.29 %, 5 % | 0.29 %, 5 % | 0.22 %, 5 % | 0.3 %, 5 % | 0 %, 104 % |
+  | 10 %, 10 ms | 2.7 %, 26 % | 2.5 %, 24 % | 1.6 %, 24 % | 2.3 %, 24 % | 0.049 %, 107 % |
+  | 5 %, 50 ms | 3.5 %, 13 % | 3.4 %, 12 % | 2.6 %, 13 % | 2.5 %, 12 % | 0.079 %, 105 % |
+  | 5 %, 500 ms | 4.5 %, 8 % | 4.4 %, 10 % | 4.6 %, 19 % | 0.98 %, 12 % | 0.17 %, 105 % |
+  | 2 %, 2 s | 1.7 %, 4 % | 1.4 %, 3 % | 2.3 %, 10 % | 0.23 %, 6 % | 0.066 %, 104 % |
+  | 30 %, 10 ms; second link 1 % | 10.9 %, 82 % | 2.8 %, 61 % | 2.2 %, 34 % | 1.4 %, 9 % | 0.022 %, 105 % |
+  | 10 %, 10 ms; second link 2 %, 60 ms delay | 2.7 %, 26 % | 6.5 %, 36 % | 1.7 %, 43 % | 2.2 %, 16 % | 0.16 %, 115 % |
+
+  Sending only the repair over the second link gains nothing unless that link is much better, and next to a slow one it is worse. Alternating helps with short bursts, but an outage of one link takes half of the packets for as long as it lasts. Changing the link is good for outages and for links of unequal quality, for at most 4 points more packets. The run with bursts of 2 s has only about ten of them on each link, so its numbers are rough. Nothing was limited in capacity, and real networks were not tried.
 
 ## Tried or considered, not worth it for now
 

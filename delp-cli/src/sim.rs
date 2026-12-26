@@ -15,7 +15,7 @@ use bytes::Bytes;
 use delp::codec::{Decoder, DecoderEvent, Encoder, EncoderOutput};
 use delp::config::{BackpressureMode, DecoderConfig, EncoderConfig, Field, MatrixStrategy};
 use delp::policy::{FecRateController, FeedbackPolicy};
-use delp::wire::{CommonHeader, DelpPacket};
+use delp::wire::{CommonHeader, DelpPacket, FeedbackPacket};
 use delp::{
     AnyAckPolicy, ConstantFecRate, ConstantFeedbackPolicy, HybridFecRate, LossAwareFeedbackPolicy,
     NoCongestionControl,
@@ -27,6 +27,29 @@ pub enum Rate {
     Fixed(usize, usize),
     /// [`HybridFecRate`] with this margin.
     Hybrid(f64),
+}
+
+/// Which of two links a packet takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Spread {
+    /// Symbols the first, coded packets the second.
+    Repair,
+    /// Each packet the one that the packet before it did not take.
+    Alternate,
+    /// Symbols one link until one of them is lost or nothing is heard of them, and
+    /// then the other; coded packets the one that symbols do not take.
+    Switch,
+    /// Every packet takes both.
+    Duplicate,
+}
+
+/// A second link between the ends.  What is not here is as on the first one.
+#[derive(Clone, Copy, Debug)]
+pub struct SecondLink {
+    pub spread: Spread,
+    pub loss: f64,
+    pub burst: f64,
+    pub delay_us: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -54,6 +77,9 @@ pub struct Scenario {
     pub loss: f64,
     /// Mean number of consecutive packets lost.
     pub burst: f64,
+    /// Mean time for which a link loses everything, instead of `burst`.
+    pub burst_us: Option<f64>,
+    pub second_link: Option<SecondLink>,
     /// Time between source symbols, in microseconds.
     pub interval_us: u64,
     pub delay_us: u64,
@@ -74,6 +100,7 @@ pub struct Report {
     pub data_bytes: u64,
     pub sent_bytes: u64,
     pub source_sent: u64,
+    pub coded_sent: u64,
     /// Bytes in front of the payload of all coded packets, and of the one that
     /// has the most.
     pub coded_header_bytes: u64,
@@ -97,11 +124,12 @@ impl Report {
     pub fn channel_loss(&self) -> f64 {
         self.channel_lost as f64 / self.sent.max(1) as f64
     }
+    /// Packets sent per symbol, beyond the first.
     pub fn overhead(&self) -> f64 {
         (self.sent - self.source_sent) as f64 / self.source_sent.max(1) as f64
     }
     pub fn mean_coded_header(&self) -> f64 {
-        self.coded_header_bytes as f64 / (self.sent - self.source_sent).max(1) as f64
+        self.coded_header_bytes as f64 / self.coded_sent.max(1) as f64
     }
     pub fn mean_latency_ms(&self) -> f64 {
         let sum: u64 = self.latency_us.iter().sum();
@@ -118,6 +146,7 @@ impl Report {
         self.data_bytes += other.data_bytes;
         self.sent_bytes += other.sent_bytes;
         self.source_sent += other.source_sent;
+        self.coded_sent += other.coded_sent;
         self.coded_header_bytes += other.coded_header_bytes;
         self.max_coded_header = self.max_coded_header.max(other.max_coded_header);
         self.feedback_sent += other.feedback_sent;
@@ -146,40 +175,167 @@ impl Rng {
 struct Channel {
     rng: Rng,
     bad: bool,
+    loss: f64,
     enter_bad: f64,
     leave_bad: f64,
+    /// Mean duration of a burst, and when the state was last looked at.
+    burst_us: Option<f64>,
+    last: u64,
     delay_us: u64,
     jitter_us: u64,
 }
 
 impl Channel {
-    fn new(sc: &Scenario, seed: u64) -> Self {
+    fn new(sc: &Scenario, loss: f64, burst: f64, delay_us: u64, seed: u64) -> Self {
         let mut rng = Rng(seed);
-        let leave_bad = 1.0 / sc.burst;
+        let leave_bad = 1.0 / burst;
         Self {
-            bad: rng.unit() < sc.loss,
+            bad: rng.unit() < loss,
             rng,
+            loss,
             // Chosen so that the stationary probability of `bad` is `loss`.
-            enter_bad: sc.loss * leave_bad / (1.0 - sc.loss),
+            enter_bad: loss * leave_bad / (1.0 - loss),
             leave_bad,
-            delay_us: sc.delay_us,
+            burst_us: sc.burst_us,
+            last: 0,
+            delay_us,
             jitter_us: sc.jitter_us,
         }
     }
 
     /// Arrival time of a packet sent at `now`, or `None` if it is lost.
     fn send(&mut self, now: u64) -> Option<u64> {
-        let lost = self.bad;
-        let flip = if self.bad {
-            self.leave_bad
+        let lost = if let Some(burst_us) = self.burst_us {
+            // The same two states, but they change with time and not with packets:
+            // the longer ago the last look, the less it says about now.
+            let elapsed = (now - self.last) as f64;
+            self.last = now;
+            let memory = (-elapsed / (burst_us * (1.0 - self.loss))).exp();
+            let before = if self.bad { 1.0 } else { 0.0 };
+            self.bad = self.rng.unit() < self.loss + (before - self.loss) * memory;
+            self.bad
         } else {
-            self.enter_bad
+            let lost = self.bad;
+            let flip = if self.bad {
+                self.leave_bad
+            } else {
+                self.enter_bad
+            };
+            if self.rng.unit() < flip {
+                self.bad = !self.bad;
+            }
+            lost
         };
-        if self.rng.unit() < flip {
-            self.bad = !self.bad;
-        }
         let jitter = self.rng.next() % (self.jitter_us + 1);
         (!lost).then_some(now + self.delay_us + jitter)
+    }
+}
+
+/// The links in one direction.
+struct Links {
+    first: Channel,
+    second: Option<(Spread, Channel)>,
+    /// The last packet took the second one, or with [`Spread::Switch`] the last
+    /// symbol did.
+    on_second: bool,
+    /// With [`Spread::Switch`]: the first symbol since the last change of the link,
+    /// and when the latest one that is known to have arrived was sent, or the time
+    /// of that change if it is later.
+    since: u32,
+    heard: u64,
+    /// How long to go without news before changing the link.
+    patience_us: u64,
+}
+
+impl Links {
+    fn new(sc: &Scenario, seed: u64) -> Self {
+        let second = sc.second_link.map(|link| {
+            let seed = Rng(seed ^ 0x5EC0_4D11).next();
+            let channel = Channel::new(sc, link.loss, link.burst, link.delay_us, seed);
+            (link.spread, channel)
+        });
+        Self {
+            first: Channel::new(sc, sc.loss, sc.burst, sc.delay_us, seed),
+            second,
+            // The first packet takes the first link.
+            on_second: sc
+                .second_link
+                .is_some_and(|l| l.spread == Spread::Alternate),
+            since: 0,
+            heard: 0,
+            // A round trip, and a bit more than the time between two reports from a
+            // receiver that misses nothing.
+            patience_us: 2 * sc.delay_us.max(sc.second_link.map_or(0, |l| l.delay_us))
+                + 2 * sc.jitter_us
+                + u64::from(sc.feedback_every + 8) * sc.interval_us,
+        }
+    }
+
+    fn switches(&self) -> bool {
+        matches!(self.second, Some((Spread::Switch, _)))
+    }
+
+    /// Symbols take the other link from `next` on.
+    fn switch(&mut self, now: u64, next: u32) {
+        self.on_second = !self.on_second;
+        self.since = next;
+        self.heard = now;
+    }
+
+    /// Symbol `id` is about to be sent.
+    fn before_symbol(&mut self, now: u64, id: u32) {
+        if self.switches() && now > self.heard + self.patience_us {
+            self.switch(now, id);
+        }
+    }
+
+    /// The acknowledgements tell which link loses packets, as the sender knows
+    /// which one each symbol took.
+    fn on_feedback(&mut self, now: u64, next: u32, interval_us: u64, p: &FeedbackPacket) {
+        if !self.switches() {
+            return;
+        }
+        let Some(high) = p.acked_ids().last().or(p.first_src_id.checked_sub(1)) else {
+            return;
+        };
+        self.heard = self.heard.max(u64::from(high) * interval_us);
+        let from = self.since.max(p.first_src_id);
+        if p.nb_missing_src > 0 && (from..high).any(|id| !p.is_acked(id)) {
+            self.switch(now, next);
+        }
+    }
+
+    /// Over the first and over the second link: whether the packet is sent there,
+    /// and when it arrives if it does.
+    fn send(&mut self, now: u64, coded: bool) -> [Option<Option<u64>>; 2] {
+        let Some((spread, second)) = &mut self.second else {
+            return [Some(self.first.send(now)), None];
+        };
+        let (on_first, on_second) = match spread {
+            Spread::Switch => {
+                let second_link = self.on_second != coded;
+                (!second_link, second_link)
+            }
+            Spread::Repair => (!coded, coded),
+            Spread::Alternate => (self.on_second, !self.on_second),
+            Spread::Duplicate => (true, true),
+        };
+        if *spread != Spread::Switch {
+            self.on_second = on_second;
+        }
+        [
+            on_first.then(|| self.first.send(now)),
+            on_second.then(|| second.send(now)),
+        ]
+    }
+
+    /// Feedback is small, and takes every link there is.
+    fn send_feedback(&mut self, now: u64) -> [Option<u64>; 2] {
+        let second = self.second.as_mut();
+        [
+            self.first.send(now),
+            second.and_then(|(_, second)| second.send(now)),
+        ]
     }
 }
 
@@ -245,12 +401,17 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
     rate: F,
     feedback: P,
 ) -> anyhow::Result<Report> {
-    ensure!((0.0..1.0).contains(&sc.loss), "--loss must be in 0.0..1.0");
+    let second = sc.second_link.map(|link| (link.loss, link.burst));
+    for (loss, burst) in [Some((sc.loss, sc.burst)), second].into_iter().flatten() {
+        ensure!((0.0..1.0).contains(&loss), "the loss must be in 0.0..1.0");
+        ensure!(
+            sc.burst_us.is_some() || burst >= 1.0 && loss / (1.0 - loss) <= burst,
+            "--burst {burst} is too short for a loss rate of {loss}",
+        );
+    }
     ensure!(
-        sc.burst >= 1.0 && sc.loss / (1.0 - sc.loss) <= sc.burst,
-        "--burst {} is too short for a loss rate of {}",
-        sc.burst,
-        sc.loss
+        sc.burst_us.is_none_or(|us| us > 0.0),
+        "--burst-ms must be positive"
     );
 
     ensure!(
@@ -277,8 +438,8 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
         dec_cfg = dec_cfg.max_wait(Duration::from_micros(us));
     }
     let mut dec = Decoder::new(dec_cfg.build()?, feedback);
-    let mut forward = Channel::new(sc, sc.seed);
-    let mut reverse = Channel::new(sc, !sc.seed);
+    let mut forward = Links::new(sc, sc.seed);
+    let mut reverse = Links::new(sc, !sc.seed);
 
     // The stream runs on past the measured symbols, so that the last of them
     // have the same chance of recovery as the rest.
@@ -310,6 +471,7 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
                 if let Some(gap) = sc.fill_gaps_us.filter(|&gap| gap < sc.interval_us) {
                     push(&mut events, now + gap, Event::Gap);
                 }
+                forward.before_symbol(now, id);
                 enc.submit_source(symbol)?
             }
             Event::Gap if enc.loss_rate() >= GAP_MIN_LOSS => {
@@ -318,6 +480,7 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
             Event::Feedback(raw) => {
                 if let DelpPacket::Feedback(p) = DelpPacket::parse(raw)? {
                     enc.handle_feedback(0, &p);
+                    forward.on_feedback(now, enc.next_source_id(), sc.interval_us, &p);
                 }
                 if sc.repair_at_once {
                     enc.generate_repair()?
@@ -328,23 +491,26 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
             Event::Gap | Event::Data(_) | Event::Deadline => Vec::new(),
         };
         for out in sent {
-            let raw = match out {
+            let (raw, coded) = match out {
                 EncoderOutput::Source(b) => {
                     report.source_sent += 1;
-                    b
+                    (b, false)
                 }
                 EncoderOutput::Coded(b) => {
                     let header = CommonHeader::parse(&b)?.hdr_len_bytes();
                     report.coded_header_bytes += header as u64;
                     report.max_coded_header = report.max_coded_header.max(header);
-                    b
+                    report.coded_sent += 1;
+                    (b, true)
                 }
             };
-            report.sent += 1;
-            report.sent_bytes += raw.len() as u64;
-            match forward.send(now) {
-                Some(at) => push(&mut events, at, Event::Data(raw)),
-                None => report.channel_lost += 1,
+            for arrival in forward.send(now, coded).into_iter().flatten() {
+                report.sent += 1;
+                report.sent_bytes += raw.len() as u64;
+                match arrival {
+                    Some(at) => push(&mut events, at, Event::Data(raw.clone())),
+                    None => report.channel_lost += 1,
+                }
             }
         }
         let decoded = match ev {
@@ -370,8 +536,8 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
                 }
                 DecoderEvent::SendFeedback(raw) => {
                     report.feedback_sent += 1;
-                    if let Some(at) = reverse.send(now) {
-                        push(&mut events, at, Event::Feedback(raw));
+                    for at in reverse.send_feedback(now).into_iter().flatten() {
+                        push(&mut events, at, Event::Feedback(raw.clone()));
                     }
                 }
                 _ => {}
@@ -412,17 +578,26 @@ pub fn run(
 ) -> anyhow::Result<()> {
     println!("delp sim");
     println!(
-        "  symbols={}×{runs} window={} field={:?} rate={:?} loss={:.1}% burst={:.2} interval={}ms delay={}ms jitter={}ms\n",
+        "  symbols={}×{runs} window={} field={:?} rate={:?} loss={:.1}% burst={} interval={}ms delay={}ms jitter={}ms\n",
         sc.symbols,
         sc.window,
         sc.field,
         sc.rate,
         sc.loss * 100.0,
-        sc.burst,
+        sc.burst_us
+            .map_or(format!("{:.2}", sc.burst), |us| format!("{}ms", us / 1000.0)),
         sc.interval_us as f64 / 1000.0,
         sc.delay_us as f64 / 1000.0,
         sc.jitter_us as f64 / 1000.0,
     );
+    if let Some(link) = sc.second_link {
+        println!(
+            "  second link: spread={:?} loss={:.1}% delay={}ms\n",
+            link.spread,
+            link.loss * 100.0,
+            link.delay_us as f64 / 1000.0,
+        );
+    }
     println!(
         "  strategy      channel loss  residual loss  overhead  feedback   latency mean / p50 / p99 / max"
     );
@@ -485,6 +660,8 @@ mod tests {
             fill_gaps_us: None,
             loss: 0.1,
             burst: 4.0,
+            burst_us: None,
+            second_link: None,
             interval_us: 1000,
             delay_us: 20_000,
             jitter_us: 0,
@@ -496,12 +673,102 @@ mod tests {
 
     #[test]
     fn channel_matches_its_parameters() {
-        let mut ch = Channel::new(&scenario(), 7);
+        let mut ch = Channel::new(&scenario(), 0.1, 4.0, 20_000, 7);
         let lost: Vec<bool> = (0..400_000).map(|t| ch.send(t).is_none()).collect();
         let losses = lost.iter().filter(|&&l| l).count() as f64;
         let bursts = lost.windows(2).filter(|w| !w[0] && w[1]).count() as f64;
         assert!((losses / lost.len() as f64 - 0.1).abs() < 0.01);
         assert!((losses / bursts - 4.0).abs() < 0.2);
+    }
+
+    /// However often packets are sent.
+    #[test]
+    fn bursts_in_time_do_not_depend_on_the_packets() {
+        let sc = Scenario {
+            burst_us: Some(10_000.0),
+            ..scenario()
+        };
+        for interval in [100, 1000, 4000] {
+            let mut ch = Channel::new(&sc, 0.1, 4.0, 20_000, 7);
+            let lost: Vec<bool> = (0..400_000)
+                .map(|i| ch.send(i * interval).is_none())
+                .collect();
+            let losses = lost.iter().filter(|&&l| l).count() as f64;
+            assert!((losses / lost.len() as f64 - 0.1).abs() < 0.015);
+            // Two packets in a row are both lost with the probability that the
+            // link is down at two moments that far apart.
+            let both = lost.windows(2).filter(|w| w[0] && w[1]).count() as f64;
+            let expected = 0.1 + 0.9 * (-(interval as f64) / 9000.0).exp();
+            assert!((both / losses - expected).abs() < 0.02, "{interval} µs");
+        }
+    }
+
+    #[test]
+    fn packets_take_the_links_they_should() {
+        let taken = |spread| {
+            let second_link = Some(SecondLink {
+                spread,
+                loss: 0.0,
+                burst: 1.0,
+                delay_us: 30_000,
+            });
+            let sc = Scenario {
+                loss: 0.0,
+                burst: 1.0,
+                second_link,
+                ..scenario()
+            };
+            let mut links = Links::new(&sc, 1);
+            [false, false, true, false].map(|coded| links.send(0, coded))
+        };
+        const FIRST: [Option<Option<u64>>; 2] = [Some(Some(20_000)), None];
+        const SECOND: [Option<Option<u64>>; 2] = [None, Some(Some(30_000))];
+        const BOTH: [Option<Option<u64>>; 2] = [Some(Some(20_000)), Some(Some(30_000))];
+        assert_eq!(taken(Spread::Repair), [FIRST, FIRST, SECOND, FIRST]);
+        assert_eq!(taken(Spread::Switch), [FIRST, FIRST, SECOND, FIRST]);
+        assert_eq!(taken(Spread::Alternate), [FIRST, SECOND, FIRST, SECOND]);
+        assert_eq!(taken(Spread::Duplicate), [BOTH; 4]);
+    }
+
+    /// Two links that are each down for a second now and then, but seldom at the
+    /// same time.
+    #[test]
+    fn a_second_link_bridges_outages() {
+        let run = |spread: Option<Spread>| {
+            let sc = Scenario {
+                symbols: 6000,
+                window: 256,
+                interval_us: 2000,
+                loss: 0.05,
+                burst_us: Some(1_000_000.0),
+                second_link: spread.map(|spread| SecondLink {
+                    spread,
+                    loss: 0.05,
+                    burst: 1.0,
+                    delay_us: 25_000,
+                }),
+                rate: Rate::Hybrid(1.25),
+                feedback_every: 32,
+                feedback_busy: Some(4),
+                delay_us: 25_000,
+                unordered: true,
+                repair_at_once: true,
+                ..scenario()
+            };
+            let r = simulate_many(&sc, MatrixStrategy::Vandermonde, 10).unwrap();
+            (r.unusable(100_000), r.overhead())
+        };
+        let spreads = [None, Some(Spread::Switch), Some(Spread::Duplicate)];
+        let results = std::thread::scope(|scope| {
+            let runs = spreads.map(|spread| scope.spawn(move || run(spread)));
+            runs.map(|run| run.join().unwrap())
+        });
+        println!("late and overhead for {spreads:?}: {results:?}");
+        let [(alone, _), (switched, overhead), (doubled, overhead_doubled)] = results;
+        assert!(switched < alone / 3.0);
+        assert!(overhead < 0.15);
+        assert!(doubled < alone / 5.0);
+        assert!(overhead_doubled > 1.0);
     }
 
     #[test]
