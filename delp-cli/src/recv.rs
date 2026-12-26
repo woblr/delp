@@ -17,7 +17,7 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
-use tokio::time::timeout;
+use tokio::time::{timeout, Instant};
 
 use delp::codec::decoder::Decoder;
 use delp::codec::DecoderEvent;
@@ -154,6 +154,7 @@ pub async fn run(
     // 2) Build the matched decoder.
     let dec_cfg = DecoderConfig::builder(session.symbol_size).build()?;
     let mut decoder = Decoder::new(dec_cfg, LossAwareFeedbackPolicy::new(4, 16));
+    let epoch = Instant::now();
 
     let mut symbols: BTreeMap<u32, Bytes> = BTreeMap::new();
     let mut pkts_in = 0u64;
@@ -164,6 +165,8 @@ pub async fn run(
     while (symbols.len() as u32) < session.n_symbols {
         let mut received = timeout(FEEDBACK_DELAY.min(wait), wire.recv(&mut buf)).await;
         if received.is_err() {
+            // What it wants to report is part of the feedback that follows.
+            let _ = decoder.handle_timeout(epoch.elapsed());
             let _ = wire.send(&decoder.feedback()).await;
             received = timeout(wait, wire.recv(&mut buf)).await;
         }
@@ -179,6 +182,7 @@ pub async fn run(
             continue;
         }
         pkts_in += 1;
+        decoder.set_time(epoch.elapsed());
 
         let events = match buf[3] {
             CTRL_END => {

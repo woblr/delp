@@ -251,9 +251,32 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | 0.5 s, serving end (5 runs) | 0.84–0.87 s, 65–66 of 225; once more than 5 s, 176 | 0.06 s, 0 |
 
   Those sent meanwhile come late, but they come: the window still holds them. The machine was busy with other programs.
+- Late symbols are told from lost ones. Every symbol that a later one overtook used to be reported as missing at once and was repaired, also on links that lose nothing. Now the decoder measures how late overtaken symbols come, and takes one for lost once it is no longer 16 times more likely that it still comes. No change to the wire format; only the receiving end needs it, and it has to know the time. `delp sim`, `HybridFecRate`, `LossAwareFeedbackPolicy`, unordered, repair at once, a window of 256, a 25 ms one-way delay plus up to the jitter given, 200 000 symbols each, one per ms unless noted:
+
+  | Loss, burst, jitter | Overhead | Feedback per symbol | p99 latency | Lost or later than 100 ms |
+  |---|---|---|---|---|
+  | 0 %, –, 5 ms | 6.7 % → 2.9 % | 27 % → 4 % | 30 → 30 ms | 0 → 0 |
+  | 0 %, –, 20 ms | 16.6 % → 2.9 % | 37 % → 4 % | 45 → 45 ms | 0 → 0 |
+  | 0 %, –, 30 ms, one per 16 ms, gaps filled | 10.4 % → 4.5 % | 11 % → 4 % | 55 → 55 ms | 0 → 0 |
+  | 0.1 %, 1.1, 20 ms | 16.8 % → 3.8 % | 37 % → 6 % | 45 → 45 ms | 0 → 0.011 % |
+  | 0.5 %, 1.5, 10 ms | 11.5 % → 5.5 % | 34 % → 10 % | 35 → 35 ms | 0 → 0.013 % |
+  | 2 %, 2, 10 ms | 12.9 % → 10.0 % | 34 % → 25 % | 53 → 61 ms | 0.014 % → 0.076 % |
+  | 5 %, 3, 10 ms | 19.0 % → 18.9 % | 34 % → 34 % | 89 → 90 ms | 0.27 % → 0.31 % |
+
+  So at 2 % loss it costs some latency: the repair nobody needed also made up for real losses. Those who want that can raise `margin`. With ordered delivery, where a lost symbol holds up others, it shows sooner: at 0.5 % loss in bursts of 1.5, 10 ms of jitter, a 20 ms delay and a window of 128, the p99 latency went from 41–45 to 58–67 ms (four sets of seeds), against 55–58 ms on the same link without jitter, while the overhead went from 12.7 % to 6.1 %. Without jitter the results are exactly the same as before. Real tunnels over a relay with a 25 ms one-way delay plus jitter, before and after at the same time, two runs of 15 s each; the datagrams that came later than 100 ms (0.3 to 1.2 %) do not differ by more than between runs, and none were lost:
+
+  | Datagrams, loss, jitter | Packets there | Acknowledgements | Bytes both ways, headers included, per datagram |
+  |---|---|---|---|
+  | 400/s of 1200 bytes, 0 %, 10 ms | 1.13–1.18 → 1.04 | 0.28–0.29 → 0.06 | 1459–1514 → 1326–1328 |
+  | same, 0.5 % | 1.16–1.20 → 1.10 | 0.28–0.29 → 0.12–0.13 | 1501–1542 → 1403–1408 |
+  | same, 5 % | 1.23–1.26 → 1.23–1.27 | 0.30–0.31 → 0.31–0.32 | 1579–1625 → 1586–1635 |
+  | 60/s of 100 bytes, 0 %, 40 ms | 1.14–1.15 → 1.05–1.07 | 0.29–0.31 → 0.12–0.15 | 222–230 → 189–200 |
+
+  `delp send` gets about half as many acknowledgements over such a link without loss; its transfer times vary too much to tell a difference.
 
 ## Tried or considered, not worth it for now
 
+- **Waiting for an overtaken symbol until it is more likely lost than late.** With odds of 1 instead of 16, 0.54 % instead of 0.076 % came late at 2 % loss and 10 ms of jitter, for 5.7 % instead of 10.0 % overhead. A higher `margin` that brings the overhead back up to 12.0 % still left 0.086 % late. Odds of 32 save less: 3.4 % overhead instead of 2.9 % without loss and with 20 ms of jitter.
 - **One acknowledgement in 50 ms also when coded packets arrive in a row.** With 10 datagrams per second the sender then kept probing while it waited: 13 % more bytes on the way there and 6 % more in all (one run). If such an answer only started the next 50 ms, it was still 5 % in all (six runs).
 - **One acknowledgement in 100 ms instead of 50.** Saves another 1 to 4 % of the bytes at 60 datagrams per second; the sender hears of changes in the loss later, and at 10 per second it took 4 % more bytes than 50 ms did.
 - **Filling gaps between datagrams out of `max_overhead`.** With a limit of 0.5 it takes the packets away from repair that was asked for: 60 symbols per second, 10 % loss in bursts of 3, simulated, p99 latency 393 ms instead of 217 ms without filling gaps.

@@ -1,4 +1,5 @@
 pub mod buffer;
+mod loss;
 pub mod matrix;
 
 use alloc::{
@@ -22,6 +23,7 @@ use crate::wire::{
     source::SourcePacket,
 };
 use buffer::SymbolBuffer;
+use loss::LossTracker;
 use matrix::DecodingMatrix;
 
 // ── Decoder events ────────────────────────────────────────────────────────
@@ -53,49 +55,6 @@ pub enum DecoderEvent {
     },
 }
 
-// ── Loss tracker ──────────────────────────────────────────────────────────
-
-/// Estimates the channel loss rate from gaps in the source ID sequence.
-///
-/// Coded packets are left out: their IDs wrap, so a lost one leaves no trace.
-#[derive(Debug, Default)]
-struct LossTracker {
-    received: u64,
-    expected: u64,
-    /// One past the highest source ID seen.
-    next_expected: u32,
-}
-
-impl LossTracker {
-    /// Once this many symbols are accounted for, both counters are halved so
-    /// that the estimate follows the current state of the channel.
-    const WINDOW: u64 = 1024;
-    /// Longest jump in the ID sequence counted as loss.
-    const MAX_GAP: u32 = 1000;
-
-    fn on_source(&mut self, id: u32) {
-        self.received += 1;
-        let next = id.saturating_add(1);
-        // An ID below `next_expected` is a late arrival; it was counted as
-        // expected when the sequence moved past it.
-        if next > self.next_expected {
-            self.expected += (next - self.next_expected).min(Self::MAX_GAP) as u64;
-            self.next_expected = next;
-        }
-        if self.expected >= Self::WINDOW {
-            self.expected /= 2;
-            self.received /= 2;
-        }
-    }
-
-    fn loss_rate(&self) -> f64 {
-        if self.expected == 0 {
-            return 0.0;
-        }
-        self.expected.saturating_sub(self.received) as f64 / self.expected as f64
-    }
-}
-
 /// Delivered symbols kept for decoding when the encoder's window minimum is
 /// unknown.  Comfortably more than a full SACK vector plus a full window, the
 /// furthest back a window can reach with one receiver.
@@ -121,6 +80,8 @@ pub struct Decoder<P: FeedbackPolicy> {
     /// Lowest source ID the encoder may still have in its window.
     encoder_win_min: SourceSymbolId,
     loss: LossTracker,
+    /// Missing symbols as of the last time that the policy was asked.
+    missing_seen: u32,
     feedback_policy: P,
     packets_received: u64,
     /// Latest time given by the caller.
@@ -146,6 +107,7 @@ impl<P: FeedbackPolicy> Decoder<P> {
             known: BTreeMap::new(),
             encoder_win_min: 0,
             loss: LossTracker::default(),
+            missing_seen: 0,
             feedback_policy,
             packets_received: 0,
             now: Duration::ZERO,
@@ -163,7 +125,7 @@ impl<P: FeedbackPolicy> Decoder<P> {
 
         let id = pkt.source_symbol_id;
         trace!(id, "received source packet");
-        self.loss.on_source(id);
+        self.loss.on_source(id, self.now);
         self.packets_received += 1;
 
         // No coded packet can span further back than this, so anything older
@@ -203,31 +165,54 @@ impl<P: FeedbackPolicy> Decoder<P> {
 
     /// Tell the decoder the current time, as the time since any fixed moment.
     ///
-    /// Only needed with
-    /// [`max_wait`](crate::config::DecoderConfigBuilder::max_wait).  Call it
-    /// before each `handle_source` or `handle_coded`, and call
+    /// Call it before each `handle_source` or `handle_coded`, and call
     /// [`Self::handle_timeout`] when [`Self::next_deadline`] is reached without
     /// a packet.  Time never goes backwards; an earlier value is ignored.
+    ///
+    /// [`max_wait`](crate::config::DecoderConfigBuilder::max_wait) needs it, and
+    /// so does telling late symbols from lost ones: without the time, every symbol
+    /// that a later one overtakes is reported as missing at once, and the encoder
+    /// sends repair for it.
     pub fn set_time(&mut self, now: Duration) {
         self.now = self.now.max(now);
     }
 
     /// When [`Self::handle_timeout`] has to be called next, on the clock used
-    /// for [`Self::set_time`].  `None` if no symbol is waiting for an earlier one
-    /// or there is no limit on that.  Changes with every packet.
+    /// for [`Self::set_time`].  `None` if there is nothing to wait for.  Changes
+    /// with every packet.
     pub fn next_deadline(&self) -> Option<Duration> {
+        let lost = self.late().next().map(|(_, until)| until);
+        [self.next_expiry(), lost].into_iter().flatten().min()
+    }
+
+    /// When a symbol will have held up others for `max_wait`.
+    fn next_expiry(&self) -> Option<Duration> {
         let &(arrival, _) = self.held.front()?;
         Some(arrival.saturating_add(self.config.max_wait?))
     }
 
+    /// Missing symbols that probably still come, and when each will be taken for
+    /// lost.
+    fn late(&self) -> impl Iterator<Item = (SourceSymbolId, Duration)> + '_ {
+        let next = self.buffer.next_delivery_id;
+        let waiting = self.loss.waiting();
+        waiting.filter(move |&(id, _)| id >= next && !self.buffer.contains(id))
+    }
+
     /// Give up on the symbols that have held up others for too long as of
-    /// `now`, and deliver what was waiting for them.
+    /// `now`, and deliver what was waiting for them.  Report symbols that are too
+    /// late to be still on their way.
     ///
     /// Does nothing before [`Self::next_deadline`].
     pub fn handle_timeout(&mut self, now: Duration) -> Vec<DecoderEvent> {
         self.set_time(now);
         let mut events = Vec::new();
         self.expire(&mut events);
+        self.loss.settle(self.now);
+        // The policy is meant to be asked once per packet otherwise.
+        if self.count_missing() > self.missing_seen {
+            self.maybe_send_feedback(&mut events);
+        }
         self.prune();
         events
     }
@@ -304,6 +289,7 @@ impl<P: FeedbackPolicy> Decoder<P> {
         self.drain_to_events(&mut events);
         self.skip_gaps(&mut events);
         self.expire(&mut events);
+        self.loss.settle(self.now);
         self.maybe_send_feedback(&mut events);
         self.prune();
         events
@@ -367,7 +353,7 @@ impl<P: FeedbackPolicy> Decoder<P> {
     fn expire(&mut self, events: &mut Vec<DecoderEvent>) {
         while let Some(&(_, id)) = self.held.front() {
             if id >= self.buffer.next_delivery_id {
-                if self.next_deadline().is_none_or(|at| at > self.now) {
+                if self.next_expiry().is_none_or(|at| at > self.now) {
                     return;
                 }
                 while self.buffer.next_delivery_id <= id {
@@ -406,6 +392,7 @@ impl<P: FeedbackPolicy> Decoder<P> {
 
     fn maybe_send_feedback(&mut self, events: &mut Vec<DecoderEvent>) {
         let state = self.make_state();
+        self.missing_seen = state.nb_missing_src;
         if self.feedback_policy.should_send_feedback(state) {
             events.push(DecoderEvent::SendFeedback(self.feedback()));
         }
@@ -438,7 +425,8 @@ impl<P: FeedbackPolicy> Decoder<P> {
         pkt.serialise()
     }
 
-    /// Symbols that are missing in front of one that has arrived.
+    /// Symbols that are missing in front of one that has arrived, except for those
+    /// that are probably only late.
     #[cfg(feature = "async")]
     pub(crate) fn missing(&self) -> u32 {
         self.count_missing()
@@ -451,7 +439,7 @@ impl<P: FeedbackPolicy> Decoder<P> {
         };
         let span = high - next + 1;
         let buffered = self.buffer.ids_from(next).count() as u32;
-        span.saturating_sub(buffered)
+        span.saturating_sub(buffered + self.late().count() as u32)
     }
 
     fn make_state(&self) -> DecoderState {
@@ -485,6 +473,7 @@ mod tests {
     use super::*;
     use crate::codec::encoder::{DefaultEncoder, EncoderOutput};
     use crate::config::{DecoderConfig, EncoderConfig, Field};
+    use crate::policy::defaults::LossAwareFeedbackPolicy;
     use crate::wire::{coded::CodedPacket, source::SourcePacket};
     use bytes::Bytes;
 
@@ -584,5 +573,52 @@ mod tests {
         let sp = SourcePacket::parse(&raw).unwrap();
         let err = dec.handle_source(&sp);
         assert!(matches!(err, Err(DelpError::SymbolSizeMismatch { .. })));
+    }
+
+    /// On a link where packets overtake each other, one that is overtaken is only
+    /// reported once it is too late to be still on its way, even if no other
+    /// packet comes.
+    #[test]
+    fn late_symbols_are_only_reported_when_they_are_probably_lost() {
+        let missing = |events: Vec<DecoderEvent>| {
+            let mut counts = events.into_iter().filter_map(|ev| match ev {
+                DecoderEvent::SendFeedback(raw) => {
+                    Some(FeedbackPacket::parse(&raw).unwrap().nb_missing_src)
+                }
+                _ => None,
+            });
+            counts.next()
+        };
+        let cfg = DecoderConfig::builder(8).unordered(true).build().unwrap();
+        let mut dec = Decoder::new(cfg, LossAwareFeedbackPolicy::new(4, 1000));
+        let send = |dec: &mut Decoder<_>, id: u32, at: Duration| {
+            let raw = SourcePacket::serialise(id, &[1; 8], &[], None);
+            dec.set_time(at);
+            missing(
+                dec.handle_source(&SourcePacket::parse(&raw).unwrap())
+                    .unwrap(),
+            )
+        };
+        const MS: Duration = Duration::from_millis(1);
+
+        // Every other symbol comes 6 ms late.
+        for id in (0..400).step_by(2) {
+            let mut reports = vec![send(&mut dec, id + 1, id * MS)];
+            if id >= 6 {
+                reports.push(send(&mut dec, id - 6, id * MS));
+            }
+            // It takes a while to find out.
+            let alarm = reports.into_iter().flatten().any(|n| n > 0);
+            assert!(!alarm || id < 200, "symbol {id}");
+            assert!(alarm || id != 0);
+        }
+
+        // The link goes quiet, and the last late ones never come.
+        let at = dec.next_deadline().unwrap();
+        assert!(at > 398 * MS && at < 402 * MS, "{at:?}");
+        assert_eq!(missing(dec.handle_timeout(at - MS / 10)), None);
+        assert_eq!(missing(dec.handle_timeout(at)), Some(1));
+        let at = dec.next_deadline().unwrap();
+        assert_eq!(missing(dec.handle_timeout(at)), Some(2));
     }
 }
