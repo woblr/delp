@@ -217,13 +217,21 @@ mod tests {
         socket.connect(addr).await.unwrap();
         drop(peer);
         let refuse = || async {
-            socket.send(b"anyone?").await.unwrap();
+            // Tokio on Linux may not see that there is something to receive if it is
+            // only an error, which the next call reports then instead of sending.
+            while let Err(e) = socket.send(b"anyone?").await {
+                assert!(is_unreachable(&e), "{e}");
+            }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         };
-        refuse().await;
-        assert!(is_unreachable(
-            &socket.recv(&mut [0; 10]).await.unwrap_err()
-        ));
+        // The system does report it.
+        let plain = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        plain.connect(addr).unwrap();
+        plain.send(b"anyone?").unwrap();
+        plain
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        assert!(is_unreachable(&plain.recv(&mut [0; 10]).unwrap_err()));
 
         let channel = Channel::new(Arc::clone(&socket));
         let mut buf = [0; 10];
