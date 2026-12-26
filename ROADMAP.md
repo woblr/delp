@@ -7,8 +7,9 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 1. **Pacing on shared links.** Up to four paced flows share the links in the tests evenly. On 960 random links (500–10 000 packets/s, 8–200 ms RTT, queues from 12 packets to 4 round trips, 1–8 flows, simulated) more than 20 % of the packets are dropped in 0 of 160 cases with one flow, 7 with two, 13 with three and 81 with eight: with several flows a queue that never empties hides what the round trip would be without it. Next to a modelled TCP flow a paced one gets only 1–12 % of a link with a long queue. Real networks and real TCP are untested. All of that has to come before turning pacing on by default.
 2. **An independent review of the encryption.** The primitives are established ones, the handshake around them is delp's own. An established protocol such as Noise would replace it, but it needs the two ends to agree on who starts.
 3. **AVX-512, and GF(2⁴) sums on aarch64.** The GFNI kernel uses 32-byte vectors; 64-byte ones need Rust 1.89 for the target feature. On aarch64 GF(2⁴) still goes through the symbols one by one. CI has no guaranteed GFNI: some of its x86-64 runners have it and some do not, and the kernel is only tested on those that do.
-4. **JavaScript in real browsers.** `delp-js` is only tested in Node.js, over a simulated link. Missing are a run in browsers over WebRTC or WebTransport, where timers are coarser than pacing would like, and a package on npm. Rust's own tests do not run on WebAssembly either; a test compares the SIMD code with the portable one instead.
-5. **More for `delp tunnel`.** A serving end decrypts the datagrams of all other ends in one task, which has not been measured with many busy ones. With 10 datagrams per second, filling gaps between them made no clear difference, and each takes about 3.7 packets. Real VPNs, games and links are untested.
+4. **Sending several messages in one symbol from C and JavaScript.** They can receive them, but have no handshake to find out whether the other end can.
+5. **JavaScript in real browsers.** `delp-js` is only tested in Node.js, over a simulated link. Missing are a run in browsers over WebRTC or WebTransport, where timers are coarser than pacing would like, and a package on npm. Rust's own tests do not run on WebAssembly either; a test compares the SIMD code with the portable one instead.
+6. **More for `delp tunnel`.** A serving end decrypts the datagrams of all other ends in one task, which has not been measured with many busy ones. With 10 datagrams per second, filling gaps between them made no clear difference, and each takes about 3.7 packets. Real VPNs, games and links are untested.
 
 ## Done
 
@@ -49,7 +50,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 
   Over a link with random loss a 3 s transfer takes 4–8 % longer.
 - Encryption and authentication with a shared key (`SessionBuilder::key` and `SecureSocket`, feature `secure`; `--key-file` of `delp send` and `delp recv`), with forward secrecy (X25519).
-- Messages of any length (`send_message` / `recv_message`). Each starts in a symbol of its own, which wastes the rest of the last symbol but keeps a lost symbol from damaging a second message. Packing several short messages into one symbol is not done.
+- Messages of any length (`send_message` / `recv_message`). Each starts in a symbol of its own, which wastes the rest of the last symbol but keeps a lost symbol from damaging a second message.
 - Session handshake (`SessionBuilder::connect`). Each end announces what it sends and the decoder at the other end follows, so there is nothing to negotiate. A new session does not connect to an old one at the other end, whose decoder would take its symbols for repetitions.
 - `FecSender::flush` repairs the end of a stream, and `FecReceiver` answers a coded packet within 10 ms even if the feedback policy stays silent. 1500 streams each with `build_adaptive`, one symbol per ms, over an emulated 25 ms one-way delay with the loss below in both directions (500 streams for "no repair"). "Loop" is `send_coded` every 20 ms until the window is empty, which was the only way before. Latency is from the last `send_source` to the delivery of the last symbol:
 
@@ -224,6 +225,20 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | 10/s, 10 %, 3 | 2.46 → 2.40 | 834 → 839 | 3.07 % → 3.00 % |
 
   The last column varies by a point or more between runs, so none of its differences mean anything. The machine was busy with other programs.
+- Several short messages in one symbol (`FecSender::send_messages`), which `delp tunnel` uses for datagrams that wait at the same time. None is held back for it. The handshake tells whether the other end can read such symbols. Real tunnels over an emulated link with a 25 ms one-way delay, before and after at the same time; packets on the way there and bytes both ways, headers included, per datagram:
+
+  | Datagrams, link | Packets | Bytes | Lost or later than 100 ms |
+  |---|---|---|---|
+  | 8 of 100 bytes every 1/60 s, no loss (2 runs) | 1.02 → 0.22–0.24 | 178 → 125–127 | 0 → 0 |
+  | same, link takes 300 packets/s, queue of 50 (2 runs) | 1.62 → 0.23 | 392–394 → 125–126 | 99.5 % → 0 |
+  | same, 2 % loss, 3 packets in a row (2 runs) | 1.17 → 0.34 | 207 → 215 | 0.09 % → 0.41 % |
+  | same, 10 % loss, 3 packets in a row (3 runs) | 1.34 → 0.38 | 245 → 257 | 0.64 % → 2.4 % |
+  | same, 10 % loss, for 10 ms at a time (2 runs) | 1.36 → 0.38 | 247 → 260 | 4.2 % → 2.2 % |
+  | 4 of 600 bytes every 1/60 s, 10 % loss, 3 packets in a row (3 runs) | 1.34 → 0.82 | 912 → 939 | 2.0 % → 3.3 % |
+  | same, 10 % loss, for 10 ms at a time (2 runs) | 1.36 → 0.80 | 927 → 932 | 4.7 % → 3.6 % |
+  | 100 bytes, as fast as the sender managed (8 runs of 2 s) | – | – | 84–94 % → 0.2–84 % |
+
+  So it is worse where a certain number of packets is lost in a row, as those then stand for a longer time, and better where the link is down for a certain time; `--no-sharing` turns it off. In the last row, 31–38 % of the datagrams arrived at all before and 74–100 % after. The bytes that sharing saves may be used for repair packets that fill gaps, which are longer now. Without that, 4.5 % instead of 2.5 % came late in the fourth row and 3.4 % instead of 2.6 % in the fifth (3 runs each). The machine was busy with other programs.
 
 ## Tried or considered, not worth it for now
 

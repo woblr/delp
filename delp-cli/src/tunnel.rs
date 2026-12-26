@@ -14,7 +14,8 @@
 //! A flow stands for one address that programs send from.  The serving end
 //! opens a socket of its own for each, so that the service can tell them apart
 //! and its answers find their way back.  An empty message only shows that the
-//! sender is still there.
+//! sender is still there.  Datagrams that wait to be sent at the same time share
+//! a packet if they fit.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -57,6 +58,8 @@ const GAP_MIN_LOSS: f64 = 0.005;
 const PAUSE: Duration = Duration::from_millis(50);
 /// Datagrams from local sockets that wait to be sent.
 const QUEUE: usize = 256;
+/// Of these, the most to take at once.
+const BATCH: usize = 32;
 /// Forget a flow that carried nothing for this long.
 const FLOW_IDLE: Duration = Duration::from_secs(300);
 /// Above this, the one that was idle for longest makes room.
@@ -85,6 +88,8 @@ pub struct Config {
     /// Kilobits per second at most for repair packets that fill gaps between
     /// datagrams, on top of `max_overhead`.
     pub gap_kbps: u32,
+    /// Whether datagrams that wait at the same time may share a packet.
+    pub sharing: bool,
     /// Consider the other end gone after this long without a message.
     pub silence: Duration,
 }
@@ -102,8 +107,12 @@ pub enum Role {
     },
 }
 
-/// A datagram and the flow it belongs to.
-type Item = (u32, Vec<u8>);
+/// A message with a datagram and the flow it belongs to.
+type Item = Vec<u8>;
+
+fn item(flow: u32, datagram: &[u8]) -> Item {
+    [&flow.to_be_bytes()[..], datagram].concat()
+}
 
 pub async fn run(cfg: Config) -> anyhow::Result<()> {
     ensure!(
@@ -295,13 +304,14 @@ async fn carry(
     cfg: &Config,
 ) -> TransportError {
     let silence = cfg.silence;
+    let batch = if cfg.sharing { BATCH } else { 1 };
     let mut allowance = Allowance::new(cfg.gap_kbps);
     let (mut tx, rx) = session.split();
     let mut rx = rx
         .max_message_len(FLOW_LEN + MAX_DATAGRAM)
         .calm_feedback_interval(CALM_FEEDBACK);
     let result = tokio::select! {
-        result = send(&mut tx, outgoing, &mut allowance, silence / 5) => result,
+        result = send(&mut tx, outgoing, &mut allowance, silence / 5, batch) => result,
         result = receive(&mut rx, local, silence) => result,
     };
     match result {
@@ -317,25 +327,23 @@ async fn send(
     outgoing: &mut mpsc::Receiver<Item>,
     allowance: &mut Allowance,
     keepalive: Duration,
+    batch: usize,
 ) -> TransportResult<Never> {
-    let mut message = Vec::new();
+    let mut messages = Vec::with_capacity(batch);
     let contact = tx.contact();
     let mut asked = Instant::now();
     loop {
-        let next = tokio::select! {
+        messages.clear();
+        tokio::select! {
             biased;
-            next = outgoing.recv() => next,
-            idle = idle(tx, allowance, keepalive) => {
-                idle?;
-                None
-            }
-        };
-        message.clear();
-        if let Some((flow, datagram)) = next {
-            message.extend_from_slice(&flow.to_be_bytes());
-            message.extend_from_slice(&datagram);
+            _ = outgoing.recv_many(&mut messages, batch) => {}
+            idle = idle(tx, allowance, keepalive) => idle?,
         }
-        tx.send_message(&message).await?;
+        if messages.is_empty() {
+            messages.push(Vec::new());
+        }
+        let packets = tx.send_messages(&messages).await?;
+        allowance.save(messages.len().saturating_sub(packets));
         // The other end reports by itself only once in a while if nothing is lost.
         if contact.since_answer() >= ASK_AFTER && asked.elapsed() >= ASK_EVERY {
             tx.send_coded().await?;
@@ -379,6 +387,9 @@ struct Allowance {
 impl Allowance {
     /// IP and UDP headers.
     const HEADERS: f64 = 28.0;
+    /// What a datagram takes less if it shares a packet: these, 8 bytes of delp's
+    /// header and 28 of the encryption.
+    const SAVED: f64 = Self::HEADERS + 36.0;
 
     fn new(kbps: u32) -> Self {
         let bytes_per_sec = f64::from(kbps) * 1000.0 / 8.0;
@@ -396,6 +407,12 @@ impl Allowance {
         self.updated = now;
         self.bytes = (self.bytes + new).min(self.bytes_per_sec);
         self.bytes > 0.0
+    }
+
+    /// Packets that several datagrams share are longer, and so are those that
+    /// repair them.  Let these have what `packets` less have saved.
+    fn save(&mut self, packets: usize) {
+        self.bytes += packets as f64 * Self::SAVED;
     }
 
     fn spend(&mut self, bytes: u64) {
@@ -501,7 +518,7 @@ async fn read_entry(
                 }
             }
         };
-        if outgoing.send((flow, buf[..n].to_vec())).await.is_err() {
+        if outgoing.send(item(flow, &buf[..n])).await.is_err() {
             return;
         }
     }
@@ -640,7 +657,7 @@ async fn read_outlet(
         // Answers keep a flow in use, too.
         open.lock().unwrap().touch((owner.session, flow));
         // Fails if the other end is gone.  It may come back.
-        let _ = owner.outgoing.send((flow, buf[..n].to_vec())).await;
+        let _ = owner.outgoing.send(item(flow, &buf[..n])).await;
     }
 }
 
@@ -712,6 +729,18 @@ mod tests {
                 sent.abs_diff(most.min(limit)) <= 12,
                 "{sent} packets of {len}"
             );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sharing_adds_to_the_allowance() {
+        // Not if gaps are not to be filled.
+        for (kbps, some) in [(8, true), (0, false)] {
+            let mut allowance = Allowance::new(kbps);
+            allowance.spend(1000 * u64::from(some));
+            assert!(!allowance.is_left());
+            allowance.save(10);
+            assert_eq!(allowance.is_left(), some);
         }
     }
 

@@ -202,6 +202,55 @@ fn fills_gaps_between_datagrams() {
     assert!(answers < 0.7);
 }
 
+/// How many get together depends on the machine, so this sends many at a time.
+#[test]
+fn datagrams_that_wait_share_packets() {
+    let key = keygen("tunnel_share.key");
+    let key = key.as_str();
+    const N: u32 = 1000;
+    let packets = |extra: &[&str]| {
+        let (near, far) = (free_addr(), free_addr());
+        let _serve = serve(far, service(), key);
+        let (link, packets) = counting_link(far, 0);
+        let _connect = tunnel(
+            &[&["connect"][..], extra].concat(),
+            [("--listen", near), ("--peer", link)],
+            key,
+        );
+        let socket = program(near);
+        ask(&socket, b"hello", LIMIT).expect("no answer");
+        std::thread::sleep(Duration::from_millis(200));
+
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let before = packets.there.load(Ordering::Relaxed);
+        let mut seen = HashSet::new();
+        let mut buf = [0; 100];
+        for i in 0..N {
+            socket
+                .send(&[&i.to_be_bytes()[..], &[7; 36]].concat())
+                .unwrap();
+            if i % 50 != 49 {
+                continue;
+            }
+            while seen.len() <= i as usize {
+                let n = socket.recv(&mut buf).expect("lost without a reason");
+                if &buf[2..n] == b"hello" {
+                    continue;
+                }
+                assert_eq!((n, &buf[6..n]), (42, &[7; 36][..]));
+                assert!(seen.insert(buf[2..6].to_vec()));
+            }
+        }
+        packets.there.load(Ordering::Relaxed) - before
+    };
+    let (shared, separate) = (packets(&[]), packets(&["--no-sharing"]));
+    println!("{shared} and {separate} packets for {N} datagrams");
+    assert!(separate >= N);
+    assert!(shared < N * 2 / 3);
+}
+
 #[test]
 fn either_end_may_be_restarted() {
     let key = keygen("tunnel_restart.key");

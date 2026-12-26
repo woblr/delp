@@ -301,6 +301,25 @@ static void long_messages(delp_config c) {
 
 /* More symbols than may be sent at once: the rest waits, and nothing gets lost or
  * reordered.  The receiver stays silent. */
+/* As `FecSender::send_messages` of the Rust library makes them. */
+static void shared_symbol(delp_config c) {
+    static const uint8_t symbol[12] = {0xc0, 2, 'h', 'i', 0xc0, 0, 0xc0, 3, 'y', 'o', 'u'};
+    static const char *const expected[] = {"hi", "", "you"};
+    c.symbol_size = sizeof symbol;
+    delp_encoder *e = encoder(&c);
+    delp_decoder *d = decoder(&c);
+    CHECK(delp_encoder_send_symbol(e, symbol, sizeof symbol) == DELP_OK);
+    CHECK(delp_encoder_poll_packet(e, 0, &data, &len) == 1);
+    CHECK(delp_decoder_receive(d, data, len, 0) == DELP_OK);
+    for (int i = 0; i < 3; i++) {
+        CHECK(delp_decoder_poll_message(d, &data, &len) == 1);
+        CHECK(len == strlen(expected[i]) && memcmp(data, expected[i], len) == 0);
+    }
+    CHECK(delp_decoder_poll_message(d, &data, &len) == 0);
+    delp_encoder_free(e);
+    delp_decoder_free(d);
+}
+
 static void paced(delp_config c, int evict) {
     char symbol[50] = {0};
     uint64_t now = UINT64_MAX / 2, at;
@@ -372,6 +391,7 @@ int main(void) {
         config.window = 128;
         config.strategy = DELP_VANDERMONDE;
         long_messages(config);
+        shared_symbol(config);
         unordered(config);
         trimmed(config);
     }

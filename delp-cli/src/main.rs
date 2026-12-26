@@ -280,6 +280,11 @@ struct TunnelOptions {
     /// a datagram is only noticed when a later one arrives.
     #[arg(long, value_name = "KBPS", default_value = "128")]
     gap_kbps: u32,
+    /// Give each datagram a packet of its own, even if several wait to be sent and
+    /// would fit into one.  Takes more packets and bytes, but a lost packet costs
+    /// less.
+    #[arg(long)]
+    no_sharing: bool,
     /// Connect anew after this many seconds without a sign of the other end.
     #[arg(long, default_value = "10")]
     timeout_secs: u64,
@@ -294,6 +299,7 @@ impl TunnelOptions {
             window: self.window,
             max_overhead: self.max_overhead,
             gap_kbps: self.gap_kbps,
+            sharing: !self.no_sharing,
             silence: Duration::from_secs(self.timeout_secs),
         })
     }

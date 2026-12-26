@@ -679,6 +679,9 @@ pub unsafe extern "C" fn delp_decoder_poll_message(
         // SAFETY: the caller passes NULL or valid pointers.
         let decoder = unsafe { decoder.as_mut() }?;
         decoder.current = loop {
+            if let Some(message) = decoder.messages.pop() {
+                break message;
+            }
             let Some((id, symbol)) = decoder.ready.pop_front() else {
                 let next = decoder.codec.next_delivery_id();
                 decoder.messages.settle(next);
