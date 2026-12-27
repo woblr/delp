@@ -183,7 +183,7 @@ Three extensions on top of the standard sliding-window construction:
 
 ## C interface
 
-`delp-capi` builds a static and a shared library with a C interface to the codec and to messages of any length. It does no I/O: your program sends and receives the packets and passes in the time. With `pacing` set in the configuration, the encoder holds packets back so that they do not overflow the queue of a slow link, and says when to ask for the next one. The transport with its handshake and encryption is not included.
+`delp-capi` builds a static and a shared library with a C interface to the codec and to messages of any length. It does no I/O: your program sends and receives the packets and passes in the time. With `pacing` set in the configuration, the encoder holds packets back so that they do not overflow the queue of a slow link, and says when to ask for the next one. One encoder can serve several receivers: `delp_encoder_feedback_from` tells it whose feedback it gets. The transport with its handshake and encryption is not included.
 
     cargo build --release -p delp-capi
     cc -Idelp-capi/include delp-capi/examples/lossy.c target/release/libdelp_c.a -lm -lpthread -ldl -o lossy
@@ -228,6 +228,8 @@ function answer() {
 }
 channel.onmessage = ({ data }) => { decoder.receive(data, performance.now()); answer(); };
 ```
+
+To serve several receivers with one encoder, send each packet to all of them, pass a number for the receiver as third argument to `feedback()`, call `expectReceivers()` before the first message and `removeReceiver()` when one leaves; those that come later set `joinLate`.
 
 [delp.d.mts](delp-js/delp.d.mts) documents the interface. `delp.wasm` needs an engine with SIMD instructions; `delp-scalar.wasm` runs on others too, but encodes 1.3 to 1.8 times slower with symbols of 1024 bytes. Each has about 300 kB.
 

@@ -15,6 +15,10 @@
  *
  * Packets may get lost, repeated or reordered on the way, but damaged ones must
  * be dropped.  They are neither encrypted nor authenticated.
+ *
+ * One encoder can serve several receivers: send every packet to all of them, and
+ * tell `feedback()` which one an answer comes from.  A repair packet then makes up
+ * for a different loss at each of them.
  */
 
 export type DelpErrorCode =
@@ -82,6 +86,18 @@ export interface DecoderOptions extends CommonOptions {
    * earlier ones are missing (default: false).  With `maxWait`, missing ones are
    * given up on that long after a later one has arrived. */
   unordered?: boolean;
+  /** Whether to begin with the first symbol that arrives instead of the first one
+   * sent (default: false).  For receivers that join a stream that others receive
+   * already, or that are started again.  Otherwise all that was sent before counts as
+   * lost, and is repaired for everyone.  If the first packets get lost, a receiver
+   * with this setting does not get what was in them. */
+  joinLate?: boolean;
+  /** For many receivers of the same packets, to send less feedback: longest time in
+   * milliseconds to wait before reporting that something is missing, as it may be
+   * repaired by then (default: 0).  The wait is random.  Repair comes later by as
+   * much, so this should be short, such as 10.  Repair packets are answered within
+   * four times this, and at least 10 ms. */
+  feedbackWait?: number;
 }
 
 export interface Encoder {
@@ -117,12 +133,36 @@ export interface Encoder {
    * time may have passed already.  It changes with every packet and all feedback.
    * Being more than 2 ms late makes sending slower. */
   nextSend(): number | null;
-  /** Process a packet from the receiver. */
-  feedback(packet: ArrayBuffer | ArrayBufferView, now: number): void;
-  /** Symbols that the receiver has not acknowledged, including those that wait to
-   * be sent. */
+  /** Process a packet from the receiver.
+   *
+   * If several receivers get the packets, `receiver` is an integer from 0 to 2^32 - 1
+   * that tells them apart (default: 0).  Symbols are kept until all receivers have
+   * them, repair follows the one that needs most, and with `pacing` the slowest one
+   * sets the pace.
+   *
+   * A receiver that stays silent while others report is forgotten once as many symbols
+   * were sent as fit into four windows, and at least 256.  Without `evictOldest`, a full
+   * window prevents that: see `removeReceiver()`. */
+  feedback(packet: ArrayBuffer | ArrayBufferView, now: number, receiver?: number): void;
+  /** Keep all symbols until so many receivers have been heard from, and with `pacing`
+   * do not raise the rate much before.  Call this before sending anything, or one that
+   * loses the first packets may never get them, as nothing is known of it yet.
+   *
+   * If some do not come after all, call this again with a lower number.  Until then the
+   * window stays full without `evictOldest`. */
+  expectReceivers(count: number): void;
+  /** Do not wait for this receiver any more, because it has left.  Without `evictOldest`
+   * you have to call this, or the window fills up and nothing more is sent to the
+   * others.  Its next feedback would bring it back.  Returns false if nothing was heard
+   * from such a receiver. */
+  removeReceiver(receiver: number): boolean;
+  /** Symbols that the receiver has not acknowledged, or that not all of several have,
+   * including those that wait to be sent. */
   readonly unacknowledged: number;
-  /** Fraction of packets lost, as last reported by the receiver. */
+  /** The same for one of several receivers. */
+  unacknowledgedBy(receiver: number): number;
+  /** Fraction of packets lost, as last reported by the receiver, or the highest of
+   * several. */
   readonly lossRate: number;
   /** Release the memory.  Not done by the garbage collector. */
   free(): void;
@@ -163,7 +203,8 @@ export interface Decoder {
   pollMessage(): Uint8Array | null;
   /** Get the next symbol, or null, if the sender uses `sendSymbol()`.  They are
    * numbered from 0; a jump means that those in between could not be recovered,
-   * or with `unordered` that they may still come. */
+   * or with `unordered` that they may still come.  With `joinLate` the first one may
+   * have any number. */
   pollSymbol(): { id: number; data: Uint8Array } | null;
   /** Symbols given up on so far. */
   readonly symbolsLost: number;

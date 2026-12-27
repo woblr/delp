@@ -56,6 +56,11 @@ static void null_pointers(const delp_config *config) {
     CHECK(delp_encoder_repair(NULL) == DELP_ERR_INVALID_ARGUMENT);
     CHECK(delp_encoder_feedback(NULL, "x", 1, 0) == DELP_ERR_INVALID_ARGUMENT);
     CHECK(delp_encoder_feedback(e, NULL, 1, 0) == DELP_ERR_INVALID_ARGUMENT);
+    CHECK(delp_encoder_feedback_from(NULL, 1, "x", 1, 0) == DELP_ERR_INVALID_ARGUMENT);
+    CHECK(delp_encoder_feedback_from(e, 1, NULL, 1, 0) == DELP_ERR_INVALID_ARGUMENT);
+    CHECK(delp_encoder_expect_receivers(NULL, 1) == DELP_ERR_INVALID_ARGUMENT);
+    CHECK(delp_encoder_remove_receiver(NULL, 0) == 0);
+    CHECK(delp_encoder_unacknowledged_by(NULL, 0) == 0);
     CHECK(delp_encoder_poll_packet(NULL, 0, &data, &len) == 0);
     CHECK(delp_encoder_next_send(NULL, NULL) == 0);
     CHECK(delp_encoder_unacknowledged(NULL) == 0);
@@ -112,7 +117,8 @@ static void settings(void) {
     CHECK(c.strategy == DELP_VANDERMONDE && c.evict_oldest == 0);
     CHECK(c.fec_numer == 0 && c.fec_denom == 0 && c.pacing == 0);
     CHECK(c.max_wait_us == 0 && c.max_message_len == 16 << 20);
-    CHECK(c.unordered == 0 && c.trim == 0);
+    CHECK(c.unordered == 0 && c.trim == 0 && c.join_late == 0);
+    CHECK(c.feedback_wait_us == 0 && c.feedback_seed == 0);
 }
 
 static void window_and_rate(delp_config c) {
@@ -444,6 +450,152 @@ static void paced(delp_config c, int evict) {
     delp_decoder_free(d);
 }
 
+/* Get a packet from the encoder to a decoder, and its feedback back, which comes at
+ * once here. */
+static void pass(delp_encoder *e, delp_decoder *d, uint64_t receiver, const uint8_t *packet,
+                 size_t packet_len) {
+    CHECK(delp_decoder_receive(d, packet, packet_len, 0) == DELP_OK);
+    CHECK(delp_decoder_timeout(d, 1000000) == DELP_OK);
+    while (delp_decoder_poll_feedback(d, &data, &len)) {
+        CHECK(delp_encoder_feedback_from(e, receiver, data, len, 1000000) == DELP_OK);
+    }
+}
+
+/* A symbol stays until everyone has it who is expected and has not left. */
+static void several_receivers(delp_config c, int pacing) {
+    static const uint8_t symbol[50] = {1};
+    uint8_t packet[100];
+    size_t packet_len;
+    uint64_t at;
+    c.symbol_size = sizeof symbol;
+    c.pacing = pacing;
+    c.fec_numer = 0;
+    c.fec_denom = 1;
+    delp_encoder *e = encoder(&c);
+    CHECK(delp_encoder_expect_receivers(e, 3) == DELP_OK);
+    CHECK(delp_encoder_send_symbol(e, symbol, sizeof symbol) == DELP_OK);
+    CHECK(delp_encoder_poll_packet(e, 0, &data, &len) == 1);
+    /* The repair packet, as decoders always answer one. */
+    CHECK(delp_encoder_repair(e) == DELP_OK);
+    CHECK(delp_encoder_next_send(e, &at) == 1);
+    CHECK(delp_encoder_poll_packet(e, at, &data, &len) == 1 && len <= sizeof packet);
+    memcpy(packet, data, packet_len = len);
+    delp_decoder *near = decoder(&c), *far = decoder(&c);
+    pass(e, near, 7, packet, packet_len);
+    CHECK(delp_encoder_unacknowledged(e) == 1);
+    CHECK(delp_encoder_unacknowledged_by(e, 7) == 0);
+    CHECK(delp_encoder_unacknowledged_by(e, UINT64_MAX) == 1);
+    pass(e, far, UINT64_MAX, packet, packet_len);
+    CHECK(delp_encoder_unacknowledged_by(e, UINT64_MAX) == 0);
+    /* The third one does not come. */
+    CHECK(delp_encoder_unacknowledged(e) == 1);
+    CHECK(delp_encoder_expect_receivers(e, 2) == DELP_OK);
+    CHECK(delp_encoder_unacknowledged(e) == 0);
+
+    CHECK(delp_encoder_send_symbol(e, symbol, sizeof symbol) == DELP_OK);
+    CHECK(delp_encoder_next_send(e, &at) == 1);
+    CHECK(delp_encoder_poll_packet(e, at > 2000000 ? at : 2000000, &data, &len) == 1);
+    CHECK(delp_encoder_repair(e) == DELP_OK);
+    CHECK(delp_encoder_next_send(e, &at) == 1);
+    CHECK(delp_encoder_poll_packet(e, at > 2000000 ? at : 2000000, &data, &len) == 1);
+    CHECK(len <= sizeof packet);
+    memcpy(packet, data, packet_len = len);
+    pass(e, near, 7, packet, packet_len);
+    CHECK(delp_encoder_unacknowledged_by(e, 7) == 0);
+    CHECK(delp_encoder_unacknowledged(e) == 1);
+    CHECK(delp_encoder_remove_receiver(e, 8) == 0);
+    CHECK(delp_encoder_remove_receiver(e, UINT64_MAX) == 1);
+    CHECK(delp_encoder_remove_receiver(e, UINT64_MAX) == 0);
+    CHECK(delp_encoder_unacknowledged(e) == 0);
+    delp_encoder_free(e);
+    delp_decoder_free(near);
+    delp_decoder_free(far);
+}
+
+/* A decoder that comes to a stream after its third symbol. */
+static void joining(delp_config c, int join_late) {
+    uint8_t symbol[50] = {0};
+    uint32_t id;
+    c.symbol_size = sizeof symbol;
+    c.fec_numer = 0;
+    c.fec_denom = 1;
+    c.join_late = join_late;
+    delp_encoder *e = encoder(&c);
+    delp_decoder *d = decoder(&c);
+    for (int i = 0; i < 3; i++) {
+        CHECK(delp_encoder_send_symbol(e, symbol, sizeof symbol) == DELP_OK);
+        CHECK(delp_encoder_poll_packet(e, 0, &data, &len) == 1);
+    }
+    /* Nothing is known yet about where to begin, so there is nothing to report. */
+    CHECK(delp_encoder_repair(e) == DELP_OK);
+    CHECK(delp_encoder_poll_packet(e, 0, &data, &len) == 1);
+    CHECK(delp_decoder_receive(d, data, len, 0) == DELP_OK);
+    if (join_late) {
+        CHECK(delp_decoder_next_timeout(d, NULL) == 0);
+        CHECK(delp_decoder_poll_feedback(d, &data, &len) == 0);
+    }
+    CHECK(delp_encoder_send_symbol(e, symbol, sizeof symbol) == DELP_OK);
+    CHECK(delp_encoder_poll_packet(e, 0, &data, &len) == 1);
+    CHECK(delp_decoder_receive(d, data, len, 0) == DELP_OK);
+    CHECK(delp_decoder_poll_symbol(d, &id, &data, &len) == join_late);
+    if (join_late) CHECK(id == 3);
+    delp_encoder_free(e);
+    delp_decoder_free(d);
+}
+
+/* The first report comes at once, later ones after a random time, unless a repair
+ * packet has been answered by then. */
+static void gathering(delp_config c) {
+    enum { COUNT = 6 };
+    uint8_t symbol[50] = {0}, packets[COUNT][100];
+    size_t lens[COUNT];
+    uint64_t at, first = 0;
+    int differ = 0;
+    c.symbol_size = sizeof symbol;
+    c.fec_numer = 0;
+    c.fec_denom = 1;
+    delp_encoder *e = encoder(&c);
+    for (int i = 0; i < COUNT; i++) {
+        CHECK((i < COUNT - 1 ? delp_encoder_send_symbol(e, symbol, sizeof symbol)
+                             : delp_encoder_repair(e)) == DELP_OK);
+        CHECK(delp_encoder_poll_packet(e, 0, &data, &len) == 1 && len <= 100);
+        memcpy(packets[i], data, len);
+        lens[i] = len;
+    }
+    for (int seed = 0; seed < 9; seed++) {
+        c.feedback_wait_us = 40000;
+        c.feedback_seed = seed;
+        delp_decoder *d = decoder(&c);
+        /* Symbols 1 and 3 get lost. */
+        CHECK(delp_decoder_receive(d, packets[0], lens[0], 0) == DELP_OK);
+        CHECK(delp_decoder_poll_feedback(d, &data, &len) == 0);
+        CHECK(delp_decoder_receive(d, packets[2], lens[2], 0) == DELP_OK);
+        CHECK(delp_decoder_poll_feedback(d, &data, &len) == 1);
+        CHECK(delp_decoder_receive(d, packets[4], lens[4], 1000000) == DELP_OK);
+        CHECK(delp_decoder_poll_feedback(d, &data, &len) == 0);
+        CHECK(delp_decoder_next_timeout(d, &at) == 1);
+        CHECK(at >= 1000000 && at <= 1020000);
+        CHECK(delp_decoder_timeout(d, at) == DELP_OK);
+        CHECK(delp_decoder_poll_feedback(d, &data, &len) == 1);
+        CHECK(delp_decoder_poll_feedback(d, &data, &len) == 0);
+        if (first == 0) first = at;
+        differ += at != first;
+
+        /* The answer comes after four times the wait, and says everything. */
+        CHECK(delp_decoder_receive(d, packets[5], lens[5], 2000000) == DELP_OK);
+        unsigned reports = 0;
+        while (delp_decoder_next_timeout(d, &at)) {
+            CHECK(at >= 2000000 && at <= 2160000);
+            CHECK(delp_decoder_timeout(d, at) == DELP_OK);
+            while (delp_decoder_poll_feedback(d, &data, &len)) reports++;
+        }
+        CHECK(reports == 1);
+        delp_decoder_free(d);
+    }
+    CHECK(differ > 5);
+    delp_encoder_free(e);
+}
+
 int main(void) {
     delp_config config;
     delp_config_init(&config);
@@ -468,6 +620,11 @@ int main(void) {
         several_messages(config, 1);
         unordered(config);
         trimmed(config);
+        several_receivers(config, 0);
+        several_receivers(config, 1);
+        joining(config, 0);
+        joining(config, 1);
+        gathering(config);
     }
     for (int code = -10; code <= 1; code++) CHECK(strlen(delp_strerror(code)) > 5);
     CHECK(strcmp(delp_strerror(DELP_ERR_WINDOW_FULL), delp_strerror(DELP_ERR_SIZE)) != 0);

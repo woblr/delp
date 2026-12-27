@@ -13,6 +13,10 @@
  * Packets may get lost, repeated or reordered on the way, but damaged ones must
  * be dropped, as UDP does.  They are neither encrypted nor authenticated.
  *
+ * One encoder can serve several receivers: send every packet to all of them, and
+ * pass their feedback to delp_encoder_feedback_from().  A repair packet then makes
+ * up for a different loss at each of them.
+ *
  * An encoder or a decoder may be used by any thread, but only by one at a time.
  * Pointers to data returned by a `poll` function are valid until the next call
  * with the same encoder or decoder.
@@ -102,6 +106,21 @@ typedef struct delp_config {
      * earlier ones are missing (default: 0).  With `max_wait_us`, missing ones
      * are given up on that long after a later one has arrived. */
     int unordered;
+    /* If not 0, begin with the first symbol that arrives (default: 0, for the first
+     * one sent).  For receivers that join a stream that others receive already, or
+     * that are started again.  Otherwise all that was sent before counts as lost,
+     * and is repaired for everyone.  If the first packets get lost, a receiver with
+     * this setting does not get what was in them. */
+    int join_late;
+    /* For many receivers of the same packets, to send less feedback: longest time in
+     * microseconds to wait before reporting that something is missing, as it may be
+     * repaired by then (default: 0).  The wait is random.  Repair comes later by as
+     * much, so this should be short, such as 10 ms.  Repair packets are answered
+     * within four times this, and at least 10 ms. */
+    uint64_t feedback_wait_us;
+    /* Makes the waits random: any number that is different for each receiver
+     * (default: 0). */
+    uint64_t feedback_seed;
 } delp_config;
 
 void delp_config_init(delp_config *config);
@@ -163,10 +182,36 @@ int delp_encoder_next_send(const delp_encoder *encoder, uint64_t *at_us);
 int delp_encoder_feedback(delp_encoder *encoder, const void *packet, size_t len,
                           uint64_t now_us);
 
-/* Symbols that the receiver has not acknowledged, including those that wait to
- * be sent. */
+/* The same if several receivers get the packets.  `receiver` is any number that
+ * tells them apart; delp_encoder_feedback() uses 0.  Symbols are kept until all
+ * receivers have them, repair follows the one that needs most, and with `pacing`
+ * the slowest one sets the pace.
+ *
+ * A receiver that stays silent while others report is forgotten once as many
+ * symbols were sent as fit into four windows, and at least 256.  Without
+ * `evict_oldest`, a full window prevents that: see delp_encoder_remove_receiver(). */
+int delp_encoder_feedback_from(delp_encoder *encoder, uint64_t receiver, const void *packet,
+                               size_t len, uint64_t now_us);
+/* Keep all symbols until so many receivers have been heard from, and with `pacing`
+ * do not raise the rate much before.  Call this before sending anything, or one that
+ * loses the first packets may never get them, as nothing is known of it yet.
+ *
+ * If some do not come after all, call this again with a lower number.  Until then
+ * the window stays full without `evict_oldest`. */
+int delp_encoder_expect_receivers(delp_encoder *encoder, size_t count);
+/* Do not wait for this receiver any more, because it has left.  Without
+ * `evict_oldest` you have to call this, or the window fills up and nothing more is
+ * sent to the others.  Its next feedback would bring it back.  Returns 1, or 0 if
+ * nothing was heard from such a receiver. */
+int delp_encoder_remove_receiver(delp_encoder *encoder, uint64_t receiver);
+
+/* Symbols that the receiver has not acknowledged, or that not all of several have,
+ * including those that wait to be sent. */
 size_t delp_encoder_unacknowledged(const delp_encoder *encoder);
-/* Fraction of packets lost, as last reported by the receiver. */
+/* The same for one of several receivers. */
+size_t delp_encoder_unacknowledged_by(const delp_encoder *encoder, uint64_t receiver);
+/* Fraction of packets lost, as last reported by the receiver, or the highest of
+ * several. */
 double delp_encoder_loss_rate(const delp_encoder *encoder);
 
 /* ---- Decoder ---------------------------------------------------------- */
@@ -198,7 +243,8 @@ int delp_decoder_poll_feedback(delp_decoder *decoder, const uint8_t **packet, si
 int delp_decoder_poll_message(delp_decoder *decoder, const uint8_t **data, size_t *len);
 /* Get the next symbol, if the sender uses delp_encoder_send_symbol().  They are
  * numbered from 0; a jump means that those in between could not be recovered,
- * or with `unordered` that they may still come. */
+ * or with `unordered` that they may still come.  With `join_late` the first one
+ * may have any number. */
 int delp_decoder_poll_symbol(delp_decoder *decoder, uint32_t *id, const uint8_t **data,
                              size_t *len);
 

@@ -15,11 +15,11 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use delp::message::{self, Reassembler};
-use delp::pace::PacedPath;
-use delp::policy::EncoderState;
+use delp::pace::PacedGroup;
+use delp::policy::{EncoderState, ReceiverId};
 use delp::wire::DelpPacket;
 use delp::{
-    AnyAckPolicy, BackpressureMode, ConstantFecRate, Decoder, DecoderConfig, DecoderEvent,
+    AllAckPolicy, BackpressureMode, ConstantFecRate, Decoder, DecoderConfig, DecoderEvent,
     DelpError, Encoder, EncoderConfig, EncoderOutput, FecRateController, Field, HybridFecRate,
     LossAwareFeedbackPolicy, MatrixStrategy, NoCongestionControl, SourceSymbolId,
 };
@@ -36,7 +36,7 @@ const EXHAUSTED: c_int = -5;
 const INTERNAL: c_int = -6;
 
 /// Longest time from the arrival of a repair packet to the next feedback, as in
-/// `FecReceiver`.
+/// `FecReceiver`: this, or four times `feedback_wait_us` if that is longer.
 const FEEDBACK_DELAY: Duration = Duration::from_millis(10);
 
 type Outcome = Result<(), c_int>;
@@ -111,6 +111,9 @@ pub struct delp_config {
     pub max_wait_us: u64,
     pub max_message_len: usize,
     pub unordered: c_int,
+    pub join_late: c_int,
+    pub feedback_wait_us: u64,
+    pub feedback_seed: u64,
 }
 
 impl delp_config {
@@ -139,6 +142,9 @@ pub unsafe extern "C" fn delp_config_init(config: *mut delp_config) {
             max_wait_us: 0,
             max_message_len: Reassembler::DEFAULT_MAX_LEN,
             unordered: 0,
+            join_late: 0,
+            feedback_wait_us: 0,
+            feedback_seed: 0,
         };
         // SAFETY: valid, but maybe not initialised yet.
         unsafe { config.write(defaults) };
@@ -173,11 +179,34 @@ impl FecRateController for Fec {
             Self::Hybrid(fec) => fec.on_feedback(state, loss, missing, unused),
         }
     }
+
+    fn on_feedback_from(
+        &mut self,
+        receiver: ReceiverId,
+        state: EncoderState<'_>,
+        loss: f64,
+        missing: u32,
+        unused: u32,
+    ) {
+        match self {
+            Self::Constant(fec) => fec.on_feedback_from(receiver, state, loss, missing, unused),
+            Self::Hybrid(fec) => fec.on_feedback_from(receiver, state, loss, missing, unused),
+        }
+    }
+
+    fn on_receiver_removed(&mut self, receiver: ReceiverId) {
+        match self {
+            Self::Constant(fec) => fec.on_receiver_removed(receiver),
+            Self::Hybrid(fec) => fec.on_receiver_removed(receiver),
+        }
+    }
 }
+
+type Codec = Encoder<AllAckPolicy, NoCongestionControl, Fec>;
 
 #[allow(non_camel_case_types)]
 pub struct delp_encoder {
-    codec: Encoder<AnyAckPolicy, NoCongestionControl, Fec>,
+    codec: Codec,
     /// Encoded, with the ID of the source symbol if it is one.
     packets: VecDeque<(Option<SourceSymbolId>, Vec<u8>)>,
     /// The one the caller is looking at.
@@ -188,7 +217,8 @@ pub struct delp_encoder {
 /// What an encoder with pacing needs in addition.
 #[derive(Default)]
 struct Pacing {
-    path: Option<PacedPath>,
+    /// The ways to all receivers.
+    path: Option<PacedGroup>,
     /// Symbols to encode as soon as the first packet for them may be sent.
     /// Encoding them earlier would cover symbols with repair packets that have
     /// been acknowledged by the time these are sent.
@@ -198,9 +228,29 @@ struct Pacing {
 }
 
 impl Pacing {
-    /// The path starts with the first time the caller passes.
-    fn path(&mut self, now: Duration) -> &mut PacedPath {
-        self.path.get_or_insert_with(|| PacedPath::new(now))
+    /// The path starts with the first time the caller passes.  `expected` is the
+    /// number of receivers that the encoder waits for.
+    fn path(&mut self, expected: usize, now: Duration) -> &mut PacedGroup {
+        self.path.get_or_insert_with(|| {
+            let mut path = PacedGroup::new(now);
+            path.expect_receivers(expected);
+            path
+        })
+    }
+
+    /// Take account of the same receivers as the encoder.
+    fn follow(&mut self, codec: &Codec) {
+        let Some(path) = &mut self.path else {
+            return;
+        };
+        path.expect_receivers(codec.expected_receivers());
+        let gone: Vec<_> = path
+            .receiver_ids()
+            .filter(|&id| codec.receiver_ids().all(|known| known != id))
+            .collect();
+        for id in gone {
+            path.remove_receiver(id);
+        }
     }
 }
 
@@ -235,7 +285,7 @@ impl delp_encoder {
             .build()
             .map_err(|_| INVALID_ARGUMENT)?;
         Ok(Self {
-            codec: Encoder::new(codec_config, AnyAckPolicy, NoCongestionControl, fec),
+            codec: Encoder::new(codec_config, AllAckPolicy, NoCongestionControl, fec),
             packets: VecDeque::new(),
             current: Vec::new(),
             pacing: (config.pacing != 0).then(Pacing::default),
@@ -331,7 +381,8 @@ impl delp_encoder {
             return self.packets.pop_front().map(|(_, raw)| raw);
         };
         let now = Duration::from_micros(now_us);
-        if !pacing.path(now).may_send(now) {
+        let expected = self.codec.expected_receivers();
+        if !pacing.path(expected, now).may_send(now) {
             return None;
         }
         if self.packets.is_empty() {
@@ -342,7 +393,8 @@ impl delp_encoder {
             }
         }
         let (source, raw) = self.packets.pop_front()?;
-        self.pacing.as_mut()?.path(now).on_send(source, now);
+        let path = self.pacing.as_mut()?.path.as_mut()?;
+        path.on_send(source, now);
         Some(raw)
     }
 
@@ -354,17 +406,36 @@ impl delp_encoder {
         })
     }
 
-    fn feedback(&mut self, packet: &[u8], now_us: u64) -> Outcome {
+    fn feedback(&mut self, receiver: ReceiverId, packet: &[u8], now_us: u64) -> Outcome {
         let Ok(DelpPacket::Feedback(feedback)) = DelpPacket::parse(packet) else {
             return Err(PACKET);
         };
-        self.codec.handle_feedback(0, &feedback);
+        let expected = self.codec.expected_receivers();
+        self.codec.handle_feedback(receiver, &feedback);
         if let Some(pacing) = &mut self.pacing {
             let now = Duration::from_micros(now_us);
-            let window = self.codec.window_size();
-            pacing.path(now).on_feedback(&feedback, window, now);
+            let missing = self.codec.unacknowledged_by(receiver);
+            let path = pacing.path(expected, now);
+            path.on_feedback(receiver, &feedback, missing, now);
+            pacing.follow(&self.codec);
         }
         Ok(())
+    }
+
+    fn expect_receivers(&mut self, count: usize) {
+        self.codec.expect_receivers(count);
+        if let Some(pacing) = &mut self.pacing {
+            pacing.follow(&self.codec);
+        }
+    }
+
+    /// Returns whether it was known.
+    fn remove_receiver(&mut self, receiver: ReceiverId) -> bool {
+        let known = self.codec.remove_receiver(receiver);
+        if let Some(pacing) = &mut self.pacing {
+            pacing.follow(&self.codec);
+        }
+        known
     }
 
     fn send_message(&mut self, data: &[u8]) -> Outcome {
@@ -519,8 +590,57 @@ pub unsafe extern "C" fn delp_encoder_feedback(
     guard(|| {
         // SAFETY: the caller passes NULL or valid pointers.
         let encoder = unsafe { encoder.as_mut() }.ok_or(INVALID_ARGUMENT)?;
-        encoder.feedback(unsafe { slice(packet, len) }?, now_us)
+        encoder.feedback(0, unsafe { slice(packet, len) }?, now_us)
     })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn delp_encoder_feedback_from(
+    encoder: *mut delp_encoder,
+    receiver: u64,
+    packet: *const c_void,
+    len: usize,
+    now_us: u64,
+) -> c_int {
+    guard(|| {
+        // SAFETY: the caller passes NULL or valid pointers.
+        let encoder = unsafe { encoder.as_mut() }.ok_or(INVALID_ARGUMENT)?;
+        encoder.feedback(receiver, unsafe { slice(packet, len) }?, now_us)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn delp_encoder_expect_receivers(
+    encoder: *mut delp_encoder,
+    count: usize,
+) -> c_int {
+    guard(|| {
+        // SAFETY: the caller passes NULL or a valid pointer.
+        let encoder = unsafe { encoder.as_mut() }.ok_or(INVALID_ARGUMENT)?;
+        encoder.expect_receivers(count);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn delp_encoder_remove_receiver(
+    encoder: *mut delp_encoder,
+    receiver: u64,
+) -> c_int {
+    poll(|| {
+        // SAFETY: the caller passes NULL or a valid pointer.
+        let encoder = unsafe { encoder.as_mut() }?;
+        encoder.remove_receiver(receiver).then_some(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn delp_encoder_unacknowledged_by(
+    encoder: *const delp_encoder,
+    receiver: u64,
+) -> usize {
+    // SAFETY: the caller passes NULL or a valid pointer.
+    unsafe { encoder.as_ref() }.map_or(0, |e| e.codec.unacknowledged_by(receiver) + e.waiting())
 }
 
 #[no_mangle]
@@ -547,6 +667,8 @@ pub struct delp_decoder {
     current: Bytes,
     /// When to report on a repair packet that no feedback has followed yet.
     report_at: Option<Duration>,
+    /// How long after such a packet that is.
+    report_delay: Duration,
 }
 
 impl delp_decoder {
@@ -554,13 +676,21 @@ impl delp_decoder {
         let mut codec_config = DecoderConfig::builder(config.symbol_size)
             .field(config.field()?)
             .max_matrix_rows(config.window.clamp(512, delp::config::MAX_WINDOW))
-            .unordered(config.unordered != 0);
+            .unordered(config.unordered != 0)
+            .join_late(config.join_late != 0);
         if config.max_wait_us != 0 {
             codec_config = codec_config.max_wait(Duration::from_micros(config.max_wait_us));
         }
+        let wait = Duration::from_micros(config.feedback_wait_us);
+        let mut policy = LossAwareFeedbackPolicy::default();
+        if !wait.is_zero() {
+            codec_config = codec_config.gather_feedback(wait, config.feedback_seed);
+            // Seldom repeats a report.
+            policy = LossAwareFeedbackPolicy::new(32, 32);
+        }
         let codec_config = codec_config.build().map_err(|_| INVALID_ARGUMENT)?;
         Ok(Self {
-            codec: Decoder::new(codec_config, LossAwareFeedbackPolicy::default()),
+            codec: Decoder::new(codec_config, policy),
             ready: VecDeque::new(),
             messages: if config.unordered != 0 {
                 Reassembler::unordered(config.max_message_len)
@@ -570,6 +700,7 @@ impl delp_decoder {
             feedback: VecDeque::new(),
             current: Bytes::new(),
             report_at: None,
+            report_delay: FEEDBACK_DELAY.max(wait.saturating_mul(4)),
         })
     }
 
@@ -587,18 +718,20 @@ impl delp_decoder {
         let reported = self.queue(events.map_err(|_| PACKET)?);
         if reported {
             self.report_at = None;
-        } else if coded && self.report_at.is_none() {
-            self.report_at = now.checked_add(FEEDBACK_DELAY);
+        } else if coded && self.report_at.is_none() && self.codec.has_started() {
+            self.report_at = now.checked_add(self.report_delay);
         }
         Ok(())
     }
 
     fn timeout(&mut self, now: Duration) {
         let events = self.codec.handle_timeout(now);
-        self.queue(events);
+        if self.queue(events) {
+            self.report_at = None;
+        }
         if self.report_at.is_some_and(|at| at <= now) {
             self.report_at = None;
-            self.feedback.push_back(self.codec.feedback());
+            self.feedback.push_back(self.codec.report());
         }
     }
 

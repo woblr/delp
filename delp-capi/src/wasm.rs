@@ -34,7 +34,7 @@ pub unsafe extern "C" fn delp_dealloc(data: *mut u8, len: usize) {
 
 // The offsets in `delp.mjs`.
 const _: () = {
-    assert!(size_of::<delp_config>() == 56);
+    assert!(size_of::<delp_config>() == 80);
     assert!(offset_of!(delp_config, symbol_size) == 0);
     assert!(offset_of!(delp_config, field_bits) == 4);
     assert!(offset_of!(delp_config, window) == 8);
@@ -47,6 +47,9 @@ const _: () = {
     assert!(offset_of!(delp_config, max_wait_us) == 40);
     assert!(offset_of!(delp_config, max_message_len) == 48);
     assert!(offset_of!(delp_config, unordered) == 52);
+    assert!(offset_of!(delp_config, join_late) == 56);
+    assert!(offset_of!(delp_config, feedback_wait_us) == 64);
+    assert!(offset_of!(delp_config, feedback_seed) == 72);
     assert!(size_of::<delp_message>() == 8);
     assert!(offset_of!(delp_message, data) == 0);
     assert!(offset_of!(delp_message, len) == 4);
