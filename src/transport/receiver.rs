@@ -83,6 +83,7 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
     /// `socket` must already be bound.  `encoder_addr` is the address of
     /// the remote sender; feedback packets are sent there.
     pub fn new(decoder: Decoder<P>, socket: Arc<UdpSocket>, encoder_addr: SocketAddr) -> Self {
+        let wait = decoder.config().feedback_wait().unwrap_or_default();
         Self {
             messages: reassembler(&decoder, Reassembler::DEFAULT_MAX_LEN),
             decoder,
@@ -91,7 +92,7 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
             rx_buf: vec![0u8; 65536],
             link: None,
             epoch: Instant::now(),
-            feedback_delay: Some(FEEDBACK_DELAY),
+            feedback_delay: Some(FEEDBACK_DELAY.max(wait.saturating_mul(4))),
             calm_interval: Duration::ZERO,
             report_at: None,
             calm_since: None,
@@ -119,7 +120,9 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
     }
 
     /// Longest time from the arrival of a coded packet to the next feedback
-    /// (default: 10 ms).  `None` leaves feedback to the [`FeedbackPolicy`].
+    /// (default: 10 ms, or four times the wait set with
+    /// [`gather_feedback`](crate::config::DecoderConfigBuilder::gather_feedback) if that
+    /// is longer).  `None` leaves feedback to the [`FeedbackPolicy`].
     ///
     /// The policy only runs when a packet arrives, so it cannot report on the
     /// last ones of a stream.  [`FecSender::flush`](super::FecSender::flush)
@@ -188,7 +191,7 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
         let events = self.decoder.handle_timeout(self.epoch.elapsed());
         let mut feedback = self.queue(events);
         if self.report_at.is_some_and(|at| at <= Instant::now()) {
-            feedback.push(self.decoder.feedback());
+            feedback.push(self.decoder.report());
         }
         if !feedback.is_empty() {
             self.on_report();

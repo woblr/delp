@@ -283,6 +283,8 @@ pub struct DecoderConfig {
     pub(crate) max_wait: Option<Duration>,
     /// See [`DecoderConfigBuilder::unordered`].
     pub(crate) unordered: bool,
+    /// See [`DecoderConfigBuilder::gather_feedback`].
+    pub(crate) gather_feedback: Option<(Duration, u64)>,
 }
 
 impl DecoderConfig {
@@ -311,6 +313,10 @@ impl DecoderConfig {
     pub fn unordered(&self) -> bool {
         self.unordered
     }
+    /// Longest wait set with [`DecoderConfigBuilder::gather_feedback`].
+    pub fn feedback_wait(&self) -> Option<Duration> {
+        self.gather_feedback.map(|(wait, _)| wait)
+    }
 }
 
 /// Builder for [`DecoderConfig`].
@@ -323,6 +329,7 @@ pub struct DecoderConfigBuilder {
     late_recovery: bool,
     max_wait: Option<Duration>,
     unordered: bool,
+    gather_feedback: Option<(Duration, u64)>,
 }
 
 impl DecoderConfigBuilder {
@@ -335,6 +342,7 @@ impl DecoderConfigBuilder {
             late_recovery: true,
             max_wait: None,
             unordered: false,
+            gather_feedback: None,
         }
     }
 
@@ -404,6 +412,38 @@ impl DecoderConfigBuilder {
         self
     }
 
+    /// Wait before sending feedback, and say with one packet what several would
+    /// have said (default: feedback is sent as soon as the policy asks for it).
+    ///
+    /// Meant for many receivers of the same packets: the sender gets the feedback
+    /// of all of them.  Most of what is missing is repaired within a few
+    /// milliseconds by the redundancy that is sent anyway, and needs no report.
+    ///
+    /// While symbols are missing, the wait is random and at most `max`, divided by
+    /// the number of coded packets that it would take to recover them.  Repair comes
+    /// later by as much, so `max` should be short compared with the time within
+    /// which symbols are of use.  If nothing is missing any more by then, or was in
+    /// the first place, the report follows up to eight times `max` after the first
+    /// request.  The first one of all does not wait, as the sender only keeps symbols
+    /// for receivers that it has heard from.
+    ///
+    /// `seed` has to be a different number for each receiver, or else they may all
+    /// report at the same time.  The [`FeedbackPolicy`] still decides what is worth a
+    /// report.  For many receivers `LossAwareFeedbackPolicy::new(32, 32)`, which
+    /// seldom repeats one, takes less feedback than its default.  `FecReceiver` also
+    /// answers coded packets later by default, so that `FecSender::flush` may send a few
+    /// more of them.
+    ///
+    /// A [`Decoder`] used directly has to be told the time, as for
+    /// [`Self::max_wait`].  Without it, no feedback is ever sent.
+    ///
+    /// [`Decoder`]: crate::codec::Decoder
+    /// [`FeedbackPolicy`]: crate::policy::FeedbackPolicy
+    pub fn gather_feedback(mut self, max: Duration, seed: u64) -> Self {
+        self.gather_feedback = Some((max, seed));
+        self
+    }
+
     pub fn build(self) -> Result<DecoderConfig> {
         if self.symbol_size == 0 || self.symbol_size > 65_535 {
             return Err(DelpError::InvalidSymbolSize(self.symbol_size));
@@ -416,6 +456,7 @@ impl DecoderConfigBuilder {
             late_recovery: self.late_recovery,
             max_wait: self.max_wait,
             unordered: self.unordered,
+            gather_feedback: self.gather_feedback,
         })
     }
 }

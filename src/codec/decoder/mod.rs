@@ -1,4 +1,5 @@
 pub mod buffer;
+mod gather;
 mod loss;
 pub mod matrix;
 mod times;
@@ -24,6 +25,7 @@ use crate::wire::{
     source::SourcePacket,
 };
 use buffer::SymbolBuffer;
+use gather::Gather;
 use loss::LossTracker;
 use matrix::DecodingMatrix;
 pub use times::RecoveryTimes;
@@ -110,6 +112,8 @@ pub struct Decoder<P: FeedbackPolicy> {
     /// Missing symbols as of the last time that the policy was asked.
     missing_seen: u32,
     feedback_policy: P,
+    /// With `gather_feedback`: when to send what the policy has asked for.
+    gather: Option<Gather>,
     stats: DecoderStats,
     /// Latest time given by the caller.
     now: Duration,
@@ -136,6 +140,9 @@ impl<P: FeedbackPolicy> Decoder<P> {
             loss: LossTracker::default(),
             missing_seen: 0,
             feedback_policy,
+            gather: config
+                .gather_feedback
+                .map(|(max, seed)| Gather::new(max, seed)),
             stats: DecoderStats::default(),
             now: Duration::ZERO,
             held: VecDeque::new(),
@@ -209,7 +216,11 @@ impl<P: FeedbackPolicy> Decoder<P> {
     /// with every packet.
     pub fn next_deadline(&self) -> Option<Duration> {
         let lost = self.late().next().map(|(_, until)| until);
-        [self.next_expiry(), lost].into_iter().flatten().min()
+        let report = self.gather.as_ref().and_then(Gather::next_deadline);
+        [self.next_expiry(), lost, report]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// When a symbol will have held up others for `max_wait`.
@@ -228,7 +239,7 @@ impl<P: FeedbackPolicy> Decoder<P> {
 
     /// Give up on the symbols that have held up others for too long as of
     /// `now`, and deliver what was waiting for them.  Report symbols that are too
-    /// late to be still on their way.
+    /// late to be still on their way, and send feedback that was put off until now.
     ///
     /// Does nothing before [`Self::next_deadline`].
     pub fn handle_timeout(&mut self, now: Duration) -> Vec<DecoderEvent> {
@@ -239,6 +250,8 @@ impl<P: FeedbackPolicy> Decoder<P> {
         // The policy is meant to be asked once per packet otherwise.
         if self.count_missing() > self.missing_seen {
             self.maybe_send_feedback(&mut events);
+        } else {
+            self.send_gathered(&mut events);
         }
         self.prune();
         events
@@ -432,9 +445,34 @@ impl<P: FeedbackPolicy> Decoder<P> {
     fn maybe_send_feedback(&mut self, events: &mut Vec<DecoderEvent>) {
         let state = self.make_state();
         self.missing_seen = state.nb_missing_src;
-        if self.feedback_policy.should_send_feedback(state) {
+        let wanted = self.feedback_policy.should_send_feedback(state);
+        if let Some(gather) = &mut self.gather {
+            if wanted {
+                let missing = state.nb_missing_src;
+                gather.request(missing.saturating_sub(state.nb_not_used_coded), self.now);
+            }
+            self.send_gathered(events);
+        } else if wanted {
             events.push(DecoderEvent::SendFeedback(self.feedback()));
         }
+    }
+
+    /// Send feedback that was put off, if it is time.
+    fn send_gathered(&mut self, events: &mut Vec<DecoderEvent>) {
+        let missing = self.count_missing() > 0;
+        let gather = self.gather.as_mut();
+        if gather.is_some_and(|gather| gather.is_due(missing, self.now)) {
+            events.push(DecoderEvent::SendFeedback(self.report()));
+        }
+    }
+
+    /// [`Self::feedback`] that is about to be sent, so that nothing put off has to
+    /// follow it.
+    pub(crate) fn report(&mut self) -> Vec<u8> {
+        if let Some(gather) = &mut self.gather {
+            gather.on_report();
+        }
+        self.feedback()
     }
 
     /// A feedback packet describing the current state.
@@ -514,7 +552,7 @@ mod tests {
     use crate::codec::encoder::{DefaultEncoder, EncoderOutput};
     use crate::config::{DecoderConfig, EncoderConfig, Field};
     use crate::policy::defaults::LossAwareFeedbackPolicy;
-    use crate::wire::{coded::CodedPacket, source::SourcePacket};
+    use crate::wire::{coded::CodedPacket, ev::EncodingVector, source::SourcePacket};
     use bytes::Bytes;
 
     fn run_round_trip(
@@ -660,5 +698,63 @@ mod tests {
         assert_eq!(missing(dec.handle_timeout(at)), Some(1));
         let at = dec.next_deadline().unwrap();
         assert_eq!(missing(dec.handle_timeout(at)), Some(2));
+    }
+
+    /// Symbols go missing, and coded packets may bring back some or all of them before
+    /// the receiver reports.
+    #[test]
+    fn gathered_feedback_describes_what_is_still_missing() {
+        const MS: Duration = Duration::from_millis(1);
+        const WAIT: Duration = Duration::from_millis(10);
+        let reports = |events: Vec<DecoderEvent>| -> Vec<u32> {
+            let reports = events.into_iter().filter_map(|ev| match ev {
+                DecoderEvent::SendFeedback(raw) => Some(FeedbackPacket::parse(&raw).unwrap()),
+                _ => None,
+            });
+            reports.map(|packet| packet.nb_missing_src).collect()
+        };
+        // Symbols that a coded packet brings back, and what is reported when.
+        for (repaired, expected, from, to) in [
+            (0, 3, Duration::ZERO, WAIT),
+            (1, 2, Duration::ZERO, WAIT),
+            (3, 0, 4 * WAIT, 8 * WAIT),
+        ] {
+            for seed in 0..50 {
+                let cfg = DecoderConfig::builder(8)
+                    .gather_feedback(WAIT, seed)
+                    .build()
+                    .unwrap();
+                assert_eq!(cfg.feedback_wait(), Some(WAIT));
+                let mut dec = Decoder::new(cfg, LossAwareFeedbackPolicy::new(1000, 1000));
+                let start = 500 * MS;
+                dec.set_time(start);
+                // The first report does not wait.
+                for (id, expected) in [(0, &[][..]), (2, &[1]), (5, &[])] {
+                    let raw = SourcePacket::serialise(id, &[1; 8], &[], None);
+                    let events = dec
+                        .handle_source(&SourcePacket::parse(&raw).unwrap())
+                        .unwrap();
+                    assert_eq!(reports(events), expected);
+                }
+                for id in [1, 3, 4].into_iter().take(repaired) {
+                    let ev =
+                        EncodingVector::vandermonde(Field::Gf2_8, id, [id].into_iter().collect());
+                    // With one symbol, the coefficient is a power of the coded ID.
+                    let raw = CodedPacket::serialise(id, &ev, &[1; 8], &[], None);
+                    let packet = CodedPacket::parse(&raw).unwrap();
+                    assert_eq!(reports(dec.handle_coded(&packet).unwrap()), []);
+                }
+                let mut sent = Vec::new();
+                let mut at = start;
+                while let (true, Some(next)) = (sent.is_empty(), dec.next_deadline()) {
+                    assert!(next > at || at == start);
+                    at = next;
+                    sent = reports(dec.handle_timeout(at));
+                }
+                assert_eq!(sent, [expected]);
+                assert!((start + from..=start + to).contains(&at), "{at:?}");
+                assert_eq!(dec.next_deadline(), None);
+            }
+        }
     }
 }

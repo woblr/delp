@@ -222,6 +222,10 @@ enum Command {
         /// first).
         #[arg(long, value_name = "LOSS", requires = "receivers")]
         others_loss: Option<f64>,
+        /// Let receivers wait before they send feedback, for a random time of up to
+        /// this many milliseconds while symbols are missing.
+        #[arg(long, value_name = "MS")]
+        feedback_wait_ms: Option<f64>,
         /// Milliseconds between source symbols.
         #[arg(long, default_value = "1.0")]
         interval_ms: f64,
@@ -490,6 +494,7 @@ async fn main() -> anyhow::Result<()> {
             second_delay_ms,
             receivers,
             others_loss,
+            feedback_wait_ms,
             interval_ms,
             delay_ms,
             jitter_ms,
@@ -536,6 +541,7 @@ async fn main() -> anyhow::Result<()> {
                 }),
                 receivers,
                 others_loss,
+                feedback_wait_us: feedback_wait_ms.map(us),
                 interval_us: us(interval_ms),
                 delay_us: us(delay_ms),
                 jitter_us: us(jitter_ms),

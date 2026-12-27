@@ -112,6 +112,7 @@ fn removing_a_receiver_opens_a_full_window() {
 
 #[cfg(feature = "async")]
 mod transport {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -131,24 +132,33 @@ mod transport {
     /// Stands in for a multicast group: what comes to the group's address goes to
     /// each receiver, except for a different packet in five for each, and their
     /// feedback comes from addresses of their own.
-    #[tokio::test]
-    async fn one_sender_repairs_different_losses() {
+    ///
+    /// Returns the number of feedback packets sent before the sender was done.
+    async fn repair_different_losses(gather: Option<Duration>) -> usize {
         const RECEIVERS: usize = 3;
         const SYMBOLS: u32 = 300;
+        let feedback = Arc::new(AtomicUsize::new(0));
 
         let (socket, group) = (bind().await, bind().await);
         let (to_sender, group_addr) = (socket.local_addr().unwrap(), group.local_addr().unwrap());
         let mut members = Vec::new();
         let mut receivers = Vec::new();
-        for _ in 0..RECEIVERS {
+        for number in 0..RECEIVERS {
             let (member, inbox) = (bind().await, bind().await);
-            let config = DecoderConfig::builder(SYM).build().unwrap();
-            let decoder = Decoder::new(config, LossAwareFeedbackPolicy::default());
+            let mut config = DecoderConfig::builder(SYM);
+            let mut policy = LossAwareFeedbackPolicy::default();
+            if let Some(wait) = gather {
+                config = config.gather_feedback(wait, number as u64);
+                policy = LossAwareFeedbackPolicy::new(32, 32);
+            }
+            let decoder = Decoder::new(config.build().unwrap(), policy);
             members.push((Arc::clone(&member), inbox.local_addr().unwrap()));
             let mut receiver = FecReceiver::new(decoder, inbox, member.local_addr().unwrap());
+            let feedback = Arc::clone(&feedback);
             tokio::spawn(async move {
                 let mut buf = [0; 2048];
                 while let Ok((n, _)) = member.recv_from(&mut buf).await {
+                    feedback.fetch_add(1, Ordering::Relaxed);
                     let _ = member.send_to(&buf[..n], to_sender).await;
                 }
             });
@@ -185,6 +195,7 @@ mod transport {
             sender.recv_feedback().await.unwrap();
         }
         assert_eq!(sender.encoder().receiver_ids().count(), RECEIVERS);
+        let feedback = feedback.load(Ordering::Relaxed);
         // Whoever is done stops answering, and must not hold up the others.
         for mut receiver in receivers {
             loop {
@@ -195,5 +206,17 @@ mod transport {
                 sleep(Duration::from_millis(5)).await;
             }
         }
+        feedback
+    }
+
+    #[tokio::test]
+    async fn one_sender_repairs_different_losses() {
+        let mut feedback = Vec::new();
+        for gather in [None, Some(Duration::from_millis(10))] {
+            let run = timeout(Duration::from_secs(60), repair_different_losses(gather));
+            feedback.push(run.await.expect("a receiver did not get everything"));
+        }
+        println!("feedback packets at once, and gathered: {feedback:?}");
+        assert!(feedback[1] * 3 < feedback[0] * 2, "{feedback:?}");
     }
 }
