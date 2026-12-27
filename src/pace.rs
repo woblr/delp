@@ -865,7 +865,7 @@ impl LeftOut {
         // Feedback may be reordered.
         let delivered = f64::from((delivered.wrapping_sub(delivered_before) as i32).max(0));
         let loss = 1.0 - delivered / due_since as f64;
-        (loss <= self.usual_loss + EXCESS_LOSS).then(|| due_since as f64 / time.as_secs_f64())
+        (loss <= self.usual_loss + EXCESS_LOSS).then_some(due_since as f64 / time.as_secs_f64())
     }
 }
 
