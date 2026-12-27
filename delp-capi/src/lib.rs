@@ -17,6 +17,7 @@ use bytes::Bytes;
 use delp::message::{self, Reassembler};
 use delp::pace::PacedGroup;
 use delp::policy::{EncoderState, ReceiverId};
+use delp::silence::Silence;
 use delp::wire::DelpPacket;
 use delp::{
     AllAckPolicy, BackpressureMode, ConstantFecRate, Decoder, DecoderConfig, DecoderEvent,
@@ -34,6 +35,10 @@ const SIZE: c_int = -3;
 const PACKET: c_int = -4;
 const EXHAUSTED: c_int = -5;
 const INTERNAL: c_int = -6;
+
+const RECEIVER_UNKNOWN: c_int = 0;
+const RECEIVER_COUNTS: c_int = 1;
+const RECEIVER_LEFT_OUT: c_int = 2;
 
 /// Longest time from the arrival of a repair packet to the next feedback, as in
 /// `FecReceiver`: this, or four times `feedback_wait_us` if that is longer.
@@ -108,6 +113,8 @@ pub struct delp_config {
     pub fec_denom: usize,
     pub pacing: c_int,
     pub trim: c_int,
+    pub min_rate: f64,
+    pub forget_silent_after_us: u64,
     pub max_wait_us: u64,
     pub max_message_len: usize,
     pub unordered: c_int,
@@ -139,6 +146,8 @@ pub unsafe extern "C" fn delp_config_init(config: *mut delp_config) {
             fec_denom: 0,
             pacing: 0,
             trim: 0,
+            min_rate: 0.0,
+            forget_silent_after_us: 0,
             max_wait_us: 0,
             max_message_len: Reassembler::DEFAULT_MAX_LEN,
             unordered: 0,
@@ -212,11 +221,14 @@ pub struct delp_encoder {
     /// The one the caller is looking at.
     current: Vec<u8>,
     pacing: Option<Pacing>,
+    /// Finds receivers that have left, if it is to.
+    silence: Option<Silence>,
 }
 
 /// What an encoder with pacing needs in addition.
-#[derive(Default)]
 struct Pacing {
+    /// See [`PacedGroup::set_min_rate`].
+    min_rate: f64,
     /// The ways to all receivers.
     path: Option<PacedGroup>,
     /// Symbols to encode as soon as the first packet for them may be sent.
@@ -228,12 +240,22 @@ struct Pacing {
 }
 
 impl Pacing {
+    fn new(min_rate: f64) -> Self {
+        Self {
+            min_rate,
+            path: None,
+            symbols: VecDeque::new(),
+            repair: false,
+        }
+    }
+
     /// The path starts with the first time the caller passes.  `expected` is the
     /// number of receivers that the encoder waits for.
     fn path(&mut self, expected: usize, now: Duration) -> &mut PacedGroup {
         self.path.get_or_insert_with(|| {
             let mut path = PacedGroup::new(now);
             path.expect_receivers(expected);
+            path.set_min_rate(self.min_rate);
             path
         })
     }
@@ -276,6 +298,10 @@ impl delp_encoder {
         } else {
             Fec::Constant(ConstantFecRate::new(config.fec_numer, config.fec_denom))
         };
+        if !(config.min_rate >= 0.0 && config.min_rate.is_finite()) {
+            return Err(INVALID_ARGUMENT);
+        }
+        let limit = Duration::from_micros(config.forget_silent_after_us);
         let codec_config = EncoderConfig::builder(config.symbol_size)
             .field(config.field()?)
             .window_capacity(config.window)
@@ -288,7 +314,8 @@ impl delp_encoder {
             codec: Encoder::new(codec_config, AllAckPolicy, NoCongestionControl, fec),
             packets: VecDeque::new(),
             current: Vec::new(),
-            pacing: (config.pacing != 0).then(Pacing::default),
+            pacing: (config.pacing != 0).then(|| Pacing::new(config.min_rate)),
+            silence: (!limit.is_zero()).then(|| Silence::new(limit)),
         })
     }
 
@@ -378,7 +405,9 @@ impl delp_encoder {
             return None;
         }
         let Some(pacing) = &mut self.pacing else {
-            return self.packets.pop_front().map(|(_, raw)| raw);
+            let (source, raw) = self.packets.pop_front()?;
+            self.on_send(source);
+            return Some(raw);
         };
         let now = Duration::from_micros(now_us);
         let expected = self.codec.expected_receivers();
@@ -395,7 +424,14 @@ impl delp_encoder {
         let (source, raw) = self.packets.pop_front()?;
         let path = self.pacing.as_mut()?.path.as_mut()?;
         path.on_send(source, now);
+        self.on_send(source);
         Some(raw)
+    }
+
+    fn on_send(&mut self, source: Option<SourceSymbolId>) {
+        if let (None, Some(silence)) = (source, &mut self.silence) {
+            silence.on_ask();
+        }
     }
 
     /// In microseconds.
@@ -410,15 +446,35 @@ impl delp_encoder {
         let Ok(DelpPacket::Feedback(feedback)) = DelpPacket::parse(packet) else {
             return Err(PACKET);
         };
+        let now = Duration::from_micros(now_us);
         let expected = self.codec.expected_receivers();
-        self.codec.handle_feedback(receiver, &feedback);
-        if let Some(pacing) = &mut self.pacing {
-            let now = Duration::from_micros(now_us);
-            let missing = self.codec.unacknowledged_by(receiver);
-            let path = pacing.path(expected, now);
-            path.on_feedback(receiver, &feedback, missing, now);
-            pacing.follow(&self.codec);
+        let path = self.pacing.as_mut().map(|p| p.path(expected, now));
+        let admitted = path.is_none_or(|path| path.admits(receiver, &feedback, now));
+        if admitted {
+            self.codec.handle_feedback(receiver, &feedback);
         }
+        // One that is left out still shows that it is there, and that others are not.
+        let silence = self.silence.as_mut();
+        for gone in silence.map_or_else(Vec::new, |s| s.on_feedback(receiver, now)) {
+            self.codec.remove_receiver(gone);
+            // Not `follow` yet: the last receiver that was expected is no late one.
+            if let Some(path) = self.pacing.as_mut().and_then(|p| p.path.as_mut()) {
+                path.remove_receiver(gone);
+            }
+        }
+        let Some(pacing) = self.pacing.as_mut().filter(|_| admitted) else {
+            return Ok(());
+        };
+        let missing = self.codec.unacknowledged_by(receiver);
+        let path = pacing.path(expected, now);
+        path.on_feedback(receiver, &feedback, missing, now);
+        if let Some(slow) = path.leave_out_slowest(now) {
+            // It has been heard from, and will not be again for the encoder.
+            let expected = self.codec.expected_receivers().saturating_sub(1);
+            self.codec.expect_receivers(expected);
+            self.codec.remove_receiver(slow);
+        }
+        pacing.follow(&self.codec);
         Ok(())
     }
 
@@ -432,10 +488,25 @@ impl delp_encoder {
     /// Returns whether it was known.
     fn remove_receiver(&mut self, receiver: ReceiverId) -> bool {
         let known = self.codec.remove_receiver(receiver);
-        if let Some(pacing) = &mut self.pacing {
-            pacing.follow(&self.codec);
+        let Some(pacing) = &mut self.pacing else {
+            return known;
+        };
+        // The codec does not know those that are left out.
+        let path = pacing.path.as_mut();
+        let left_out = path.is_some_and(|path| path.remove_receiver(receiver));
+        pacing.follow(&self.codec);
+        known || left_out
+    }
+
+    fn receiver_state(&self, receiver: ReceiverId) -> c_int {
+        let path = self.pacing.as_ref().and_then(|p| p.path.as_ref());
+        if self.codec.receiver_ids().any(|id| id == receiver) {
+            RECEIVER_COUNTS
+        } else if path.is_some_and(|path| path.left_out().any(|id| id == receiver)) {
+            RECEIVER_LEFT_OUT
+        } else {
+            RECEIVER_UNKNOWN
         }
-        known
     }
 
     fn send_message(&mut self, data: &[u8]) -> Outcome {
@@ -632,6 +703,15 @@ pub unsafe extern "C" fn delp_encoder_remove_receiver(
         let encoder = unsafe { encoder.as_mut() }?;
         encoder.remove_receiver(receiver).then_some(())
     })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn delp_encoder_receiver_state(
+    encoder: *const delp_encoder,
+    receiver: u64,
+) -> c_int {
+    // SAFETY: the caller passes NULL or a valid pointer.
+    unsafe { encoder.as_ref() }.map_or(RECEIVER_UNKNOWN, |e| e.receiver_state(receiver))
 }
 
 #[no_mangle]

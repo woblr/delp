@@ -10,6 +10,8 @@ const ERRORS = {
   [-6]: "INTERNAL",
 };
 
+const RECEIVER_STATES = ["unknown", "counts", "left-out"];
+
 export class DelpError extends Error {
   constructor(code, message) {
     super(message);
@@ -78,7 +80,7 @@ export async function load(source) {
 
   // For a configuration, or for results: a pointer or a time at OUT, a length at
   // OUT + 8 and an ID at OUT + 12.
-  const OUT = alloc(80);
+  const OUT = alloc(96);
   // For the address of a new encoder or decoder.
   const NEW = alloc(4);
   // For data passed in.
@@ -172,17 +174,28 @@ export async function load(source) {
     }
     flag(28, "pacing");
     flag(32, "trim");
-    if (options.maxWait !== undefined) {
-      config.setBigUint64(OUT + 40, micros("maxWait", options.maxWait), true);
+    if (options.minRate !== undefined) {
+      const rate = options.minRate;
+      if (typeof rate !== "number" || !(rate >= 0 && rate < Infinity)) {
+        throw new RangeError("minRate must be a number of packets per second");
+      }
+      config.setFloat64(OUT + 40, rate, true);
     }
-    int(48, "maxMessageLength");
-    flag(52, "unordered");
-    flag(56, "joinLate");
+    if (options.forgetSilentAfter !== undefined) {
+      const limit = micros("forgetSilentAfter", options.forgetSilentAfter);
+      config.setBigUint64(OUT + 48, limit, true);
+    }
+    if (options.maxWait !== undefined) {
+      config.setBigUint64(OUT + 56, micros("maxWait", options.maxWait), true);
+    }
+    int(64, "maxMessageLength");
+    flag(68, "unordered");
+    flag(72, "joinLate");
     if (options.feedbackWait !== undefined) {
-      config.setBigUint64(OUT + 64, micros("feedbackWait", options.feedbackWait), true);
+      config.setBigUint64(OUT + 80, micros("feedbackWait", options.feedbackWait), true);
       // Has to be different for each receiver.
-      config.setUint32(OUT + 72, Math.random() * 2 ** 32, true);
-      config.setUint32(OUT + 76, Math.random() * 2 ** 32, true);
+      config.setUint32(OUT + 88, Math.random() * 2 ** 32, true);
+      config.setUint32(OUT + 92, Math.random() * 2 ** 32, true);
     }
     check(construct(OUT, NEW));
     return view().getUint32(NEW, true);
@@ -256,6 +269,11 @@ export async function load(source) {
     removeReceiver(receiver) {
       const from = BigInt(integer("receiver", receiver));
       return wasm.delp_encoder_remove_receiver(this.#handle.at, from) === 1;
+    }
+
+    receiverState(receiver) {
+      const from = BigInt(integer("receiver", receiver));
+      return RECEIVER_STATES[wasm.delp_encoder_receiver_state(this.#handle.at, from)];
     }
 
     unacknowledgedBy(receiver) {

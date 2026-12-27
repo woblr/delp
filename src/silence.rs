@@ -1,16 +1,47 @@
 //! Tells a receiver that has left from one that nobody can reach just now.
 
-use std::collections::BTreeMap;
-use std::time::Duration;
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use core::time::Duration;
 
 use crate::policy::ReceiverId;
 
-/// Finds receivers that no longer answer coded packets while others do.
+/// Finds receivers that no longer answer coded packets while others do, for
+/// applications with their own I/O.  `FecSender::forget_silent_after` does this for the
+/// async transport.
 ///
-/// Has a clock that only runs while there are questions and someone answers them.  It
-/// stands still while the sender is cut off from all receivers, or has nothing to say.
+/// With [`AllAckPolicy`](crate::AllAckPolicy) and
+/// [`BackpressureMode::Reject`](crate::BackpressureMode::Reject), a receiver that leaves
+/// without a word otherwise holds up the others for good as soon as the window is full.
+///
+/// Only the time in which others answer coded packets counts, and at least 16 answers.
+/// So nobody is taken for gone because the sender itself was cut off for a while or had
+/// nothing to say, nor the only receiver there is, nor one that was never heard from.
+/// The receivers have to answer coded packets even if they have nothing new to report,
+/// with [`Decoder::report`](crate::Decoder::report).
+///
+/// ```
+/// # use core::time::Duration;
+/// # use delp::policy::{AllAckPolicy, ConstantFecRate, NoCongestionControl, ReceiverId};
+/// # use delp::silence::Silence;
+/// # use delp::wire::feedback::FeedbackPacket;
+/// # type Encoder = delp::Encoder<AllAckPolicy, NoCongestionControl, ConstantFecRate>;
+/// // For each coded packet that is sent, call `silence.on_ask()`.
+/// fn on_feedback(
+///     encoder: &mut Encoder,
+///     silence: &mut Silence,
+///     from: ReceiverId,
+///     feedback: &FeedbackPacket,
+///     now: Duration,
+/// ) {
+///     encoder.handle_feedback(from, feedback);
+///     for gone in silence.on_feedback(from, now) {
+///         encoder.remove_receiver(gone);
+///     }
+/// }
+/// ```
 #[derive(Debug)]
-pub(super) struct Silence {
+pub struct Silence {
     limit: Duration,
     clock: Duration,
     /// When the clock was last set, in real time.
@@ -25,6 +56,10 @@ impl Silence {
     /// Answers it takes at least until a receiver is taken for gone.
     const MIN_ANSWERS: u32 = 16;
 
+    /// `limit` should be as long as the longest outage of a single receiver to get over,
+    /// and several times the longest round trip plus the time that receivers take to
+    /// answer.  One that comes back later is counted again from its next feedback on, but
+    /// may have missed symbols for good.
     pub fn new(limit: Duration) -> Self {
         Self {
             limit,

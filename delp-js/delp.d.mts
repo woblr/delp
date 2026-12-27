@@ -72,6 +72,21 @@ export interface EncoderOptions extends CommonOptions {
    * The decoder needs no setting, but has to be of a version that knows this.
    * The length of a packet then tells the length of the data in it. */
   trim?: boolean;
+  /** With `pacing` and several receivers: leave out those whose links take fewer packets
+   * per second than this, repair included, instead of slowing down to them (default: 0,
+   * for never).  One that is left out loses what its link cannot take, and nothing is
+   * repaired for it or kept in the window for it.  It takes a few seconds to tell that a
+   * link is too slow.  A receiver counts again once it has received nearly everything for
+   * a second or more, but has missed symbols for good.  At least one that seems to be
+   * faster has to be left.  `receiverState()` tells who is left out. */
+  minRate?: number;
+  /** With several receivers: forget one that has not answered repair packets for so many
+   * milliseconds while others have, as `removeReceiver()` does (default: 0, for never).
+   * Takes at least 16 answers of others.  Nobody is forgotten because all are silent, nor
+   * one that was never heard from.  Should be several times the longest round trip, and
+   * as long as the longest outage of a single receiver to get over: one that comes back
+   * later may have missed symbols for good. */
+  forgetSilentAfter?: number;
 }
 
 export interface DecoderOptions extends CommonOptions {
@@ -99,6 +114,14 @@ export interface DecoderOptions extends CommonOptions {
    * four times this, and at least 10 ms. */
   feedbackWait?: number;
 }
+
+export type ReceiverState =
+  /** Never heard from, removed, or forgotten because it was silent. */
+  | "unknown"
+  /** Symbols are kept and repaired for it. */
+  | "counts"
+  /** Too slow: see `minRate`. */
+  | "left-out";
 
 export interface Encoder {
   /** Send a message of any length that fits in the window, at `symbolSize - 2`
@@ -142,7 +165,7 @@ export interface Encoder {
    *
    * A receiver that stays silent while others report is forgotten once as many symbols
    * were sent as fit into four windows, and at least 256.  Without `evictOldest`, a full
-   * window prevents that: see `removeReceiver()`. */
+   * window prevents that: see `forgetSilentAfter` and `removeReceiver()`. */
   feedback(packet: ArrayBuffer | ArrayBufferView, now: number, receiver?: number): void;
   /** Keep all symbols until so many receivers have been heard from, and with `pacing`
    * do not raise the rate much before.  Call this before sending anything, or one that
@@ -152,10 +175,13 @@ export interface Encoder {
    * window stays full without `evictOldest`. */
   expectReceivers(count: number): void;
   /** Do not wait for this receiver any more, because it has left.  Without `evictOldest`
-   * you have to call this, or the window fills up and nothing more is sent to the
-   * others.  Its next feedback would bring it back.  Returns false if nothing was heard
-   * from such a receiver. */
+   * you have to call this or set `forgetSilentAfter`, or the window fills up and nothing
+   * more is sent to the others.  Its next feedback would bring it back.  Returns false if
+   * nothing was heard from such a receiver. */
   removeReceiver(receiver: number): boolean;
+  /** What the encoder makes of a receiver.  Only changes with feedback, of any receiver,
+   * and with the methods above.  The receiver itself does not learn of it. */
+  receiverState(receiver: number): ReceiverState;
   /** Symbols that the receiver has not acknowledged, or that not all of several have,
    * including those that wait to be sent. */
   readonly unacknowledged: number;

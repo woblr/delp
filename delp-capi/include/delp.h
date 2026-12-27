@@ -94,6 +94,23 @@ typedef struct delp_config {
      * The decoder needs no setting, but has to be of a version that knows this.
      * The length of a packet then tells the length of the data in it. */
     int trim;
+    /* With `pacing` and several receivers: leave out those whose links take fewer
+     * packets per second than this, repair included, instead of slowing down to them
+     * (default: 0, for never).  One that is left out loses what its link cannot take,
+     * and nothing is repaired for it or kept in the window for it.  It takes a few
+     * seconds to tell that a link is too slow.  A receiver counts again once it has
+     * received nearly everything for a second or more, but has missed symbols for
+     * good.  At least one that seems to be faster has to be left.
+     * delp_encoder_receiver_state() tells who is left out. */
+    double min_rate;
+    /* With several receivers: forget one that has not answered repair packets for so
+     * many microseconds while others have, as delp_encoder_remove_receiver() does
+     * (default: 0, for never).  Takes at least 16 answers of others.  Nobody is
+     * forgotten because all are silent, nor one that was never heard from.  Should be
+     * several times the longest round trip, and as long as the longest outage of a
+     * single receiver to get over: one that comes back later may have missed symbols
+     * for good. */
+    uint64_t forget_silent_after_us;
 
     /* For the decoder: */
 
@@ -189,7 +206,8 @@ int delp_encoder_feedback(delp_encoder *encoder, const void *packet, size_t len,
  *
  * A receiver that stays silent while others report is forgotten once as many
  * symbols were sent as fit into four windows, and at least 256.  Without
- * `evict_oldest`, a full window prevents that: see delp_encoder_remove_receiver(). */
+ * `evict_oldest`, a full window prevents that: see `forget_silent_after_us` and
+ * delp_encoder_remove_receiver(). */
 int delp_encoder_feedback_from(delp_encoder *encoder, uint64_t receiver, const void *packet,
                                size_t len, uint64_t now_us);
 /* Keep all symbols until so many receivers have been heard from, and with `pacing`
@@ -200,10 +218,22 @@ int delp_encoder_feedback_from(delp_encoder *encoder, uint64_t receiver, const v
  * the window stays full without `evict_oldest`. */
 int delp_encoder_expect_receivers(delp_encoder *encoder, size_t count);
 /* Do not wait for this receiver any more, because it has left.  Without
- * `evict_oldest` you have to call this, or the window fills up and nothing more is
- * sent to the others.  Its next feedback would bring it back.  Returns 1, or 0 if
- * nothing was heard from such a receiver. */
+ * `evict_oldest` you have to call this or set `forget_silent_after_us`, or the window
+ * fills up and nothing more is sent to the others.  Its next feedback would bring it
+ * back.  Returns 1, or 0 if nothing was heard from such a receiver. */
 int delp_encoder_remove_receiver(delp_encoder *encoder, uint64_t receiver);
+
+enum {
+    /* Never heard from, removed, or forgotten because it was silent. */
+    DELP_RECEIVER_UNKNOWN = 0,
+    /* Symbols are kept and repaired for it. */
+    DELP_RECEIVER_COUNTS = 1,
+    /* Too slow: see `min_rate`. */
+    DELP_RECEIVER_LEFT_OUT = 2
+};
+/* What the encoder makes of a receiver.  Only changes with feedback, of any receiver,
+ * and with the functions above.  The receiver itself does not learn of it. */
+int delp_encoder_receiver_state(const delp_encoder *encoder, uint64_t receiver);
 
 /* Symbols that the receiver has not acknowledged, or that not all of several have,
  * including those that wait to be sent. */
