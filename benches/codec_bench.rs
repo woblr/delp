@@ -12,6 +12,7 @@ use bytes::Bytes;
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use delp::codec::encoder::DefaultEncoder;
 use delp::config::{EncoderConfig, Field, MatrixStrategy};
+use delp::wire::FeedbackPacket;
 
 // ── Helper: build a pre-loaded encoder ───────────────────────────────────
 
@@ -142,10 +143,39 @@ fn bench_field_comparison(c: &mut Criterion) {
     group.finish();
 }
 
+// ── Benchmark: feedback while a symbol is missing ────────────────────────
+//
+// The first symbol is lost, and every fourth of those after it is followed by
+// feedback on all of them, as a receiver sends it until the lost one is repaired.
+
+fn bench_handle_feedback(c: &mut Criterion) {
+    let mut group = c.benchmark_group("handle_feedback");
+    for n_src in [128u32, 1024, 2040] {
+        let packets: Vec<_> = (4..n_src)
+            .step_by(4)
+            .map(|high| FeedbackPacket::build(0, 1, 0, 0.01, &(1..high).collect::<Vec<_>>()))
+            .collect();
+        group.throughput(Throughput::Elements(packets.len() as u64));
+        group.bench_function(BenchmarkId::from_parameter(n_src), |b| {
+            b.iter_with_setup(
+                || make_loaded_encoder(16, n_src as usize, MatrixStrategy::Vandermonde),
+                |mut enc| {
+                    for packet in &packets {
+                        enc.handle_feedback(0, packet);
+                    }
+                    enc
+                },
+            );
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_generate_coded,
     bench_submit_source_pipeline,
     bench_field_comparison,
+    bench_handle_feedback,
 );
 criterion_main!(benches);

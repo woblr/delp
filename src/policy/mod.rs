@@ -1,7 +1,7 @@
 pub mod defaults;
 
 use alloc::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, VecDeque},
     vec::Vec,
 };
 
@@ -61,10 +61,59 @@ pub struct ReceiverAckState {
 struct ReceiverEntry {
     /// Cumulative ACK: all IDs < this value are acknowledged.
     cumulative_ack: SourceSymbolId,
-    /// Selective ACK: IDs ≥ cumulative_ack that are individually ACKed.
-    sack: BTreeSet<SourceSymbolId>,
+    /// Selective ACK: a bit for each ID from the last multiple of 64 up to
+    /// `cumulative_ack` on, lowest first.  Those below `cumulative_ack` mean nothing.
+    sack: VecDeque<u64>,
     /// [`FeedbackPacket::compact_ids`] of the latest packet.
     compact_ids: bool,
+}
+
+impl ReceiverEntry {
+    const BITS: u32 = u64::BITS;
+
+    fn is_acked(&self, id: SourceSymbolId) -> bool {
+        id < self.cumulative_ack || self.word(id) >> (id % Self::BITS) & 1 == 1
+    }
+
+    /// The word with the bit of `id`, which must not be below `cumulative_ack`.
+    fn word(&self, id: SourceSymbolId) -> u64 {
+        let index = id / Self::BITS - self.cumulative_ack / Self::BITS;
+        self.sack.get(index as usize).copied().unwrap_or(0)
+    }
+
+    /// Everything below `id` is acknowledged.
+    fn advance_to(&mut self, id: SourceSymbolId) {
+        let passed = (id / Self::BITS - self.cumulative_ack / Self::BITS) as usize;
+        self.sack.drain(..passed.min(self.sack.len()));
+        self.cumulative_ack = id;
+    }
+
+    /// Add the bits of a SACK vector that begins with `first`, which must not be
+    /// above `cumulative_ack`.
+    fn add(&mut self, first: SourceSymbolId, sack: &[u8]) {
+        let front = u64::from(self.cumulative_ack / Self::BITS);
+        for (i, bytes) in sack.chunks(8).enumerate() {
+            let mut word = [0; 8];
+            word[..bytes.len()].copy_from_slice(bytes);
+            // The first ID is the highest bit there and the lowest one here.
+            let bits = u64::from_be_bytes(word).reverse_bits();
+            let id = u64::from(first) + i as u64 * u64::from(Self::BITS);
+            let at = id / u64::from(Self::BITS);
+            let shift = (id % u64::from(Self::BITS)) as u32;
+            let above = bits.checked_shr(Self::BITS - shift).unwrap_or(0);
+            for (at, bits) in [(at, bits << shift), (at + 1, above)] {
+                // IDs past `u32::MAX` do not exist.
+                if bits == 0 || at < front || at > u64::from(u32::MAX / Self::BITS) {
+                    continue;
+                }
+                let index = (at - front) as usize;
+                if index >= self.sack.len() {
+                    self.sack.resize(index + 1, 0);
+                }
+                self.sack[index] |= bits;
+            }
+        }
+    }
 }
 
 impl ReceiverAckState {
@@ -74,21 +123,20 @@ impl ReceiverAckState {
 
         // Advance cumulative ACK from first_src_id
         if pkt.first_src_id > entry.cumulative_ack {
-            entry.cumulative_ack = pkt.first_src_id;
-            // Remove SACK entries now covered by cumulative ACK
-            entry.sack.retain(|&id| id >= entry.cumulative_ack);
+            entry.advance_to(pkt.first_src_id);
         }
 
-        // Add SACK bits
-        for id in pkt.acked_ids() {
-            if id >= entry.cumulative_ack {
-                entry.sack.insert(id);
-            }
-        }
+        entry.add(pkt.first_src_id, &pkt.sack);
 
         // Advance cumulative ACK through contiguous SACK entries
-        while entry.sack.remove(&entry.cumulative_ack) {
-            entry.cumulative_ack = entry.cumulative_ack.saturating_add(1);
+        loop {
+            let from = entry.cumulative_ack;
+            let run = (entry.word(from) >> (from % ReceiverEntry::BITS)).trailing_ones();
+            let next = from.saturating_add(run);
+            if next == from {
+                break;
+            }
+            entry.advance_to(next);
         }
     }
 
@@ -96,7 +144,17 @@ impl ReceiverAckState {
     pub fn is_acked(&self, receiver_id: ReceiverId, id: SourceSymbolId) -> bool {
         self.receivers
             .get(&receiver_id)
-            .is_some_and(|e| id < e.cumulative_ack || e.sack.contains(&id))
+            .is_some_and(|entry| entry.is_acked(id))
+    }
+
+    /// Whether any receiver has acknowledged `id`.
+    fn is_acked_by_any(&self, id: SourceSymbolId) -> bool {
+        self.receivers.values().any(|entry| entry.is_acked(id))
+    }
+
+    /// Whether all receivers heard from so far have acknowledged `id`.
+    fn is_acked_by_all(&self, id: SourceSymbolId) -> bool {
+        self.receivers.values().all(|entry| entry.is_acked(id))
     }
 
     /// Whether all receivers heard from so far know compact ID lists.
@@ -190,4 +248,68 @@ pub trait FeedbackPolicy: Send + 'static {
     ///
     /// Returns `true` when the decoder should send a `WindowUpdate` now.
     fn should_send_feedback(&mut self, state: DecoderState) -> bool;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::collections::BTreeSet;
+
+    /// Compares with a plain set of IDs, whatever the packets claim.
+    #[test]
+    fn acknowledges_what_the_packets_say() {
+        let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = |below: u32| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ((x >> 32) as u32) % below
+        };
+        for start in [0, 1, 63, 1000, u32::MAX - 700] {
+            let mut state = ReceiverAckState::default();
+            let mut first = start;
+            // All below `below`, and those in `acked`.
+            let (mut below, mut acked) = (0, BTreeSet::new());
+            for _ in 0..300 {
+                // Sometimes an older one that was overtaken.
+                let old = random(4) == 0;
+                let from = first.saturating_sub(if old { random(300) } else { 0 });
+                let mut packet = FeedbackPacket::build(from, 0, 0, 0.0, &[]);
+                let dense = random(2) == 0;
+                packet.sack = (0..random(40))
+                    .map(|_| if dense { 0xFF } else { random(256) as u8 })
+                    .collect();
+                state.update(7, &packet);
+                below = below.max(from);
+                acked.extend(packet.acked_ids());
+                while below < u32::MAX && acked.contains(&below) {
+                    below += 1;
+                }
+                for id in (from.saturating_sub(400)..=from.saturating_add(400)).chain([
+                    0,
+                    below,
+                    below.saturating_sub(1),
+                    u32::MAX - 1,
+                ]) {
+                    let expected = id < below || acked.contains(&id);
+                    assert_eq!(state.is_acked(7, id), expected, "{id} from {from}");
+                }
+                assert!(state.receivers[&7].sack.len() <= 40 * 8 / 64 + 2);
+                first = first.saturating_add(random(20));
+            }
+        }
+    }
+
+    /// An ID that jumps far ahead or back takes no memory or time.
+    #[test]
+    fn far_jumps_are_cheap() {
+        let mut state = ReceiverAckState::default();
+        for first in [0, u32::MAX, 5, u32::MAX - 3, 1 << 31, 0] {
+            let mut packet = FeedbackPacket::build(first, 0, 0, 0.0, &[]);
+            packet.sack = [0xFF; FeedbackPacket::MAX_SACK_BYTES].to_vec();
+            state.update(1, &packet);
+            assert!(state.receivers[&1].sack.len() <= 33);
+        }
+        assert!(state.is_acked(1, u32::MAX - 1));
+    }
 }
