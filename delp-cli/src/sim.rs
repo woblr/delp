@@ -87,6 +87,8 @@ pub struct Scenario {
     pub receivers: u32,
     /// Loss of all receivers but the first, with the same `burst`, if not `loss`.
     pub others_loss: Option<f64>,
+    /// All receivers but the first only join when this many symbols were sent.
+    pub join_after: Option<u32>,
     /// Longest time that a receiver waits before it sends feedback.
     pub feedback_wait_us: Option<u64>,
     /// Time between source symbols, in microseconds.
@@ -120,7 +122,8 @@ pub struct Report {
     pub max_coded_header: usize,
     /// By all receivers.
     pub feedback_sent: u64,
-    /// Symbols to deliver, for each receiver.
+    /// Symbols to deliver, for each receiver.  Those that join later need none from
+    /// before the first one that has reached them.
     pub symbols: u64,
     pub undelivered: u64,
     /// Submission-to-delivery time of each delivered symbol, ascending.
@@ -332,6 +335,10 @@ struct Receiver<P: FeedbackPolicy> {
     forward: Links,
     reverse: Links,
     deadline: Option<Duration>,
+    /// When it begins to receive.
+    joins_at: u64,
+    /// The first symbol to have come by itself.
+    first: Option<u32>,
 }
 
 impl<P: FeedbackPolicy> Receiver<P> {
@@ -342,6 +349,8 @@ impl<P: FeedbackPolicy> Receiver<P> {
         if let Some(us) = sc.max_wait_us {
             config = config.max_wait(Duration::from_micros(us));
         }
+        let join_after = sc.join_after.filter(|_| number > 0);
+        config = config.join_late(join_after.is_some());
         let (loss, seed) = match number {
             0 => (sc.loss, sc.seed),
             _ => (
@@ -358,6 +367,8 @@ impl<P: FeedbackPolicy> Receiver<P> {
             forward: Links::new(&sc, seed),
             reverse: Links::new(&sc, !seed),
             deadline: None,
+            joins_at: join_after.map_or(0, |id| u64::from(id) * sc.interval_us),
+            first: None,
         })
     }
 }
@@ -439,6 +450,10 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy + Clone>(
         sc.receivers == 1 || sc.second_link.is_none(),
         "--spread is for one receiver only"
     );
+    ensure!(
+        sc.join_after.is_none_or(|id| id < sc.symbols),
+        "--join-after must be less than --symbols"
+    );
 
     let mut enc = Encoder::new(
         EncoderConfig::builder(sc.symbol_size)
@@ -467,10 +482,7 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy + Clone>(
     };
     push(&mut events, 0, Event::Submit(0));
 
-    let mut report = Report {
-        symbols: u64::from(sc.symbols) * u64::from(sc.receivers),
-        ..Report::default()
-    };
+    let mut report = Report::default();
     while let Some(Reverse((now, _, ev))) = events.pop() {
         let time = Duration::from_micros(now);
         // What the encoder sends, if this is an event at its end.
@@ -520,10 +532,14 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy + Clone>(
             let raw = Bytes::from(raw);
             for (number, receiver) in receivers.iter_mut().enumerate() {
                 for arrival in receiver.forward.send(now, symbol).into_iter().flatten() {
+                    let here = now >= receiver.joins_at;
                     // Two links are two packets, several receivers are not.
                     if number == 0 {
                         report.sent += 1;
                         report.sent_bytes += raw.len() as u64;
+                    }
+                    if !here {
+                        continue;
                     }
                     report.expected += 1;
                     match arrival {
@@ -542,7 +558,10 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy + Clone>(
             Event::Data(_, raw) => {
                 dec.set_time(time);
                 match DelpPacket::parse(&raw)? {
-                    DelpPacket::Source(p) => dec.handle_source(&p)?,
+                    DelpPacket::Source(p) => {
+                        receiver.first.get_or_insert(p.source_symbol_id);
+                        dec.handle_source(&p)?
+                    }
                     DelpPacket::Coded(p) => dec.handle_coded(&p)?,
                     DelpPacket::Feedback(_) => unreachable!("only data goes forward"),
                 }
@@ -576,6 +595,13 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy + Clone>(
                 push(&mut events, at, Event::Deadline(number));
             }
         }
+    }
+    for receiver in &receivers {
+        let from = match receiver.first {
+            Some(id) if receiver.joins_at > 0 => id.min(sc.symbols),
+            _ => 0,
+        };
+        report.symbols += u64::from(sc.symbols - from);
     }
     report.undelivered = report.symbols - report.latency_us.len() as u64;
     report.latency_us.sort_unstable();
@@ -630,6 +656,9 @@ pub fn run(
             sc.receivers,
             sc.others_loss.unwrap_or(sc.loss) * 100.0,
         );
+    }
+    if let Some(id) = sc.join_after {
+        println!("  all but the first join after {id} symbols\n");
     }
     println!(
         "  strategy      channel loss  residual loss  overhead  feedback   latency mean / p50 / p99 / max"
@@ -697,6 +726,7 @@ mod tests {
             second_link: None,
             receivers: 1,
             others_loss: None,
+            join_after: None,
             feedback_wait_us: None,
             interval_us: 1000,
             delay_us: 20_000,
@@ -1201,6 +1231,37 @@ mod tests {
             assert!(with.0 < without.0 * 0.6);
             assert!(with.1 < late);
             assert!(with.2 < without.2 + 0.01);
+        }
+    }
+
+    /// One that joins later costs the others nothing.
+    #[test]
+    fn joining_late_takes_no_repair() {
+        let run = |loss, join_after| {
+            let sc = Scenario {
+                symbols: 2000,
+                window: 128,
+                loss,
+                burst: independent_burst(loss),
+                receivers: 2,
+                join_after,
+                rate: Rate::Hybrid(1.25),
+                feedback_every: 32,
+                feedback_busy: Some(4),
+                delay_us: 25_000,
+                repair_at_once: true,
+                ..scenario()
+            };
+            simulate_many(&sc, MatrixStrategy::Vandermonde, 10).unwrap()
+        };
+        for loss in [0.0, 0.1] {
+            let (always, late) = (run(loss, None), run(loss, Some(1000)));
+            println!("{:.3}, {:.3}", always.overhead(), late.overhead());
+            // It used to be 0.4 more.
+            assert!(late.overhead() < always.overhead() + 0.02);
+            assert!(late.symbols < always.symbols * 4 / 5);
+            assert!(late.residual_loss() < 0.0005);
+            assert!(late.unusable(100_000) < 0.008);
         }
     }
 }

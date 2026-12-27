@@ -1,7 +1,8 @@
 //! Feeds a decoder a sequence of arbitrary datagrams.
 //!
-//! Input: `max_wait`, whether delivery is unordered, then datagrams, each preceded by one length byte and
-//! arriving one time unit after the other.
+//! Input: `max_wait`, whether delivery is unordered and whether to join late (one bit
+//! each), then datagrams, each preceded by one length byte and arriving one time unit
+//! after the other.
 #![no_main]
 
 use std::collections::BTreeSet;
@@ -14,13 +15,14 @@ use delp::wire::DelpPacket;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let [max_wait, unordered, data @ ..] = data else {
+    let [max_wait, options, data @ ..] = data else {
         return;
     };
-    let (max_wait, unordered) = (*max_wait, unordered % 2 == 1);
+    let (max_wait, unordered) = (*max_wait, options & 1 != 0);
     let mut cfg = DecoderConfig::builder(4)
         .feedback_every(1)
-        .unordered(unordered);
+        .unordered(unordered)
+        .join_late(options & 2 != 0);
     if max_wait < 128 {
         cfg = cfg.max_wait(Duration::from_secs(max_wait.into()));
     }
@@ -42,7 +44,14 @@ fuzz_target!(|data: &[u8]| {
         now += Duration::from_secs(1);
         dec.set_time(now);
         let events = match DelpPacket::parse(raw) {
-            Ok(DelpPacket::Source(p)) => dec.handle_source(&p),
+            Ok(DelpPacket::Source(p)) => {
+                let started = dec.has_started();
+                let events = dec.handle_source(&p);
+                if !started && dec.has_started() {
+                    expected = p.source_symbol_id;
+                }
+                events
+            }
             Ok(DelpPacket::Coded(p)) => dec.handle_coded(&p),
             _ => continue,
         };

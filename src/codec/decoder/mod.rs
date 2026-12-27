@@ -123,6 +123,10 @@ pub struct Decoder<P: FeedbackPolicy> {
     /// With unordered delivery: new symbols in `buffer` that are yet to be
     /// delivered.  `buffer` then only keeps track of what is still missing.
     fresh: Vec<(SourceSymbolId, Bytes)>,
+    /// See [`Self::has_started`].
+    started: bool,
+    /// Report on this packet whatever the policy says.
+    announce: bool,
 }
 
 impl<P: FeedbackPolicy> Decoder<P> {
@@ -147,6 +151,8 @@ impl<P: FeedbackPolicy> Decoder<P> {
             now: Duration::ZERO,
             held: VecDeque::new(),
             fresh: Vec::new(),
+            started: !config.join_late,
+            announce: false,
             config,
         }
     }
@@ -159,6 +165,9 @@ impl<P: FeedbackPolicy> Decoder<P> {
 
         let id = pkt.source_symbol_id;
         trace!(id, "received source packet");
+        if !self.started {
+            self.start_at(id);
+        }
         self.loss.on_source(id, self.now);
         self.stats.source_packets += 1;
 
@@ -182,6 +191,10 @@ impl<P: FeedbackPolicy> Decoder<P> {
 
         trace!(coded_id = pkt.coded_symbol_id, "received coded packet");
         self.stats.coded_packets += 1;
+        if !self.started {
+            // It may cover any number of symbols that will never come.
+            return Ok(Vec::new());
+        }
 
         let recovered = self
             .matrix
@@ -268,6 +281,15 @@ impl<P: FeedbackPolicy> Decoder<P> {
         self.buffer.next_delivery_id
     }
 
+    /// `false` only with [`join_late`](crate::config::DecoderConfigBuilder::join_late),
+    /// as long as no symbol has arrived.
+    ///
+    /// Do not send [`Self::feedback`] until then: it would tell the encoder that this
+    /// receiver needs the stream from its beginning.
+    pub fn has_started(&self) -> bool {
+        self.started
+    }
+
     pub fn loss_rate(&self) -> f64 {
         self.loss.loss_rate()
     }
@@ -301,6 +323,15 @@ impl<P: FeedbackPolicy> Decoder<P> {
         data.extend_from_slice(payload);
         data.resize(self.config.symbol_size, 0);
         Cow::Owned(data)
+    }
+
+    /// The first symbol to arrive has this ID, and those before it are of no interest.
+    fn start_at(&mut self, id: SourceSymbolId) {
+        debug!(id, "joining the stream");
+        self.started = true;
+        self.announce = true;
+        self.buffer.prune_below(id);
+        self.loss.start_at(id);
     }
 
     fn advance_encoder_window(&mut self, first: SourceSymbolId) {
@@ -445,7 +476,8 @@ impl<P: FeedbackPolicy> Decoder<P> {
     fn maybe_send_feedback(&mut self, events: &mut Vec<DecoderEvent>) {
         let state = self.make_state();
         self.missing_seen = state.nb_missing_src;
-        let wanted = self.feedback_policy.should_send_feedback(state);
+        let wanted =
+            self.feedback_policy.should_send_feedback(state) | core::mem::take(&mut self.announce);
         if let Some(gather) = &mut self.gather {
             if wanted {
                 let missing = state.nb_missing_src;
@@ -755,6 +787,81 @@ mod tests {
                 assert!((start + from..=start + to).contains(&at), "{at:?}");
                 assert_eq!(dec.next_deadline(), None);
             }
+        }
+    }
+
+    /// One that joins late begins with the first symbol that it gets, and asks for
+    /// nothing from before.
+    #[test]
+    fn a_late_receiver_begins_where_it_joins() {
+        const JOIN: u32 = 100_000;
+        for unordered in [false, true] {
+            let cfg = DecoderConfig::builder(8)
+                .join_late(true)
+                .unordered(unordered)
+                .build()
+                .unwrap();
+            let mut dec = Decoder::new(cfg, LossAwareFeedbackPolicy::new(1000, 1000));
+            let coded = |dec: &mut Decoder<_>, ids: core::ops::Range<u32>, data: u8| {
+                let ev = EncodingVector::vandermonde(Field::Gf2_8, 1, ids.collect());
+                let raw = CodedPacket::serialise(1, &ev, &[data; 8], &[], None);
+                dec.handle_coded(&CodedPacket::parse(&raw).unwrap())
+                    .unwrap()
+            };
+            // The symbols that events deliver, and the feedback among them.
+            let source = |dec: &mut Decoder<_>, id: u32| {
+                let raw = SourcePacket::serialise(id, &[0; 8], &[], None);
+                let events = dec
+                    .handle_source(&SourcePacket::parse(&raw).unwrap())
+                    .unwrap();
+                let (mut ids, mut reports) = (Vec::new(), Vec::new());
+                for ev in events {
+                    match ev {
+                        DecoderEvent::SourceReady { id, .. } => ids.push(id),
+                        DecoderEvent::SendFeedback(raw) => {
+                            reports.push(FeedbackPacket::parse(&raw).unwrap());
+                        }
+                        DecoderEvent::UnrecoverableGap { .. } => panic!("nothing is lost"),
+                    }
+                }
+                (ids, reports)
+            };
+
+            // Not even a report, which would ask for everything.
+            assert!(coded(&mut dec, JOIN - 5..JOIN, 0).is_empty());
+            assert!(!dec.has_started());
+
+            let (ids, reports) = source(&mut dec, JOIN);
+            assert!(dec.has_started());
+            assert_eq!(ids, [JOIN]);
+            assert_eq!(reports.len(), 1, "the sender has to know at once");
+            assert_eq!(reports[0].first_src_id, JOIN + 1);
+            assert_eq!(reports[0].nb_missing_src, 0);
+            assert_eq!(FeedbackPacket::decode_plr(reports[0].plr_raw), 0.0);
+
+            // It was overtaken by the first one.
+            let (ids, reports) = source(&mut dec, JOIN - 1);
+            assert!(ids.is_empty() && reports.is_empty());
+
+            // What is lost from now on counts, and only that.
+            let (ids, reports) = source(&mut dec, JOIN + 2);
+            assert_eq!(ids, if unordered { vec![JOIN + 2] } else { vec![] });
+            assert_eq!(reports[0].first_src_id, JOIN + 1);
+            assert_eq!(reports[0].nb_missing_src, 1);
+            let recovered = coded(&mut dec, JOIN - 1..JOIN + 3, 0);
+            let ids: Vec<_> = recovered
+                .iter()
+                .filter_map(|ev| match ev {
+                    DecoderEvent::SourceReady { id, .. } => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            let expected = [JOIN + 1, JOIN + 2];
+            assert_eq!(ids, expected[..if unordered { 1 } else { 2 }]);
+            assert_eq!(dec.next_delivery_id(), JOIN + 3);
+
+            let stats = dec.stats();
+            assert_eq!((stats.received, stats.recovered, stats.lost), (2, 1, 0));
         }
     }
 }

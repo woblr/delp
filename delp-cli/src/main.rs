@@ -222,6 +222,9 @@ enum Command {
         /// first).
         #[arg(long, value_name = "LOSS", requires = "receivers")]
         others_loss: Option<f64>,
+        /// Let all receivers but the first join only when this many symbols were sent.
+        #[arg(long, value_name = "SYMBOLS", requires = "receivers")]
+        join_after: Option<u32>,
         /// Let receivers wait before they send feedback, for a random time of up to
         /// this many milliseconds while symbols are missing.
         #[arg(long, value_name = "MS")]
@@ -494,6 +497,7 @@ async fn main() -> anyhow::Result<()> {
             second_delay_ms,
             receivers,
             others_loss,
+            join_after,
             feedback_wait_ms,
             interval_ms,
             delay_ms,
@@ -541,6 +545,7 @@ async fn main() -> anyhow::Result<()> {
                 }),
                 receivers,
                 others_loss,
+                join_after,
                 feedback_wait_us: feedback_wait_ms.map(us),
                 interval_us: us(interval_ms),
                 delay_us: us(delay_ms),
