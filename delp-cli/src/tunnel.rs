@@ -43,8 +43,8 @@ use delp::policy::defaults::{HybridFecRate, LossAwareFeedbackPolicy};
 use delp::policy::{AnyAckPolicy, NoCongestionControl};
 use delp::transport::session::SessionBuilder;
 use delp::transport::{
-    Contact, DelpSession, FecReceiver, FecSender, Monitor, SecondLink, SessionStats,
-    TransportError, TransportResult,
+    Contact, DelpSession, FecReceiver, FecSender, LinkStats, LinkTraffic, Monitor, SecondLink,
+    SessionStats, TransportError, TransportResult,
 };
 
 type Session =
@@ -306,7 +306,7 @@ async fn connect(cfg: &Config, listen: SocketAddr, paths: Paths<'_>) -> anyhow::
                 let contact = session.sender().contact();
                 let link = session.second_link();
                 tokio::select! {
-                    error = carry(session, &mut local, &mut outgoing, cfg) => error,
+                    error = carry(session, &mut local, &mut outgoing, cfg, over_second) => error,
                     never = keep_second_link(link, paths, over_second) => match never {},
                     session = replace(contact, cfg, paths) => {
                         eprintln!("no answer from the old session, beginning a new one");
@@ -497,7 +497,7 @@ async fn serve(cfg: Config, bind: SocketAddr, forward: SocketAddr) -> anyhow::Re
                 session.sender().contact(),
                 tx,
             ));
-            let error = carry(session, &mut local, &mut outgoing, &cfg).await;
+            let error = carry(session, &mut local, &mut outgoing, &cfg, false).await;
             eprintln!("not connected to {remote} any more: {error}");
         });
     }
@@ -534,12 +534,14 @@ fn any_addr(to: SocketAddr) -> SocketAddr {
     }
 }
 
-/// Run a session until it fails.  Returns why.
+/// Run a session until it fails.  Returns why.  `over_second` if this end has begun it
+/// over what the user calls the second link.
 async fn carry(
     session: Session,
     local: &mut Local,
     outgoing: &mut mpsc::Receiver<Item>,
     cfg: &Config,
+    over_second: bool,
 ) -> TransportError {
     let silence = cfg.silence;
     let batch = if cfg.sharing { BATCH } else { 1 };
@@ -548,6 +550,7 @@ async fn carry(
         session.monitor(),
         session.sender().remote(),
         cfg.stats_every,
+        over_second,
     );
     let (mut tx, rx) = session.spread(cfg.spread).split();
     let mut rx = rx
@@ -567,15 +570,19 @@ async fn carry(
 enum Never {}
 
 /// Print what the session with `remote` does, `every` so often.
-async fn report(monitor: Monitor, remote: SocketAddr, every: Duration) -> Never {
+async fn report(monitor: Monitor, remote: SocketAddr, every: Duration, over_second: bool) -> Never {
     if every.is_zero() {
         return pending().await;
     }
-    let mut before = monitor.stats();
+    let stats = || as_named(monitor.stats(), over_second);
+    let mut before = stats();
     loop {
         sleep(every).await;
-        let now = monitor.stats();
+        let now = stats();
         println!("{remote}  {}", summary(&before, &now, every));
+        for line in links(&before, &now, every) {
+            println!("{remote}  {line}");
+        }
         before = now;
     }
 }
@@ -608,6 +615,43 @@ fn summary(before: &SessionStats, now: &SessionStats, period: Duration) -> Strin
         }
     }
     line + &format!(", {lost} lost")
+}
+
+/// With the links in the order in which the user has given them.
+fn as_named(mut stats: SessionStats, over_second: bool) -> SessionStats {
+    if over_second {
+        stats.links.swap(0, 1);
+    }
+    stats
+}
+
+/// The same for each of two links, or nothing if there is only one.
+fn links(before: &SessionStats, now: &SessionStats, period: Duration) -> Vec<String> {
+    let unused = |link: &LinkStats| link.sent.datagrams + link.received.datagrams == 0;
+    if now.links.iter().any(unused) {
+        return Vec::new();
+    }
+    let traffic = |before: &LinkTraffic, now: &LinkTraffic| {
+        let packets = now.datagrams - before.datagrams;
+        let kbps = (now.bytes - before.bytes) as f64 * 8.0 / 1000.0 / period.as_secs_f64();
+        let loss = now.loss_since(before);
+        let loss = loss.map_or("?".into(), |loss| format!("{:.1} %", loss * 100.0));
+        format!("{packets} packets, {kbps:.0} kbit/s, {loss} lost")
+    };
+    let line = |(name, (before, now)): (&str, (&LinkStats, &LinkStats))| {
+        let mut line = format!("{name} link: sent {}", traffic(&before.sent, &now.sent));
+        // Only the end that has added the second link measures it.
+        if let Some(rtt) = now.rtt {
+            line += &format!(", round trip {:.0} ms", rtt.as_secs_f64() * 1000.0);
+        }
+        line + " | received " + &traffic(&before.received, &now.received)
+    };
+    let both = before.links.iter().zip(&now.links);
+    ["first", "second"]
+        .into_iter()
+        .zip(both)
+        .map(line)
+        .collect()
 }
 
 async fn send(
@@ -1047,6 +1091,35 @@ mod tests {
             "sent 400 + 50 repair, 200 kbit/s, link loses 3.1 %, round trip 51 ms | \
              received 390 + 10 recovered after 30 ms, 1 lost"
         );
+    }
+
+    #[test]
+    fn each_of_two_links_has_a_line() {
+        let before = SessionStats::default();
+        let mut now = before;
+        now.links[0].sent.datagrams = 100;
+        assert!(links(&before, &now, Duration::from_secs(1)).is_empty());
+        now.links[0].sent.bytes = 50_000;
+        now.links[0].sent.compared = 80;
+        now.links[0].sent.arrived = 72;
+        now.links[0].rtt = Some(Duration::from_millis(51));
+        now.links[1].received.datagrams = 7;
+        now.links[1].received.bytes = 1000;
+        now.links[1].received.compared = 7;
+        now.links[1].received.arrived = 7;
+        assert_eq!(
+            links(&before, &now, Duration::from_secs(4)),
+            [
+                "first link: sent 100 packets, 100 kbit/s, 10.0 % lost, round trip 51 ms | \
+                 received 0 packets, 0 kbit/s, ? lost",
+                "second link: sent 0 packets, 0 kbit/s, ? lost | \
+                 received 7 packets, 2 kbit/s, 0.0 % lost",
+            ]
+        );
+        // The session was begun over the second one, which is its first then.
+        let swapped = links(&before, &as_named(now, true), Duration::from_secs(4));
+        assert!(swapped[0].starts_with("first link: sent 0 packets"));
+        assert!(swapped[1].starts_with("second link: sent 100 packets"));
     }
 
     #[tokio::test(start_paused = true)]

@@ -37,6 +37,18 @@ pub(super) struct Route {
     /// `None` for the socket that the session began with.
     pub(super) socket: Option<Arc<UdpSocket>>,
     pub(super) addr: SocketAddr,
+    /// Whether this is the second link.
+    pub(super) second: bool,
+}
+
+/// What a genuine datagram tells about the link it came over.
+#[cfg(feature = "secure")]
+#[derive(Debug, PartialEq)]
+pub(super) struct Arrival {
+    /// Whether that is the second link.
+    pub(super) second: bool,
+    /// How long the answer took if it is one to a sign of life.
+    pub(super) rtt: Option<Duration>,
 }
 
 /// The signs of life that this end has sent over a link.  Something may still come
@@ -70,14 +82,14 @@ impl Signs {
         self.number
     }
 
-    fn on_answer(&mut self, number: u8) {
-        let Some(i) = self.open.iter().position(|&(n, _)| n == number) else {
-            return;
-        };
+    /// Returns how long it took, unless it or a later one was answered before.
+    fn on_answer(&mut self, number: u8) -> Option<Duration> {
+        let i = self.open.iter().position(|&(n, _)| n == number)?;
         let rtt = self.open[i].1.elapsed();
         self.open.drain(..=i);
         // Forgets slowly how long they may take.
         self.rtt = Some(self.rtt.map_or(rtt, |before| rtt.max(before * 7 / 8)));
+        Some(rtt)
     }
 
     /// How many should have been answered by now.
@@ -147,10 +159,11 @@ impl Way {
         silence < BEHIND || silence < SILENCE && self.missed < MISSED
     }
 
-    fn route(&self) -> Route {
+    fn route(&self, second: bool) -> Route {
         Route {
             socket: self.socket.clone(),
             addr: self.addr,
+            second,
         }
     }
 }
@@ -206,14 +219,18 @@ impl Routes {
         second_socket: bool,
         link: Option<LinkPacket>,
         both: bool,
-    ) {
+    ) -> Arrival {
         let own = self.has_second_socket();
         let told = link.map(|link| link.second);
         if !own && told == Some(true) {
             self.second.get_or_insert_with(|| Way::new(src, None));
         }
         let Some(second) = &mut self.second else {
-            return self.first.on_genuine(counter, src);
+            self.first.on_genuine(counter, src);
+            return Arrival {
+                second: false,
+                rtt: None,
+            };
         };
         let over_second = if own {
             second_socket
@@ -228,11 +245,16 @@ impl Routes {
         };
         way.on_genuine(counter, src);
         other.missed += u32::from(both);
+        let mut rtt = None;
         match link {
-            Some(link) if link.answer => way.signs.on_answer(link.number),
+            Some(link) if link.answer => rtt = way.signs.on_answer(link.number),
             // They may overtake each other.
             Some(link) if way.as_of == Some(counter) => way.refused = link.deaf,
             _ => {}
+        }
+        Arrival {
+            second: over_second,
+            rtt,
         }
     }
 
@@ -260,18 +282,18 @@ impl Routes {
     /// Where a packet goes that should take these links, and where its copy does.
     pub(super) fn get(&self, via: Via) -> (Route, Option<Route>) {
         let Some(second) = &self.second else {
-            return (self.first.route(), None);
+            return (self.first.route(false), None);
         };
         match (self.first.is_alive(), second.is_alive()) {
             (true, true) => match via {
-                Via::First => (self.first.route(), None),
-                Via::Second => (second.route(), None),
-                Via::Both => (self.first.route(), Some(second.route())),
+                Via::First => (self.first.route(false), None),
+                Via::Second => (second.route(true), None),
+                Via::Both => (self.first.route(false), Some(second.route(true))),
             },
-            (false, true) => (second.route(), None),
-            (true, false) => (self.first.route(), None),
+            (false, true) => (second.route(true), None),
+            (true, false) => (self.first.route(false), None),
             // Either may be the first to work again.
-            (false, false) => (self.first.route(), Some(second.route())),
+            (false, false) => (self.first.route(false), Some(second.route(true))),
         }
     }
 
@@ -298,8 +320,9 @@ impl Routes {
                 answer: false,
                 deaf: false,
                 number: 0,
+                counts: None,
             };
-            (way.route(), packet)
+            (way.route(second), packet)
         }))
     }
 
@@ -321,8 +344,9 @@ impl Routes {
                     answer: false,
                     deaf: !way.is_alive(),
                     number: way.signs.next(),
+                    counts: None,
                 };
-                (way.route(), packet)
+                (way.route(second), packet)
             }),
         )
     }
@@ -343,6 +367,7 @@ mod tests {
             answer: false,
             deaf: false,
             number: 1,
+            counts: None,
         })
     }
 
@@ -502,6 +527,7 @@ mod tests {
                     answer: true,
                     deaf: false,
                     number: 0,
+                    counts: None,
                 };
                 let counter = 2 * counter + u64::from(second);
                 routes.on_genuine(counter, addr(1), second, Some(answer), false);

@@ -3,6 +3,7 @@
 mod common;
 
 use std::io::{BufRead, BufReader};
+use std::net::SocketAddr;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -58,4 +59,70 @@ fn shows_that_losses_are_repaired() {
         }
     }
     panic!("the tunnel has ended");
+}
+
+/// Of two links, only the first one loses something, and each end says so.
+#[test]
+fn shows_which_of_two_links_loses_packets() {
+    let key = keygen("tunnel_link_stats.key");
+    let (near, far) = (free_addr(), free_addr());
+    let (first, second) = (lossy_link(far, 30), lossy_link(far, 0));
+    let start = |end: &str, addrs: &[(&str, SocketAddr)]| {
+        let mut command = Command::new(BIN);
+        command.args(["tunnel", end, "--stats-secs", "1", "--key-file", &key]);
+        // Both links get enough packets to tell.
+        command.arg("--duplicate");
+        for (flag, addr) in addrs {
+            command.arg(flag).arg(addr.to_string());
+        }
+        let mut child = spawn(command.stdout(Stdio::piped()));
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        (Tunnel::from(child), lines)
+    };
+    let (_serve, served) = start("serve", &[("--bind", far), ("--forward", service())]);
+    let links = [
+        ("--listen", near),
+        ("--peer", first),
+        ("--second-peer", second),
+    ];
+    let (_connect, connected) = start("connect", &links);
+
+    let socket = program(near);
+    ask(&socket, b"hello", LIMIT).expect("no answer");
+    std::thread::spawn(move || loop {
+        let _ = socket.send(&[1; 100]);
+        std::thread::sleep(Duration::from_millis(5));
+    });
+    // Both are read to the end of the test, as the processes fail if they cannot print.
+    let mut ends = [(connected, true), (served, false)];
+    for (lines, connects) in &mut ends {
+        let start = Instant::now();
+        let mut good = [false; 2];
+        for line in lines.by_ref().map(Result::unwrap) {
+            assert!(start.elapsed() < LIMIT, "nothing about the links");
+            let Some((name, rest)) = line.split_once(" link: ") else {
+                continue;
+            };
+            let i = usize::from(name.ends_with("second"));
+            let measured = rest.contains("round trip");
+            assert!(*connects || !measured, "{line}");
+            // The percentage in front of "% lost", unless nothing is known yet.
+            let losses: Vec<f64> = rest
+                .split(" % lost")
+                .filter_map(|part| part.rsplit(' ').next()?.parse().ok())
+                .collect();
+            let all_in = |range: std::ops::Range<f64>| {
+                losses.len() == 2 && losses.iter().all(|loss| range.contains(loss))
+            };
+            for (kind, range) in [15.0..45.0, 0.0..5.0].into_iter().enumerate() {
+                // The serving end may call the other one the first, if the session began
+                // over that.
+                good[kind] |= all_in(range) && (!*connects || kind == i && measured);
+            }
+            if good == [true; 2] {
+                break;
+            }
+        }
+        assert_eq!(good, [true; 2]);
+    }
 }

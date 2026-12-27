@@ -11,7 +11,7 @@ pub use common::{CciLength, CommonHeader, PacketType};
 pub use ev::EncodingVector;
 pub use feedback::FeedbackPacket;
 pub use hello::HelloPacket;
-pub use link::LinkPacket;
+pub use link::{LinkCounts, LinkPacket};
 pub use source::SourcePacket;
 
 use crate::error::{DelpError, Result};

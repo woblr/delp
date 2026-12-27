@@ -103,4 +103,15 @@ async fn both_halves_report_to_one_monitor() {
     assert!(received.recovery_time > Duration::ZERO);
     assert!((1..=sent.sent.coded_packets).contains(&received.coded_packets));
     assert_eq!(got.sent.symbols, 0);
+
+    // The only link takes everything, and nobody compares counts.
+    let link = sent.links[0];
+    assert_eq!(
+        link.sent.datagrams,
+        sent.sent.symbols + sent.sent.coded_packets
+    );
+    assert_eq!(link.sent.bytes, sent.sent.bytes);
+    assert!(link.received.datagrams > 0);
+    assert_eq!(link.sent.loss_since(&Default::default()), None);
+    assert_eq!(sent.links[1], Default::default());
 }

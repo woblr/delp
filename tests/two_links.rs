@@ -14,7 +14,7 @@ use delp::links::Spread;
 use delp::policy::defaults::{HybridFecRate, LossAwareFeedbackPolicy};
 use delp::policy::{AnyAckPolicy, NoCongestionControl};
 use delp::transport::session::SessionBuilder;
-use delp::transport::{DelpSession, TransportError};
+use delp::transport::{DelpSession, LinkStats, TransportError};
 use tokio::net::UdpSocket;
 use tokio::time::{interval, sleep, timeout, Instant};
 
@@ -42,6 +42,8 @@ struct Relay {
     /// From the end that connects, and to it.
     up: [Arc<AtomicBool>; 2],
     carried: Arc<AtomicU64>,
+    /// Loses one in this many of those from the end that connects, or none if 0.
+    loses_one_in: Arc<AtomicU64>,
 }
 
 impl Relay {
@@ -52,14 +54,17 @@ impl Relay {
             inside: inside.local_addr().unwrap(),
             up: [(); 2].map(|()| Arc::new(AtomicBool::new(true))),
             carried: Arc::default(),
+            loses_one_in: Arc::default(),
         };
         let client = Arc::new(Mutex::new(dest));
         for (from, to, there) in [(&inside, &outside, true), (&outside, &inside, false)] {
             let (from, to, client) = (Arc::clone(from), Arc::clone(to), Arc::clone(&client));
             let up = Arc::clone(&relay.up[usize::from(!there)]);
             let carried = Arc::clone(&relay.carried);
+            let loses = Arc::clone(&relay.loses_one_in);
             tokio::spawn(async move {
                 let mut buf = [0; 4096];
+                let mut count = 0;
                 loop {
                     let Ok((n, src)) = from.recv_from(&mut buf).await else {
                         continue;
@@ -68,6 +73,11 @@ impl Relay {
                         *client.lock().unwrap() = src;
                     }
                     if !up.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    count += 1;
+                    let loses = loses.load(Ordering::Relaxed);
+                    if there && loses > 0 && count % loses == 0 {
                         continue;
                     }
                     carried.fetch_add(1, Ordering::Relaxed);
@@ -265,6 +275,59 @@ async fn balance_takes_both_links_and_goes_on_when_either_fails() {
     for (relay, before) in relays.iter().zip(before) {
         let carried = relay.carried.load(Ordering::Relaxed) - before;
         assert!(carried > times.len() as u64 / 4, "{carried}");
+    }
+}
+
+/// Both ends know what each link loses in each direction, also after an outage, of
+/// which they cannot know anything while it lasts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn both_ends_count_what_each_link_loses() {
+    let (client, served, relays) = pair(true).await;
+    let client = client.spread(Spread::Duplicate);
+    let monitors = [client.monitor(), served.monitor()];
+    let stats = || monitors.each_ref().map(|monitor| monitor.stats().links);
+    let before = stats();
+    relays[0].loses_one_in.store(4, Ordering::Relaxed);
+    let during = Mutex::new(None);
+    let events = async {
+        sleep(Duration::from_millis(1500)).await;
+        relays[1].set_up(false);
+        // What was on its way has arrived.
+        sleep(Duration::from_millis(200)).await;
+        let start = stats();
+        sleep(Duration::from_millis(1000)).await;
+        *during.lock().unwrap() = Some((start, stats()));
+        relays[1].set_up(true);
+        // Until signs of life have taken both ways again.
+        sleep(Duration::from_millis(1500)).await;
+    };
+    stream(client, served, Duration::from_millis(3000), events).await;
+    let (start, end) = during.into_inner().unwrap().unwrap();
+    let after = stats();
+
+    for end in 0..2 {
+        // From the end that connects to the other one, and back.
+        let ways = |links: &[LinkStats; 2], i: usize| match end {
+            0 => [links[i].sent, links[i].received],
+            _ => [links[i].received, links[i].sent],
+        };
+        let loss = |i| {
+            let (now, then) = (ways(&after[end], i), ways(&before[end], i));
+            [0, 1].map(|way| now[way].loss_since(&then[way]).unwrap())
+        };
+        let ([there, back], [there_2, _]) = (loss(0), loss(1));
+        println!("end {end}: {there:.3} there, {back:.3} back, {there_2:.3} over the second");
+        assert!((0.2..0.3).contains(&there), "{there}");
+        assert!(back < 0.05, "{back}");
+        assert!((0.01..0.6).contains(&there_2), "{there_2}");
+        // Only the end that added the link asks for answers.
+        let rtt = after[end].map(|link| link.rtt);
+        assert!(rtt.iter().all(|rtt| rtt.is_some() == (end == 0)), "{rtt:?}");
+        assert!(rtt.iter().flatten().all(|&rtt| rtt >= 2 * DELAY));
+    }
+    for (start, end) in start.iter().zip(&end) {
+        assert_eq!(end[1].sent.loss_since(&start[1].sent), None);
+        assert_eq!(end[1].received.loss_since(&start[1].received), None);
     }
 }
 

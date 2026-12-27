@@ -115,7 +115,7 @@ fn show_life(channel: &Channel) {
         return;
     };
     for (route, packet) in &signs {
-        channel.send_copy(&packet.serialise(), route);
+        channel.send_link(*packet, route);
     }
 }
 
