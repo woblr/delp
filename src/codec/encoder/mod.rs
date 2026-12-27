@@ -77,6 +77,8 @@ where
     /// Highest source ID covered by the latest feedback packet.
     receiver_high_id: SourceSymbolId,
     ack_state: ReceiverAckState,
+    /// See [`Self::expect_receivers`].  0 once that many have been heard from.
+    expected: usize,
     window_policy: W,
     cc: C,
     fec: F,
@@ -108,6 +110,7 @@ where
             loss_rate: 0.0,
             receiver_high_id: 0,
             ack_state: ReceiverAckState::default(),
+            expected: 0,
             window_policy,
             cc,
             fec,
@@ -437,7 +440,8 @@ where
 
         // Lists with many gaps would make the packet much longer than the symbols.
         // Gaps come from acknowledgements, so there was feedback if there are any.
-        if self.ack_state.all_know_compact_ids() {
+        // Receivers that have not been heard from may not know the short form.
+        if self.expected == 0 && self.ack_state.all_know_compact_ids() {
             ev = ev.with_compact_ids();
         }
 
@@ -500,6 +504,32 @@ where
         self.cc.on_feedback(state, loss, nb_miss, nb_unused);
     }
 
+    /// Keep all symbols in the window until feedback has come from `count`
+    /// different receivers (default: 0, for not waiting).
+    ///
+    /// The encoder only knows of a receiver once it has heard from it.  Without
+    /// this, symbols at the beginning are dropped as soon as all receivers known by
+    /// then have them, and one that missed them because it was a little later, or
+    /// lost the first packets, never gets them.
+    ///
+    /// Call this before the first symbol.  With [`BackpressureMode::EvictOldest`]
+    /// the window still moves on when it is full.  With [`BackpressureMode::Reject`]
+    /// it stays full until enough receivers have reported; if some will not come
+    /// after all, call this again with a lower number.  Receivers that leave or join
+    /// later are not waited for again.
+    pub fn expect_receivers(&mut self, count: usize) {
+        self.expected = count;
+        self.remove_acknowledged();
+    }
+
+    /// Symbols in the window that this receiver has not acknowledged.
+    pub fn unacknowledged_by(&self, receiver_id: ReceiverId) -> usize {
+        let symbols = self.window.symbols().iter();
+        symbols
+            .filter(|s| !self.ack_state.is_acked(receiver_id, s.id))
+            .count()
+    }
+
     /// Take a receiver out of account that has left: symbols no longer wait for its
     /// acknowledgement, and repair and redundancy no longer allow for its losses.
     ///
@@ -536,6 +566,10 @@ where
     }
 
     fn remove_acknowledged(&mut self) {
+        if self.ack_state.num_receivers() < self.expected {
+            return;
+        }
+        self.expected = 0;
         let ids = self.window.id_slice();
         let to_rm = self.window_policy.symbols_to_remove(&self.ack_state, &ids);
         if !to_rm.is_empty() {
