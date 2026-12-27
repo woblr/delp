@@ -8,7 +8,10 @@ use crate::error::{DelpError, Result};
 ///
 /// ```text
 /// [CommonHeader][flags: u8][number: u8][reserved: 2 bytes]
+/// [sent: u64][seen: u64][arrived: u64]
 /// ```
+///
+/// Earlier versions neither send the second line nor read it.
 ///
 /// Only used in sessions with a key, encrypted like everything else, and if the
 /// other end has said in its [`HelloPacket`](super::HelloPacket) that it knows them.
@@ -27,12 +30,30 @@ pub struct LinkPacket {
     /// end that has not added the second link: after a loss it sends one over each
     /// link, which makes the other end send its own at once.
     pub number: u8,
+    /// `None` from earlier versions.
+    pub counts: Option<LinkCounts>,
+}
+
+/// What the end that sends a [`LinkPacket`] has counted on this link since the session
+/// began.  Together with its own counts, the other end can tell how much gets lost in
+/// each direction, whatever happens to single packets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkCounts {
+    /// Datagrams it has sent, including this one.
+    pub sent: u64,
+    /// The highest `sent` that has reached it from the other end.
+    pub seen: u64,
+    /// Datagrams that had arrived when that one did, including it.
+    pub arrived: u64,
 }
 
 impl LinkPacket {
     /// Value of the packet type in the common header.
     pub const PACKET_TYPE: u8 = 0x04;
+    /// Without the counts.
     pub const SIZE: usize = 8;
+    /// With them.
+    pub const FULL_SIZE: usize = Self::SIZE + 3 * 8;
 
     /// Whether the datagram claims to be such a packet.
     pub fn matches(raw: &[u8]) -> bool {
@@ -51,20 +72,42 @@ impl LinkPacket {
                 available: buf.len(),
             });
         };
+        let counts = buf.get(Self::SIZE..Self::FULL_SIZE).map(|raw| {
+            let mut words = raw
+                .chunks_exact(8)
+                .map(|word| word.iter().fold(0, |n, &byte| n << 8 | u64::from(byte)));
+            let mut next = || words.next().unwrap_or_default();
+            LinkCounts {
+                sent: next(),
+                seen: next(),
+                arrived: next(),
+            }
+        });
         Ok(Self {
             second: flags & 1 != 0,
             answer: flags & 2 != 0,
             deaf: flags & 4 != 0,
             number,
+            counts,
         })
     }
 
     pub fn serialise(&self) -> Vec<u8> {
         let flags = u8::from(self.second) + 2 * u8::from(self.answer) + 4 * u8::from(self.deaf);
-        let mut out = Vec::with_capacity(Self::SIZE);
+        let size = if self.counts.is_some() {
+            Self::FULL_SIZE
+        } else {
+            Self::SIZE
+        };
+        let mut out = Vec::with_capacity(size);
         out.push(CommonHeader::VERSION << 4);
-        out.extend_from_slice(&[0, (Self::SIZE / 4) as u8, Self::PACKET_TYPE]);
+        out.extend_from_slice(&[0, (size / 4) as u8, Self::PACKET_TYPE]);
         out.extend_from_slice(&[flags, self.number, 0, 0]);
+        if let Some(counts) = &self.counts {
+            for n in [counts.sent, counts.seen, counts.arrived] {
+                out.extend_from_slice(&n.to_be_bytes());
+            }
+        }
         out
     }
 }
@@ -82,6 +125,7 @@ mod tests {
                 answer: flags & 2 != 0,
                 deaf: flags & 4 != 0,
                 number: 31 * flags,
+                counts: None,
             };
             let mut raw = packet.serialise();
             assert!(LinkPacket::matches(&raw));
@@ -93,5 +137,32 @@ mod tests {
                 assert!(LinkPacket::parse(&raw[..n]).is_err());
             }
         }
+    }
+
+    #[test]
+    fn counts_are_appended_to_what_earlier_versions_read() {
+        let packet = LinkPacket {
+            second: true,
+            answer: false,
+            deaf: true,
+            number: 7,
+            counts: Some(LinkCounts {
+                sent: 0x0102_0304_0506_0708,
+                seen: u64::MAX,
+                arrived: 3,
+            }),
+        };
+        let mut raw = packet.serialise();
+        assert_eq!(raw.len(), 32);
+        assert_eq!(raw[8..16], [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(LinkPacket::parse(&raw).unwrap(), packet);
+        let without = LinkPacket {
+            counts: None,
+            ..packet
+        };
+        // Only the length in the common header differs.
+        assert_eq!(raw[3..8], without.serialise()[3..]);
+        raw.extend_from_slice(b"more");
+        assert_eq!(LinkPacket::parse(&raw).unwrap(), packet);
     }
 }

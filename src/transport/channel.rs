@@ -25,7 +25,7 @@ use super::monitor::Monitor;
 use super::outage::{is_unreachable, Outcomes};
 use super::routes::{Route, Routes};
 #[cfg(feature = "secure")]
-use super::secure::SessionKeys;
+use super::secure::{SessionKeys, OVERHEAD};
 
 #[derive(Clone)]
 pub(super) struct Channel {
@@ -154,7 +154,7 @@ impl Channel {
                 routes.questions()
             };
             for (route, packet) in questions.iter().flatten() {
-                self.send_copy(&packet.serialise(), route);
+                self.send_link(*packet, route);
             }
         }
     }
@@ -175,6 +175,7 @@ impl Channel {
         let (route, copy) = self.routes().get(via);
         let copied = copy.map_or(0, |copy| self.send_copy(raw, &copy));
         let sealed = self.seal(raw);
+        self.monitor.on_datagram(route.second, sealed.len());
         let result = self.socket_of(&route).send_to(&sealed, route.addr).await;
         Ok(copied + self.settle(result, sealed.len())?)
     }
@@ -184,6 +185,7 @@ impl Channel {
         let (route, copy) = self.routes().get(via);
         let copied = copy.map_or(0, |copy| self.send_copy(raw, &copy));
         let sealed = self.seal(raw);
+        self.monitor.on_datagram(route.second, sealed.len());
         let result = self.socket_of(&route).try_send_to(&sealed, route.addr);
         Ok(copied + self.settle(result, sealed.len())?)
     }
@@ -199,6 +201,8 @@ impl Channel {
         let sealed = self.seal(raw);
         let socket = self.socket_of(&route);
         let result = ready!(socket.poll_send_to(cx, &sealed, route.addr));
+        // Only now, as it may have taken several calls.
+        self.monitor.on_datagram(route.second, sealed.len());
         let copied = copy.map_or(0, |copy| self.send_copy(raw, &copy));
         Poll::Ready(Ok(copied + self.settle(result, sealed.len())?))
     }
@@ -211,11 +215,27 @@ impl Channel {
     pub(super) fn send_copy(&self, raw: &[u8], route: &Route) -> usize {
         // Sealed on its own, as repetitions are rejected.
         let sealed = self.seal(raw);
-        let result = self.socket_of(route).try_send_to(&sealed, route.addr);
+        self.monitor.on_datagram(route.second, sealed.len());
+        self.send_now(&sealed, route);
+        sealed.len()
+    }
+
+    /// Send a sign of life or an answer to one, with what this end has counted.
+    #[cfg(feature = "secure")]
+    pub(super) fn send_link(&self, packet: LinkPacket, route: &Route) {
+        let len = LinkPacket::FULL_SIZE + OVERHEAD;
+        let packet = LinkPacket {
+            counts: Some(self.monitor.on_datagram(route.second, len)),
+            ..packet
+        };
+        self.send_now(&self.seal(&packet.serialise()), route);
+    }
+
+    fn send_now(&self, sealed: &[u8], route: &Route) {
+        let result = self.socket_of(route).try_send_to(sealed, route.addr);
         if result.is_err() {
             self.outcomes.count_unsent();
         }
-        sealed.len()
     }
 
     fn settle(&self, result: io::Result<usize>, len: usize) -> io::Result<usize> {
@@ -240,6 +260,7 @@ impl Channel {
             let (packet, counter) = keys.open(raw)?;
             return self.on_genuine(packet, counter, src, None);
         }
+        self.monitor.on_arrival(false, raw.len());
         self.contact.on_heard(is_feedback(raw));
         Some(raw)
     }
@@ -301,22 +322,28 @@ impl Channel {
         };
         // An answer only goes back where it was asked for.
         let both = feedback || link.is_some_and(|link| !link.answer);
-        self.routes()
+        let arrival = self
+            .routes()
             .on_genuine(counter, src, second.is_some(), link, both);
+        let len = packet.len() + OVERHEAD;
+        self.monitor.on_arrival(arrival.second, len);
         let Some(link) = link else {
             return Some(packet);
         };
+        self.monitor
+            .on_link(arrival.second, link.counts, arrival.rtt);
         if !link.answer {
             let back = Route {
                 socket: second.cloned(),
                 addr: src,
+                second: arrival.second,
             };
             let answer = LinkPacket {
                 answer: true,
                 deaf: false,
                 ..link
             };
-            self.send_copy(&answer.serialise(), &back);
+            self.send_link(answer, &back);
             if self.routes().has_second_socket() {
                 // The other end only sends one if it has doubts.
                 self.doubt.notify_one();
