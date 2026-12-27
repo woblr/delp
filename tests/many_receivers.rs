@@ -110,18 +110,90 @@ fn removing_a_receiver_opens_a_full_window() {
     assert_eq!(coded(&encoder.submit_source(payload(0)).unwrap()), 0);
 }
 
+/// What the first receivers have is kept for those not heard from yet.
+#[test]
+fn symbols_wait_for_expected_receivers() {
+    let mut encoder = encoder(BackpressureMode::Reject);
+    encoder.expect_receivers(3);
+    for id in 0..10 {
+        encoder.submit_source(payload(id)).unwrap();
+        all_well(&mut encoder, 1, id + 1);
+    }
+    assert_eq!(encoder.window_size(), 10);
+    assert_eq!(encoder.unacknowledged_by(1), 0);
+    // It lost all but the last two.
+    encoder.handle_feedback(2, &FeedbackPacket::build(0, 8, 0, 0.5, &[8, 9]));
+    assert_eq!(encoder.window_size(), 10);
+    assert_eq!(encoder.unacknowledged_by(2), 8);
+    assert_eq!(encoder.unacknowledged_by(3), 10);
+
+    all_well(&mut encoder, 3, 9);
+    assert_eq!(encoder.window_size(), 9);
+    all_well(&mut encoder, 2, 10);
+    assert_eq!(encoder.window_size(), 1);
+
+    // One that leaves later is not waited for again.
+    assert!(encoder.remove_receiver(3));
+    assert_eq!(encoder.window_size(), 0);
+    encoder.submit_source(payload(10)).unwrap();
+    all_well(&mut encoder, 1, 11);
+    all_well(&mut encoder, 2, 11);
+    assert_eq!(encoder.window_size(), 0);
+}
+
+/// One that never comes can be given up on.
+#[test]
+fn fewer_receivers_can_be_expected_later() {
+    let mut encoder = encoder(BackpressureMode::Reject);
+    encoder.expect_receivers(2);
+    send(&mut encoder, 0, WINDOW as u32);
+    assert!(encoder.submit_source(payload(0)).is_err());
+    encoder.expect_receivers(1);
+    assert_eq!(encoder.window_size(), 0);
+}
+
+/// Receivers not heard from may be older versions that cannot read them.
+#[test]
+fn compact_lists_wait_for_expected_receivers() {
+    let mut encoder = encoder(BackpressureMode::Reject);
+    encoder.expect_receivers(2);
+    let mut is_compact = |from: Option<ReceiverId>| {
+        encoder.submit_source(payload(0)).unwrap();
+        if let Some(from) = from {
+            let mut packet = FeedbackPacket::build(0, 0, 0, 0.0, &[]);
+            packet.compact_ids = true;
+            encoder.handle_feedback(from, &packet);
+        }
+        // With gaps, as the short form is only used where it saves something.
+        let cover: Vec<u32> = (0..encoder.next_source_id()).step_by(3).collect();
+        let Some(EncoderOutput::Coded(raw)) = encoder.generate_coded_targeted(&cover).unwrap()
+        else {
+            panic!("no coded packet");
+        };
+        raw.len()
+    };
+    for _ in 0..60 {
+        is_compact(None);
+    }
+    let one = is_compact(Some(1));
+    let both = is_compact(Some(2));
+    assert!(both < one, "{one} and {both} bytes");
+}
+
 #[cfg(feature = "async")]
 mod transport {
+    use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
     use delp::codec::decoder::Decoder;
     use delp::config::DecoderConfig;
-    use delp::policy::defaults::LossAwareFeedbackPolicy;
+    use delp::policy::defaults::{ConstantFecRate, LossAwareFeedbackPolicy};
     use delp::transport::{FecReceiver, FecSender};
     use tokio::net::UdpSocket;
-    use tokio::time::{sleep, timeout};
+    use tokio::sync::mpsc;
+    use tokio::time::{sleep, sleep_until, timeout, Instant};
 
     use super::*;
 
@@ -129,22 +201,86 @@ mod transport {
         Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap())
     }
 
-    /// Stands in for a multicast group: what comes to the group's address goes to
-    /// each receiver, except for a different packet in five for each, and their
-    /// feedback comes from addresses of their own.
-    ///
+    /// Stands in for a multicast group: what comes to its address goes to each
+    /// receiver, unless that one loses it, and their feedback comes from addresses of
+    /// their own.
+    struct Group {
+        addr: SocketAddr,
+        /// The socket of each receiver, and where it sends feedback.
+        members: Vec<(Arc<UdpSocket>, SocketAddr)>,
+        /// Packets from the sender, and from all receivers.
+        data: Arc<AtomicUsize>,
+        feedback: Arc<AtomicUsize>,
+    }
+
+    /// Pass on what comes in to `to`, except for the packets that `lose` returns
+    /// `true` for, `delay` later.
+    fn relay(
+        from: Arc<UdpSocket>,
+        to: Vec<(Arc<UdpSocket>, SocketAddr)>,
+        delay: Duration,
+        count: Arc<AtomicUsize>,
+        mut lose: impl FnMut(usize, usize) -> bool + Send + 'static,
+    ) {
+        let (queue, mut due) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut buf = [0; 2048];
+            while let Ok((n, _)) = from.recv_from(&mut buf).await {
+                let index = count.fetch_add(1, Ordering::Relaxed);
+                let _ = queue.send((Instant::now() + delay, index, buf[..n].to_vec()));
+            }
+        });
+        tokio::spawn(async move {
+            while let Some((at, index, raw)) = due.recv().await {
+                sleep_until(at).await;
+                for (number, (socket, addr)) in to.iter().enumerate() {
+                    if !lose(number, index) {
+                        let _ = socket.send_to(&raw, addr).await;
+                    }
+                }
+            }
+        });
+    }
+
+    /// `lose` is called with the numbers of the receiver and of the packet.
+    async fn group(
+        sender: SocketAddr,
+        receivers: usize,
+        delay: Duration,
+        lose: impl FnMut(usize, usize) -> bool + Send + 'static,
+    ) -> Group {
+        let (data, feedback) = (Arc::default(), Arc::<AtomicUsize>::default());
+        let mut members = Vec::new();
+        let mut inboxes = Vec::new();
+        for _ in 0..receivers {
+            let (member, inbox) = (bind().await, bind().await);
+            inboxes.push((Arc::clone(&member), inbox.local_addr().unwrap()));
+            members.push((inbox, member.local_addr().unwrap()));
+            let back = vec![(Arc::clone(&member), sender)];
+            relay(member, back, delay, Arc::clone(&feedback), |_, _| false);
+        }
+        let socket = bind().await;
+        let addr = socket.local_addr().unwrap();
+        relay(socket, inboxes, delay, Arc::clone(&data), lose);
+        Group {
+            addr,
+            members,
+            data,
+            feedback,
+        }
+    }
+
     /// Returns the number of feedback packets sent before the sender was done.
     async fn repair_different_losses(gather: Option<Duration>) -> usize {
         const RECEIVERS: usize = 3;
         const SYMBOLS: u32 = 300;
-        let feedback = Arc::new(AtomicUsize::new(0));
 
-        let (socket, group) = (bind().await, bind().await);
-        let (to_sender, group_addr) = (socket.local_addr().unwrap(), group.local_addr().unwrap());
-        let mut members = Vec::new();
+        let socket = bind().await;
+        let lose = |receiver, packet| (packet + receiver) % 5 == 0;
+        let to_sender = socket.local_addr().unwrap();
+        let group = group(to_sender, RECEIVERS, Duration::ZERO, lose).await;
         let mut receivers = Vec::new();
-        for number in 0..RECEIVERS {
-            let (member, inbox) = (bind().await, bind().await);
+        for (number, (inbox, member)) in group.members.into_iter().enumerate() {
             let mut config = DecoderConfig::builder(SYM);
             let mut policy = LossAwareFeedbackPolicy::default();
             if let Some(wait) = gather {
@@ -152,16 +288,7 @@ mod transport {
                 policy = LossAwareFeedbackPolicy::new(32, 32);
             }
             let decoder = Decoder::new(config.build().unwrap(), policy);
-            members.push((Arc::clone(&member), inbox.local_addr().unwrap()));
-            let mut receiver = FecReceiver::new(decoder, inbox, member.local_addr().unwrap());
-            let feedback = Arc::clone(&feedback);
-            tokio::spawn(async move {
-                let mut buf = [0; 2048];
-                while let Ok((n, _)) = member.recv_from(&mut buf).await {
-                    feedback.fetch_add(1, Ordering::Relaxed);
-                    let _ = member.send_to(&buf[..n], to_sender).await;
-                }
-            });
+            let mut receiver = FecReceiver::new(decoder, inbox, member);
             receivers.push(tokio::spawn(async move {
                 for id in 0..SYMBOLS {
                     let (got, data) = receiver.recv_source().await.unwrap();
@@ -171,20 +298,8 @@ mod transport {
                 let _ = timeout(Duration::from_secs(1), receiver.recv_source()).await;
             }));
         }
-        tokio::spawn(async move {
-            let mut buf = [0; 2048];
-            let mut count = 0;
-            while let Ok((n, _)) = group.recv_from(&mut buf).await {
-                for (i, (member, inbox)) in members.iter().enumerate() {
-                    if (count + i) % 5 != 0 {
-                        let _ = member.send_to(&buf[..n], inbox).await;
-                    }
-                }
-                count += 1;
-            }
-        });
 
-        let mut sender = FecSender::new(encoder(BackpressureMode::Reject), socket, group_addr);
+        let mut sender = FecSender::new(encoder(BackpressureMode::Reject), socket, group.addr);
         for id in 0..SYMBOLS {
             while sender.encoder().window_size() == WINDOW {
                 sender.send_coded().await.unwrap();
@@ -195,7 +310,7 @@ mod transport {
             sender.recv_feedback().await.unwrap();
         }
         assert_eq!(sender.encoder().receiver_ids().count(), RECEIVERS);
-        let feedback = feedback.load(Ordering::Relaxed);
+        let feedback = group.feedback.load(Ordering::Relaxed);
         // Whoever is done stops answering, and must not hold up the others.
         for mut receiver in receivers {
             loop {
@@ -207,6 +322,161 @@ mod transport {
             }
         }
         feedback
+    }
+
+    /// Receivers that go on answering, and how many symbols each has got so far.
+    fn receive(members: Vec<(Arc<UdpSocket>, SocketAddr)>) -> Vec<Arc<AtomicUsize>> {
+        let start = |(inbox, member)| {
+            let config = DecoderConfig::builder(SYM).build().unwrap();
+            let decoder = Decoder::new(config, LossAwareFeedbackPolicy::default());
+            let mut receiver = FecReceiver::new(decoder, inbox, member);
+            let got = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&got);
+            tokio::spawn(async move {
+                while let Ok((id, data)) = receiver.recv_source().await {
+                    assert_eq!(data, payload(id));
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            got
+        };
+        members.into_iter().map(start).collect()
+    }
+
+    /// What the sender knows of the receivers when the stream begins.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Known {
+        Nothing,
+        /// See [`Encoder::expect_receivers`].
+        Number,
+        /// It has heard from all of them.
+        All,
+    }
+
+    #[derive(Debug)]
+    struct Flushed {
+        /// Receivers that did not get everything.
+        incomplete: usize,
+        /// Packets that `flush` took, and the time.
+        packets: usize,
+        time: Duration,
+    }
+
+    /// Repair the end of a stream that each receiver misses other symbols of.
+    async fn flush_different_losses(
+        receivers: usize,
+        loss: f64,
+        delay_ms: u64,
+        known: Known,
+        seed: u64,
+    ) -> Flushed {
+        const SYMBOLS: usize = 100;
+        let socket = bind().await;
+        let mut rng = seed;
+        let lose = move |_, packet| {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            // They have to get the first two to make themselves known.
+            let kept = known == Known::All && packet < 2;
+            !kept && ((rng >> 33) as f64) < loss * (1u64 << 31) as f64
+        };
+        let to_sender = socket.local_addr().unwrap();
+        let delay = Duration::from_millis(delay_ms);
+        let group = group(to_sender, receivers, delay, lose).await;
+        let got = receive(group.members);
+
+        // Leaves all repair to `flush`.
+        let config = EncoderConfig::builder(SYM).window_capacity(WINDOW);
+        let config = config.build().unwrap();
+        let rate = ConstantFecRate::disabled();
+        let mut encoder = Encoder::new(config, AllAckPolicy, NoCongestionControl, rate);
+        if known == Known::Number {
+            encoder.expect_receivers(receivers);
+        }
+        let mut sender = FecSender::new(encoder, socket, group.addr);
+        for id in 0..SYMBOLS as u32 {
+            sender.send_source(payload(id)).await.unwrap();
+            if id == 0 && known == Known::All {
+                sender.send_coded().await.unwrap();
+                while sender.encoder().receiver_ids().count() < receivers {
+                    sender.wait_feedback().await.unwrap();
+                }
+            }
+            sleep(Duration::from_millis(1)).await;
+            sender.recv_feedback().await.unwrap();
+        }
+        let sent = sender.bytes_sent();
+        let start = Instant::now();
+        assert!(sender.flush(Duration::from_secs(20)).await.unwrap());
+        let time = start.elapsed();
+        assert!(sender.bytes_sent() > sent);
+        sleep(Duration::from_millis(10)).await;
+        let complete = |got: &&Arc<AtomicUsize>| got.load(Ordering::Relaxed) == SYMBOLS;
+        Flushed {
+            incomplete: receivers - got.iter().filter(complete).count(),
+            packets: group.data.load(Ordering::Relaxed) - SYMBOLS,
+            time,
+        }
+    }
+
+    /// Runs at the same time for each seed.
+    async fn flush_with_seeds(receivers: usize, loss: f64, known: Known) -> Vec<Flushed> {
+        let runs = (1..=10)
+            .map(|seed| tokio::spawn(flush_different_losses(receivers, loss, 25, known, seed)));
+        let mut flushed = Vec::new();
+        for run in runs.collect::<Vec<_>>() {
+            flushed.push(run.await.unwrap());
+        }
+        flushed
+    }
+
+    /// One coded packet makes up for a different loss at each receiver, so that
+    /// `flush` needs hardly more of them than for one.
+    #[tokio::test]
+    async fn flush_sends_what_the_neediest_receiver_needs() {
+        let runs = flush_with_seeds(16, 0.02, Known::All).await;
+        assert!(runs.iter().all(|r| r.incomplete == 0), "{runs:?}");
+        let packets: usize = runs.iter().map(|r| r.packets).sum();
+        assert!(packets < 40 * runs.len(), "{runs:?}");
+    }
+
+    /// Each of them loses something before the sender has heard from all.
+    #[tokio::test]
+    async fn expected_receivers_get_the_beginning() {
+        let runs = flush_with_seeds(4, 0.1, Known::Number).await;
+        assert!(runs.iter().all(|r| r.incomplete == 0), "{runs:?}");
+    }
+
+    /// `cargo test --release --test many_receivers measure -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "a measurement"]
+    async fn measure_flush() {
+        const RUNS: u64 = 20;
+        let cases = [
+            (1, 0.1),
+            (2, 0.1),
+            (4, 0.1),
+            (4, 0.3),
+            (16, 0.02),
+            (16, 0.1),
+        ];
+        for known in [Known::All, Known::Nothing, Known::Number] {
+            for (receivers, loss) in cases {
+                let mut runs = Vec::new();
+                for seed in 1..=RUNS {
+                    runs.push(flush_different_losses(receivers, loss, 25, known, seed).await);
+                }
+                let packets = runs.iter().map(|r| r.packets).sum::<usize>() as f64 / RUNS as f64;
+                let incomplete = runs.iter().filter(|r| r.incomplete > 0).count();
+                let mut times: Vec<_> = runs.iter().map(|r| r.time.as_millis()).collect();
+                times.sort_unstable();
+                println!(
+                    "{known:?} known, {receivers} receivers, {loss} lost: {packets:.1} packets, \
+                     median {} ms, longest {} ms, {incomplete} of {RUNS} runs incomplete",
+                    times[times.len() / 2],
+                    times[times.len() - 1]
+                );
+            }
+        }
     }
 
     #[tokio::test]

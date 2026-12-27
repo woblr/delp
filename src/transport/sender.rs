@@ -18,7 +18,7 @@
 //! is lost like one that the link drops, and sending goes on.  Only if no packet was
 //! ever sent it is an error, as the address is probably wrong then.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::{poll_fn, Future};
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -89,8 +89,6 @@ struct Path {
     packets: PacedPath,
     /// When the latest coded packets were sent.
     coded_at: VecDeque<Duration>,
-    /// Equations the receiver holds for symbols it is missing.
-    unused: usize,
     bytes_sent: u64,
     /// That of the channel.
     contact: Contact,
@@ -104,7 +102,6 @@ impl Path {
             epoch: Instant::now(),
             packets: PacedPath::unpaced(Duration::ZERO),
             coded_at: VecDeque::new(),
-            unused: 0,
             bytes_sent: 0,
             contact: channel.contact.clone(),
             monitor: channel.monitor.clone(),
@@ -129,7 +126,6 @@ impl Path {
 
     /// `window` symbols are not acknowledged after this feedback.
     fn on_feedback(&mut self, fp: &FeedbackPacket, window: usize) {
-        self.unused = fp.nb_not_used_coded as usize;
         self.packets.on_feedback(fp, window, self.epoch.elapsed());
     }
 
@@ -144,10 +140,9 @@ impl Path {
         at.map(|at| self.epoch + at)
     }
 
-    /// Coded packets the receiver still needs, as of the feedback that has just
-    /// arrived, beyond those on their way.  `window` symbols are not
-    /// acknowledged.
-    fn needed(&mut self, window: usize, loss: f64) -> usize {
+    /// Coded packets that a receiver still needs, as of `report`, which has just
+    /// arrived, beyond those on their way.
+    fn needed(&mut self, report: &Report) -> usize {
         // What was sent since then cannot be reflected in the feedback.
         let Some(seen) = self
             .packets
@@ -161,8 +156,8 @@ impl Path {
         }
         let timed = self.packets.sent_at.iter();
         let sources = timed.filter(|&&(_, at, _)| at > seen).count();
-        let missing = window.saturating_sub(sources + self.unused);
-        HybridFecRate::repair_size(missing, loss).saturating_sub(self.coded_at.len())
+        let missing = report.missing.saturating_sub(sources + report.unused);
+        HybridFecRate::repair_size(missing, report.loss).saturating_sub(self.coded_at.len())
     }
 
     /// How long an answer takes to arrive.
@@ -178,11 +173,24 @@ const MIN_PAUSE: Duration = Duration::from_millis(1);
 /// Repair packets sent at most in response to one feedback packet.
 const MAX_REPAIR: usize = 64;
 
+/// What the feedback of one receiver says about the symbols in the window.
+struct Report {
+    from: ReceiverId,
+    /// Symbols that this receiver has not acknowledged.
+    missing: usize,
+    /// Equations that it holds for them.
+    unused: usize,
+    loss: f64,
+}
+
 /// Progress of a [`FecSender::flush`].
 struct Flush {
     give_up: Option<Instant>,
-    /// Coded packets to send as soon as congestion control permits.
-    owed: usize,
+    /// Coded packets to send as soon as congestion control permits, for each
+    /// receiver that needs any.  One packet counts for all of them.
+    owed: BTreeMap<ReceiverId, usize>,
+    /// Whether to send one that no receiver has asked for.
+    probe: bool,
     /// Encoded, but not accepted by the socket yet.
     packet: Option<Vec<u8>>,
     /// When to start sending at intervals if nothing seems to be missing.
@@ -200,7 +208,8 @@ impl Flush {
             // One too far away to represent will not be reached either.
             give_up: now.checked_add(limit),
             // Repairs a single loss at once, and asks for an answer.
-            owed: 1,
+            probe: true,
+            owed: BTreeMap::new(),
             packet: None,
             patient_until: now + path.answer_time(),
             // Fixed now, while symbols that arrive directly still time the
@@ -208,6 +217,27 @@ impl Flush {
             interval: PROBE_INTERVAL.max(path.packets.min_rtt.unwrap_or_default() / 4),
             last_heard: now,
             timer: Box::pin(sleep_until(now)),
+        }
+    }
+
+    /// The latest report of a receiver replaces what it needed before, but not what
+    /// others need.
+    fn on_report(&mut self, from: ReceiverId, needed: usize) {
+        self.last_heard = Instant::now();
+        self.probe = false;
+        self.owed.insert(from, needed.min(MAX_REPAIR));
+    }
+
+    /// Whether a coded packet is to be sent.
+    fn owes(&self) -> bool {
+        self.probe || self.owed.values().any(|&owed| owed > 0)
+    }
+
+    /// A coded packet is being sent, which helps all receivers.
+    fn on_coded(&mut self) {
+        self.probe = false;
+        for owed in self.owed.values_mut() {
+            *owed = owed.saturating_sub(1);
         }
     }
 }
@@ -535,6 +565,9 @@ where
     /// Sends one coded packet at once and others at intervals, as either they or
     /// the answers may get lost, plus as many as the receiver turns out to need.
     ///
+    /// With several receivers, they are as many as the one that lacks most needs,
+    /// and this waits for all that the encoder's window waits for.
+    ///
     /// Returns `true` once the encoder's window is empty.  The receiver also
     /// acknowledges symbols it has given up on, and symbols evicted by
     /// [`BackpressureMode::EvictOldest`] are no longer waited for.  Returns
@@ -556,12 +589,9 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<TransportResult<bool>> {
         loop {
-            while let Poll::Ready(res) = self.poll_feedback(cx) {
-                res?;
-                flush.last_heard = Instant::now();
-                let window = self.encoder.window_size();
-                let needed = self.path.needed(window, self.encoder.loss_rate());
-                flush.owed = needed.min(MAX_REPAIR);
+            while let Poll::Ready(res) = self.poll_report(cx) {
+                let report = res?;
+                flush.on_report(report.from, self.path.needed(&report));
             }
             if self.encoder.window_size() == 0 {
                 return Poll::Ready(Ok(true));
@@ -573,8 +603,8 @@ where
 
             let paced_until = self.path.paced_until();
             let permitted = paced_until.is_none() && self.encoder.can_send();
-            if flush.packet.is_none() && flush.owed > 0 && permitted {
-                flush.owed -= 1;
+            if flush.packet.is_none() && flush.owes() && permitted {
+                flush.on_coded();
                 if let Some(EncoderOutput::Coded(raw)) = self.encoder.generate_coded()? {
                     flush.packet = Some(raw);
                 }
@@ -589,7 +619,7 @@ where
                 }
             }
 
-            let wake = if flush.owed > 0 {
+            let wake = if flush.owes() {
                 paced_until.unwrap_or(now + CC_RETRY)
             } else {
                 let silence = now - flush.last_heard;
@@ -601,7 +631,7 @@ where
                     at = at.max(flush.patient_until);
                 }
                 if at <= now && flush.packet.is_none() {
-                    flush.owed = 1;
+                    flush.probe = true;
                     continue;
                 }
                 at.max(now + CC_RETRY)
@@ -623,11 +653,13 @@ where
     pub async fn recv_feedback(&mut self) -> TransportResult<usize> {
         let mut count = 0;
         while let Some((raw, src)) = demux::try_recv(&mut self.link)? {
-            count += usize::from(self.ingest(&raw, src));
+            count += usize::from(self.ingest(&raw, src).is_some());
         }
         loop {
             match self.channel.try_recv_from(&mut self.rx_buf) {
-                Ok((n, src)) => count += usize::from(self.ingest_from_socket(n, src)),
+                Ok((n, src)) => {
+                    count += usize::from(self.ingest_from_socket(n, src).is_some());
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(TransportError::Io(e)),
             }
@@ -650,7 +682,7 @@ where
                     self.ingest_from_socket(n, src)
                 }
             };
-            if processed {
+            if processed.is_some() {
                 return Ok(());
             }
         }
@@ -658,6 +690,10 @@ where
 
     /// Poll version of [`Self::wait_feedback`].
     fn poll_feedback(&mut self, cx: &mut Context<'_>) -> Poll<TransportResult<()>> {
+        self.poll_report(cx).map_ok(|_| ())
+    }
+
+    fn poll_report(&mut self, cx: &mut Context<'_>) -> Poll<TransportResult<Report>> {
         loop {
             let processed = if let Poll::Ready(res) = demux::poll_recv(&mut self.link, cx) {
                 let (raw, src) = res?;
@@ -668,17 +704,15 @@ where
                 let n = buf.filled().len();
                 self.ingest_from_socket(n, src)
             };
-            if processed {
-                return Poll::Ready(Ok(()));
+            if let Some(report) = processed {
+                return Poll::Ready(Ok(report));
             }
         }
     }
 
     /// Process the first `n` bytes of `rx_buf`.
-    fn ingest_from_socket(&mut self, n: usize, src: SocketAddr) -> bool {
-        let Some(raw) = self.channel.open(&mut self.rx_buf[..n], src) else {
-            return false;
-        };
+    fn ingest_from_socket(&mut self, n: usize, src: SocketAddr) -> Option<Report> {
+        let raw = self.channel.open(&mut self.rx_buf[..n], src)?;
         if demux::is_feedback(raw) {
             let from = receiver_at(src, &self.channel, self.receiver_id);
             let before = self.links.doubts();
@@ -696,11 +730,11 @@ where
             if let Some(link) = &self.link {
                 link.forward(raw, src);
             }
-            false
+            None
         }
     }
 
-    fn ingest(&mut self, raw: &[u8], src: SocketAddr) -> bool {
+    fn ingest(&mut self, raw: &[u8], src: SocketAddr) -> Option<Report> {
         let from = receiver_at(src, &self.channel, self.receiver_id);
         let before = self.links.doubts();
         let processed = ingest_feedback(
@@ -928,7 +962,7 @@ where
 
 // ── Helpers ───────────────────────────────────────────────────────────────
 
-/// Feed one feedback datagram to the encoder.  Returns `false` if it is
+/// Feed one feedback datagram to the encoder.  Returns `None` if it is
 /// malformed; those are dropped, as anyone can send to a UDP port.
 fn ingest_feedback<W, C, F>(
     encoder: &mut Encoder<W, C, F>,
@@ -936,23 +970,24 @@ fn ingest_feedback<W, C, F>(
     links: &mut TwoLinks,
     raw: &[u8],
     from: ReceiverId,
-) -> bool
+) -> Option<Report>
 where
     W: WindowPolicy,
     C: CongestionControl,
     F: FecRateController,
 {
-    match FeedbackPacket::parse(raw) {
-        Ok(fp) => {
-            encoder.handle_feedback(from, &fp);
-            path.on_feedback(&fp, encoder.window_size());
-            let min_rtt = path.packets.min_rtt;
-            path.monitor.on_feedback(encoder.loss_rate(), min_rtt);
-            links.on_feedback(&fp, path.epoch.elapsed());
-            true
-        }
-        Err(_) => false,
-    }
+    let fp = FeedbackPacket::parse(raw).ok()?;
+    encoder.handle_feedback(from, &fp);
+    path.on_feedback(&fp, encoder.window_size());
+    let min_rtt = path.packets.min_rtt;
+    path.monitor.on_feedback(encoder.loss_rate(), min_rtt);
+    links.on_feedback(&fp, path.epoch.elapsed());
+    Some(Report {
+        from,
+        missing: encoder.unacknowledged_by(from),
+        unused: fp.nb_not_used_coded as usize,
+        loss: FeedbackPacket::decode_plr(fp.plr_raw),
+    })
 }
 
 /// Who sent feedback from `src`.  With a key, only the one receiver of the session
@@ -1011,9 +1046,11 @@ mod tests {
         }
         assert!(!in_doubt().await);
         let feedback = |first, above: &[u32]| FeedbackPacket::build(first, 0, 0, 0.0, above);
-        assert!(sender.ingest(&feedback(1, &[]).serialise(), remote));
+        let report = sender.ingest(&feedback(1, &[]).serialise(), remote);
+        assert!(report.is_some());
         assert!(!in_doubt().await);
-        assert!(sender.ingest(&feedback(1, &[2]).serialise(), remote));
+        let report = sender.ingest(&feedback(1, &[2]).serialise(), remote);
+        assert!(report.is_some());
         assert!(in_doubt().await);
 
         // Nothing is heard of this one.
