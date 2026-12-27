@@ -230,3 +230,29 @@ async fn silent_peer_does_not_block_the_sender() {
     timeout(Duration::from_secs(10), sending).await.unwrap();
     assert!(start.elapsed() > Duration::from_millis(250));
 }
+
+/// On a busy machine both ends often get to run late.  Here something else
+/// keeps their only thread for up to 20 ms again and again.
+#[tokio::test]
+async fn late_timers_do_not_make_the_sender_slow() {
+    tokio::spawn(async {
+        let mut rng = 1u64;
+        loop {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            std::thread::sleep(Duration::from_micros((rng >> 33) % 20_000));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let link = Link {
+        rate: 1200.0,
+        queue: 300.0,
+        delay: Duration::from_millis(25),
+        loss: 0.0,
+    };
+    // 3 s at best.
+    let r = transfer(link, 3600, 256).await;
+    let (offered, dropped) = (r.offered, r.dropped);
+    println!("{:?}, {dropped} of {offered} dropped", r.elapsed);
+    assert!(r.elapsed < Duration::from_secs(6), "{:?}", r.elapsed);
+    assert!(dropped * 10 < offered, "{dropped} of {offered} dropped");
+}
