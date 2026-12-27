@@ -1,7 +1,4 @@
-use alloc::{
-    collections::{BTreeSet, VecDeque},
-    vec::Vec,
-};
+use alloc::{borrow::Cow, collections::VecDeque, vec::Vec};
 
 use crate::policy::SourceSymbolId;
 use bytes::Bytes;
@@ -114,16 +111,20 @@ impl EncodingWindow {
             return;
         }
 
-        let id_set: BTreeSet<SourceSymbolId> = ids.iter().copied().collect();
-
-        let before_len = self.symbols.len();
-        self.symbols.retain(|s| !id_set.contains(&s.id));
-        let removed = before_len - self.symbols.len();
-
-        if removed > 0 {
-            // After mid-window removal check contiguity
-            self.is_contiguous = check_contiguous(&self.symbols);
+        let mut ids = Cow::Borrowed(ids);
+        if !ids.is_sorted() {
+            ids.to_mut().sort_unstable();
         }
+        // Both are in ascending order.
+        let mut ids = ids.iter().copied().peekable();
+        self.symbols.retain(|symbol| {
+            while ids.next_if(|&id| id < symbol.id).is_some() {}
+            ids.peek() != Some(&symbol.id)
+        });
+        self.is_contiguous = match (self.first_id(), self.last_id()) {
+            (Some(first), Some(last)) => (last - first) as usize + 1 == self.len(),
+            _ => true,
+        };
     }
 
     /// The symbols with this ID or a higher one, in ascending order.
@@ -155,13 +156,6 @@ impl EncodingWindow {
     }
 }
 
-fn check_contiguous(symbols: &VecDeque<WindowSymbol>) -> bool {
-    symbols
-        .iter()
-        .zip(symbols.iter().skip(1))
-        .all(|(a, b)| b.id == a.id.wrapping_add(1))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +184,22 @@ mod tests {
         assert!(w.is_contiguous);
         w.remove_ids(&[2, 4]);
         assert!(!w.is_contiguous);
+    }
+
+    #[test]
+    fn removes_ids_in_any_order() {
+        let mut w = EncodingWindow::new(8);
+        for i in 0..8u8 {
+            w.push(make_bytes(i));
+        }
+        w.remove_ids(&[6, 99, 1, 0, 6, 3]);
+        assert_eq!(w.id_slice(), [2, 4, 5, 7]);
+        assert!(!w.is_contiguous);
+        w.remove_ids(&[0, 2, 7]);
+        assert_eq!(w.id_slice(), [4, 5]);
+        assert!(w.is_contiguous);
+        w.remove_ids(&[4, 5]);
+        assert!(w.is_empty() && w.is_contiguous);
     }
 
     #[test]

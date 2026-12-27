@@ -438,7 +438,8 @@ impl<P: FeedbackPolicy> Decoder<P> {
             return 0; // nothing is waiting for an earlier symbol
         };
         let span = high - next + 1;
-        let buffered = self.buffer.ids_from(next).count() as u32;
+        // It holds nothing below `next`.
+        let buffered = self.buffer.len() as u32;
         span.saturating_sub(buffered + self.late().count() as u32)
     }
 

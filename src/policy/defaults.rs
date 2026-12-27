@@ -22,11 +22,7 @@ impl WindowPolicy for AnyAckPolicy {
     ) -> Vec<SourceSymbolId> {
         window_ids
             .iter()
-            .filter(|&&id| {
-                ack_state
-                    .receiver_ids()
-                    .any(|rid| ack_state.is_acked(rid, id))
-            })
+            .filter(|&&id| ack_state.is_acked_by_any(id))
             .copied()
             .collect()
     }
@@ -50,11 +46,7 @@ impl WindowPolicy for AllAckPolicy {
         }
         window_ids
             .iter()
-            .filter(|&&id| {
-                ack_state
-                    .receiver_ids()
-                    .all(|rid| ack_state.is_acked(rid, id))
-            })
+            .filter(|&&id| ack_state.is_acked_by_all(id))
             .copied()
             .collect()
     }
