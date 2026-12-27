@@ -11,6 +11,8 @@ use std::task::{ready, Context, Poll};
 
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
+#[cfg(feature = "secure")]
+use tokio::sync::Notify;
 
 use crate::links::Via;
 #[cfg(feature = "secure")]
@@ -29,6 +31,10 @@ pub(super) struct Channel {
     pub(super) socket: Arc<UdpSocket>,
     /// Shared by all clones.
     routes: Arc<Mutex<Routes>>,
+    /// Wakes the task of the second link if this end has added it: signs of life
+    /// are wanted now.  Shared by all clones.
+    #[cfg(feature = "secure")]
+    pub(super) doubt: Arc<Notify>,
     /// Shared by all clones.
     pub(super) contact: Contact,
     outcomes: Arc<Outcomes>,
@@ -48,6 +54,8 @@ impl Channel {
         Self {
             socket,
             routes: Arc::new(Mutex::new(Routes::new(remote))),
+            #[cfg(feature = "secure")]
+            doubt: Arc::default(),
             contact: Contact::new(),
             outcomes: Arc::default(),
             greeting: None,
@@ -123,6 +131,26 @@ impl Channel {
             match self.socket.try_recv_from(buf) {
                 Err(e) if is_unreachable(&e) => {}
                 other => return other,
+            }
+        }
+    }
+
+    /// One of two links may have failed, as something sent over it was lost.  Only the
+    /// end that has added the second link finds out for sure, so the other one asks it
+    /// to, with a sign of life of its own over each.
+    pub(super) fn on_doubt(&self) {
+        #[cfg(feature = "secure")]
+        {
+            let questions = {
+                let mut routes = self.routes();
+                if routes.has_second_socket() {
+                    self.doubt.notify_one();
+                    return;
+                }
+                routes.questions()
+            };
+            for (route, packet) in questions.iter().flatten() {
+                self.send_copy(&packet.serialise(), route);
             }
         }
     }
@@ -285,6 +313,10 @@ impl Channel {
                 ..link
             };
             self.send_copy(&answer.serialise(), &back);
+            if self.routes().has_second_socket() {
+                // The other end only sends one if it has doubts.
+                self.doubt.notify_one();
+            }
         }
         None
     }

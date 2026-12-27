@@ -280,8 +280,21 @@ where
         }
         let now = self.path.epoch.elapsed();
         match source {
-            Some(id) => self.links.symbol(id, now),
+            Some(id) => {
+                let before = self.links.on_second();
+                let via = self.links.symbol(id, now);
+                self.doubt_if_changed(before);
+                via
+            }
             None => self.links.coded(now),
+        }
+    }
+
+    /// Symbols leave a link if it has lost something or was silent, so it may have
+    /// failed.  `before` tells whether they took the second one until now.
+    fn doubt_if_changed(&self, before: bool) {
+        if self.links.on_second() != before {
+            self.channel.on_doubt();
         }
     }
 
@@ -662,13 +675,16 @@ where
         };
         if demux::is_feedback(raw) {
             let from = receiver_at(src, &self.channel, self.receiver_id);
-            ingest_feedback(
+            let before = self.links.on_second();
+            let processed = ingest_feedback(
                 &mut self.encoder,
                 &mut self.path,
                 &mut self.links,
                 raw,
                 from,
-            )
+            );
+            self.doubt_if_changed(before);
+            processed
         } else {
             // Data for the receiver half, if there is one.
             if let Some(link) = &self.link {
@@ -680,13 +696,16 @@ where
 
     fn ingest(&mut self, raw: &[u8], src: SocketAddr) -> bool {
         let from = receiver_at(src, &self.channel, self.receiver_id);
-        ingest_feedback(
+        let before = self.links.on_second();
+        let processed = ingest_feedback(
             &mut self.encoder,
             &mut self.path,
             &mut self.links,
             raw,
             from,
-        )
+        );
+        self.doubt_if_changed(before);
+        processed
     }
 
     // ── Accessors ─────────────────────────────────────────────────────────
@@ -942,4 +961,52 @@ fn addr_to_receiver_id(addr: SocketAddr) -> ReceiverId {
     let mut h = DefaultHasher::new();
     addr.hash(&mut h);
     h.finish()
+}
+
+#[cfg(all(test, feature = "secure"))]
+mod tests {
+    use super::*;
+    use crate::config::EncoderConfig;
+    use crate::policy::{AnyAckPolicy, NoCongestionControl};
+
+    #[tokio::test]
+    async fn doubts_a_link_that_symbols_leave() {
+        let bind = || async { Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()) };
+        let config = EncoderConfig::builder(8).build().unwrap();
+        let encoder = Encoder::new(
+            config,
+            AnyAckPolicy,
+            NoCongestionControl,
+            HybridFecRate::default(),
+        );
+        let (socket, second) = (bind().await, bind().await);
+        let remote = bind().await.local_addr().unwrap();
+        let mut sender = FecSender::new(encoder, socket, remote);
+        let channel = sender.channel.clone();
+        channel.routes().add(second, remote);
+        channel.routes().on_genuine(1, remote, true, None, false);
+        let in_doubt = || async {
+            let doubt = timeout(Duration::from_millis(1), channel.doubt.notified());
+            doubt.await.is_ok()
+        };
+
+        // Far enough apart to tell a loss from a detour.
+        for id in 0..3 {
+            sender.way(Some(id));
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!in_doubt().await);
+        let feedback = |first, above: &[u32]| FeedbackPacket::build(first, 0, 0, 0.0, above);
+        assert!(sender.ingest(&feedback(1, &[]).serialise(), remote));
+        assert!(!in_doubt().await);
+        assert!(sender.ingest(&feedback(1, &[2]).serialise(), remote));
+        assert!(in_doubt().await);
+
+        // Nothing is heard of this one.
+        sender.way(Some(3));
+        sleep(Duration::from_millis(1100)).await;
+        channel.routes().on_genuine(2, remote, false, None, false);
+        sender.way(Some(4));
+        assert!(in_doubt().await);
+    }
 }

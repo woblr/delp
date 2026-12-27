@@ -49,7 +49,7 @@ where
     sender: FecSender<W, C, F>,
     receiver: FecReceiver<P>,
     #[cfg(feature = "secure")]
-    channel: Channel,
+    pub(super) channel: Channel,
     /// Whether the other end knows what to do with a second link.
     #[cfg(feature = "secure")]
     peer_takes_links: bool,
@@ -131,7 +131,8 @@ where
     /// reason.
     ///
     /// Each end sends a small packet over each link every half second, also while
-    /// there is nothing else to send, and feedback takes both links.  This is not
+    /// there is nothing else to send, and sooner after a loss, to find out whether
+    /// the link has failed.  Feedback takes both links.  This is not
     /// meant to add up their bandwidths, and [`Self::pacing`] takes the two for one.
     ///
     /// Fails with [`Unsupported`](std::io::ErrorKind::Unsupported) without a
