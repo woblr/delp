@@ -28,6 +28,10 @@ const BEHIND: Duration = Duration::from_millis(100);
 #[cfg(feature = "secure")]
 const SLACK: Duration = Duration::from_millis(50);
 
+/// Shortest time between two times that signs of life are sent early because of a loss.
+#[cfg(feature = "secure")]
+pub(super) const DOUBT_PAUSE: Duration = Duration::from_millis(100);
+
 /// Where a datagram goes.
 pub(super) struct Route {
     /// `None` for the socket that the session began with.
@@ -154,6 +158,9 @@ impl Way {
 pub(super) struct Routes {
     first: Way,
     second: Option<Way>,
+    /// When this end last asked the other one to show signs of life.
+    #[cfg(feature = "secure")]
+    asked: Option<Instant>,
 }
 
 impl Routes {
@@ -161,6 +168,8 @@ impl Routes {
         Self {
             first: Way::new(remote, None),
             second: None,
+            #[cfg(feature = "secure")]
+            asked: None,
         }
     }
 
@@ -271,6 +280,33 @@ impl Routes {
     pub(super) fn addresses(&self) -> impl Iterator<Item = SocketAddr> {
         let second = self.second.as_ref().map(|way| way.addr);
         [Some(self.first.addr), second].into_iter().flatten()
+    }
+
+    /// What makes the end that has added the second link show signs of life at once,
+    /// one for each link, as either may have failed.  `None` if this end was in doubt
+    /// a moment ago already, or if there is only one link.
+    #[cfg(feature = "secure")]
+    pub(super) fn questions(&mut self) -> Option<[(Route, LinkPacket); 2]> {
+        let second = self.second.as_ref()?;
+        if self.asked.is_some_and(|at| at.elapsed() < DOUBT_PAUSE) {
+            return None;
+        }
+        self.asked = Some(Instant::now());
+        Some([(&self.first, false), (second, true)].map(|(way, second)| {
+            let packet = LinkPacket {
+                second,
+                answer: false,
+                deaf: false,
+                number: 0,
+            };
+            (way.route(), packet)
+        }))
+    }
+
+    /// The number of the latest sign of life over the first link.
+    #[cfg(all(test, feature = "secure"))]
+    pub(super) fn signs_sent(&self) -> u8 {
+        self.first.signs.number
     }
 
     /// A sign of life for each link, whether it works or not.  `None` if there is only
@@ -436,6 +472,22 @@ mod tests {
         assert_eq!(deaf, [true, false]);
         assert!(routes.two_work());
         assert_eq!(show_life(&mut routes, &mut counter, [true; 2]), [false; 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn questions_take_both_links_but_not_too_often() {
+        let mut routes = Routes::new(addr(1));
+        assert!(routes.questions().is_none());
+        routes.on_genuine(1, addr(2), false, sign(true), true);
+        let asked = routes.questions().unwrap();
+        let asked = asked.map(|(route, packet)| {
+            assert!(!packet.answer && !packet.deaf);
+            (route.addr.port(), packet.second)
+        });
+        assert_eq!(asked, [(1, false), (2, true)]);
+        assert!(routes.questions().is_none());
+        advance(DOUBT_PAUSE).await;
+        assert!(routes.questions().is_some());
     }
 
     /// They answer with 0 whatever they were asked.

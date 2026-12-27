@@ -23,7 +23,9 @@ pub struct LinkPacket {
     /// other one had better not use it (bit 2).  Earlier versions ignore it.
     pub deaf: bool,
     /// Tells the packets over a link apart; an answer repeats that of the packet it
-    /// answers.  0 from earlier versions, which do not repeat it either.
+    /// answers.  0 from earlier versions, which do not repeat it either, and from the
+    /// end that has not added the second link: after a loss it sends one over each
+    /// link, which makes the other end send its own at once.
     pub number: u8,
 }
 

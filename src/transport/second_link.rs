@@ -10,7 +10,7 @@ use tokio::time::{interval, sleep, Instant, MissedTickBehavior};
 
 use super::channel::Channel;
 use super::demux::Inlet;
-use super::routes::SIGN_OF_LIFE;
+use super::routes::{DOUBT_PAUSE, SIGN_OF_LIFE};
 
 /// How often to try while nothing has come over both links yet.
 const FIRST_SIGNS: Duration = Duration::from_millis(50);
@@ -86,6 +86,15 @@ async fn run(channel: Channel, socket: Arc<UdpSocket>, inlet: Inlet) {
                     show_life(&channel);
                 }
             }
+            () = channel.doubt.notified() => {
+                let recent = last.is_some_and(|at| at.elapsed() < DOUBT_PAUSE);
+                // If one is left out already, there is nothing to find out.
+                if !recent && channel.routes().two_work() {
+                    // If there is no answer, the next ones follow soon.
+                    last = Some(Instant::now());
+                    show_life(&channel);
+                }
+            }
             received = socket.recv_from(&mut buf) => match received {
                 Ok((n, src)) => {
                     if let Some(packet) = channel.open_second(&mut buf[..n], src, &socket) {
@@ -107,5 +116,49 @@ fn show_life(channel: &Channel) {
     };
     for (route, packet) in &signs {
         channel.send_copy(&packet.serialise(), route);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::session::SessionBuilder;
+
+    /// Either end may lose something, and only one of them can find out why.
+    #[tokio::test]
+    async fn shows_signs_of_life_early_if_either_end_is_in_doubt() {
+        let limit = Duration::from_secs(30);
+        let bind = || async { UdpSocket::bind("127.0.0.1:0").await.unwrap() };
+        let builder = || SessionBuilder::new().key([42; 32]);
+        let mut listener = builder().listen(([127, 0, 0, 1], 0).into()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connect = builder().connect_from(bind().await, addr, limit);
+        let mut client = connect.await.unwrap();
+        let mut served = listener.accept().await.unwrap();
+        client.add_link(bind().await, addr).unwrap();
+        let channels = [client.channel.clone(), served.channel.clone()];
+        let signs = || channels[0].routes().signs_sent();
+        let steps = async {
+            while !channels.iter().all(|channel| channel.routes().two_work()) {
+                sleep(Duration::from_millis(5)).await;
+            }
+            for channel in &channels {
+                // Those of the beginning are over.
+                sleep(Duration::from_millis(300)).await;
+                let before = signs();
+                for _ in 0..10 {
+                    channel.on_doubt();
+                    sleep(DOUBT_PAUSE * 3 / 2).await;
+                }
+                let sent = signs() - before;
+                // 3 or 4 otherwise.
+                assert!(sent >= 7, "{sent}");
+            }
+        };
+        tokio::select! {
+            () = steps => {}
+            _ = client.receiver_mut().recv_source() => unreachable!(),
+            _ = served.receiver_mut().recv_source() => unreachable!(),
+        }
     }
 }
