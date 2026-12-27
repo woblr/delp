@@ -43,7 +43,8 @@ use delp::policy::defaults::{HybridFecRate, LossAwareFeedbackPolicy};
 use delp::policy::{AnyAckPolicy, NoCongestionControl};
 use delp::transport::session::SessionBuilder;
 use delp::transport::{
-    Contact, DelpSession, FecReceiver, FecSender, SecondLink, TransportError, TransportResult,
+    Contact, DelpSession, FecReceiver, FecSender, Monitor, SecondLink, SessionStats,
+    TransportError, TransportResult,
 };
 
 type Session =
@@ -107,6 +108,8 @@ pub struct Config {
     pub spread: Spread,
     /// Consider the other end gone after this long without a message.
     pub silence: Duration,
+    /// How often to print what a session does.  Zero for never.
+    pub stats_every: Duration,
 }
 
 pub enum Role {
@@ -541,6 +544,11 @@ async fn carry(
     let silence = cfg.silence;
     let batch = if cfg.sharing { BATCH } else { 1 };
     let mut allowance = Allowance::new(cfg.gap_kbps);
+    let report = report(
+        session.monitor(),
+        session.sender().remote(),
+        cfg.stats_every,
+    );
     let (mut tx, rx) = session.spread(cfg.spread).split();
     let mut rx = rx
         .max_message_len(FLOW_LEN + MAX_DATAGRAM)
@@ -548,6 +556,7 @@ async fn carry(
     let result = tokio::select! {
         result = send(&mut tx, outgoing, &mut allowance, silence / 5, batch) => result,
         result = receive(&mut rx, local, silence) => result,
+        never = report => match never {},
     };
     match result {
         Ok(never) => match never {},
@@ -556,6 +565,45 @@ async fn carry(
 }
 
 enum Never {}
+
+/// Print what the session with `remote` does, `every` so often.
+async fn report(monitor: Monitor, remote: SocketAddr, every: Duration) -> Never {
+    if every.is_zero() {
+        return pending().await;
+    }
+    let mut before = monitor.stats();
+    loop {
+        sleep(every).await;
+        let now = monitor.stats();
+        println!("{remote}  {}", summary(&before, &now, every));
+        before = now;
+    }
+}
+
+/// What has happened between two moments that are `period` apart.
+fn summary(before: &SessionStats, now: &SessionStats, period: Duration) -> String {
+    let secs = period.as_secs_f64();
+    let sent = now.sent.symbols - before.sent.symbols;
+    let repair = now.sent.coded_packets - before.sent.coded_packets;
+    let kbps = (now.sent.bytes - before.sent.bytes) as f64 * 8.0 / 1000.0 / secs;
+    let rtt = now.sent.min_rtt.map_or("?".into(), |rtt| {
+        format!("{:.0} ms", rtt.as_secs_f64() * 1000.0)
+    });
+    let received = now.received.received - before.received.received;
+    let recovered = now.received.recovered - before.received.recovered;
+    let lost = now.received.lost - before.received.lost;
+    let mut line = format!(
+        "sent {sent} + {repair} repair, {kbps:.0} kbit/s, link loses {:.1} %, round trip {rtt} | \
+         received {received} + {recovered} recovered",
+        now.sent.loss_rate * 100.0,
+    );
+    if recovered > 0 {
+        let time = now.received.recovery_time - before.received.recovery_time;
+        let ms = time.as_secs_f64() * 1000.0 / recovered as f64;
+        line += &format!(" after {ms:.0} ms");
+    }
+    line + &format!(", {lost} lost")
+}
 
 async fn send(
     tx: &mut Sender,
@@ -965,6 +1013,35 @@ mod tests {
                 "{sent} packets of {len}"
             );
         }
+    }
+
+    #[test]
+    fn a_summary_is_about_one_period() {
+        let mut before = SessionStats::default();
+        assert_eq!(
+            summary(&before, &before, Duration::from_secs(1)),
+            "sent 0 + 0 repair, 0 kbit/s, link loses 0.0 %, round trip ? | \
+             received 0 + 0 recovered, 0 lost"
+        );
+        before.sent.symbols = 100;
+        before.sent.bytes = 5000;
+        before.received.recovered = 7;
+        before.received.recovery_time = Duration::from_millis(700);
+        let mut now = before;
+        now.sent.symbols += 400;
+        now.sent.coded_packets += 50;
+        now.sent.bytes += 100_000;
+        now.sent.loss_rate = 0.0312;
+        now.sent.min_rtt = Some(Duration::from_millis(51));
+        now.received.received += 390;
+        now.received.recovered += 10;
+        now.received.recovery_time += Duration::from_millis(300);
+        now.received.lost += 1;
+        assert_eq!(
+            summary(&before, &now, Duration::from_secs(4)),
+            "sent 400 + 50 repair, 200 kbit/s, link loses 3.1 %, round trip 51 ms | \
+             received 390 + 10 recovered after 30 ms, 1 lost"
+        );
     }
 
     #[tokio::test(start_paused = true)]

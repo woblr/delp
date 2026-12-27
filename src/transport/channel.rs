@@ -21,6 +21,7 @@ use crate::wire::LinkPacket;
 use super::contact::Contact;
 use super::demux::is_feedback;
 use super::handshake::Greeting;
+use super::monitor::Monitor;
 use super::outage::{is_unreachable, Outcomes};
 use super::routes::{Route, Routes};
 #[cfg(feature = "secure")]
@@ -37,6 +38,8 @@ pub(super) struct Channel {
     pub(super) doubt: Arc<Notify>,
     /// Shared by all clones.
     pub(super) contact: Contact,
+    /// Shared by all clones.
+    pub(super) monitor: Monitor,
     outcomes: Arc<Outcomes>,
     /// Present if the session began with a handshake.
     pub(super) greeting: Option<Arc<Greeting>>,
@@ -57,6 +60,7 @@ impl Channel {
             #[cfg(feature = "secure")]
             doubt: Arc::default(),
             contact: Contact::new(),
+            monitor: Monitor::default(),
             outcomes: Arc::default(),
             greeting: None,
             #[cfg(feature = "secure")]

@@ -32,6 +32,7 @@ use crate::wire::DelpPacket;
 
 use super::channel::Channel;
 use super::demux::{self, Link};
+use super::monitor::Monitor;
 use super::{TransportError, TransportResult};
 
 // ── FecReceiver ───────────────────────────────────────────────────────────
@@ -276,6 +277,7 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
 
     /// Queue delivered symbols and return the feedback packets to send.
     fn queue(&mut self, events: Vec<DecoderEvent>) -> Vec<Vec<u8>> {
+        self.channel.monitor.on_received(self.decoder.stats());
         let mut feedback = Vec::new();
         for ev in events {
             match ev {
@@ -357,6 +359,12 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
     /// [`FecSender::remote`](super::FecSender::remote).
     pub fn encoder_addr(&self) -> SocketAddr {
         self.channel.remote()
+    }
+
+    /// Shows what was received and recovered, also while this is busy elsewhere.  In
+    /// a [`DelpSession`](super::DelpSession), also what was sent.
+    pub fn monitor(&self) -> Monitor {
+        self.channel.monitor.clone()
     }
 
     /// How many decoded symbols are queued and waiting for the caller.

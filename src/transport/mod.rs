@@ -30,6 +30,7 @@ mod demux;
 mod handshake;
 #[cfg(feature = "secure")]
 mod listener;
+mod monitor;
 mod outage;
 pub mod receiver;
 mod routes;
@@ -46,6 +47,7 @@ pub use crate::pace::Pacer;
 pub use contact::Contact;
 #[cfg(feature = "secure")]
 pub use listener::Listener;
+pub use monitor::{Monitor, SenderStats, SessionStats};
 pub use outage::is_temporary;
 pub use receiver::FecReceiver;
 #[cfg(feature = "secure")]

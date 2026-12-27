@@ -31,6 +31,12 @@ pub fn output(command: &mut Command) -> Output {
 /// Ends the process with the test.
 pub struct Tunnel(Child);
 
+impl From<Child> for Tunnel {
+    fn from(child: Child) -> Self {
+        Self(child)
+    }
+}
+
 impl Drop for Tunnel {
     fn drop(&mut self) {
         let _ = self.0.kill();

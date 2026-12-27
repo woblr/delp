@@ -45,6 +45,7 @@ use crate::wire::feedback::FeedbackPacket;
 use super::channel::Channel;
 use super::contact::Contact;
 use super::demux::{self, Link};
+use super::monitor::Monitor;
 use super::{TransportError, TransportResult};
 
 // ── FecSender ────────────────────────────────────────────────────────────
@@ -93,17 +94,20 @@ struct Path {
     bytes_sent: u64,
     /// That of the channel.
     contact: Contact,
+    /// That of the channel.
+    monitor: Monitor,
 }
 
 impl Path {
-    fn new(contact: Contact) -> Self {
+    fn new(channel: &Channel) -> Self {
         Self {
             epoch: Instant::now(),
             packets: PacedPath::unpaced(Duration::ZERO),
             coded_at: VecDeque::new(),
             unused: 0,
             bytes_sent: 0,
-            contact,
+            contact: channel.contact.clone(),
+            monitor: channel.monitor.clone(),
         }
     }
 
@@ -111,6 +115,7 @@ impl Path {
     /// coded packet.
     fn on_send(&mut self, source: Option<SourceSymbolId>, len: usize) {
         self.bytes_sent += len as u64;
+        self.monitor.on_send(source.is_some(), len);
         let now = self.epoch.elapsed();
         self.packets.on_send(source, now);
         if source.is_none() {
@@ -231,7 +236,7 @@ where
         let channel = Channel::new(socket, remote);
         Self {
             encoder,
-            path: Path::new(channel.contact.clone()),
+            path: Path::new(&channel),
             channel,
             receiver_id,
             rx_buf: vec![0u8; 65536],
@@ -315,6 +320,7 @@ where
 
     pub(super) fn with_channel(mut self, channel: Channel) -> Self {
         self.path.contact = channel.contact.clone();
+        self.path.monitor = channel.monitor.clone();
         self.channel = channel;
         self
     }
@@ -737,6 +743,12 @@ where
         self.path.contact.clone()
     }
 
+    /// Shows what was sent, also while this is busy elsewhere.  In a
+    /// [`DelpSession`](super::DelpSession), also what was received.
+    pub fn monitor(&self) -> Monitor {
+        self.path.monitor.clone()
+    }
+
     /// Bytes in all datagrams sent so far, without IP and UDP headers.
     pub fn bytes_sent(&self) -> u64 {
         self.path.bytes_sent
@@ -934,6 +946,8 @@ where
         Ok(fp) => {
             encoder.handle_feedback(from, &fp);
             path.on_feedback(&fp, encoder.window_size());
+            let min_rtt = path.packets.min_rtt;
+            path.monitor.on_feedback(encoder.loss_rate(), min_rtt);
             links.on_feedback(&fp, path.epoch.elapsed());
             true
         }

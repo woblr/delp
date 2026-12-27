@@ -537,3 +537,36 @@ fn gf2_4_repairs_a_burst_longer_than_the_field() {
     }
     check(&got, 64);
 }
+
+/// From the first later symbol to the recovery, or no time at all if a coded packet
+/// was there before any later symbol.
+#[test]
+fn recovery_time_is_that_without_the_symbol() {
+    use std::time::Duration;
+    let ms = Duration::from_millis;
+    let (mut e, mut d) = (enc(8), dec());
+    let mut at = |time, p: &[u8]| {
+        d.set_time(ms(time));
+        feed(&mut d, p);
+        d.stats()
+    };
+    let s: Vec<_> = (0..4).map(|i| src(&mut e, i)).collect();
+    at(0, &s[0]);
+    // 1 is missing from here on.
+    at(10, &s[2]);
+    at(20, &s[3]);
+    let c = raw(e.generate_coded().unwrap().unwrap());
+    let stats = at(45, &c);
+    assert_eq!((stats.received, stats.recovered, stats.lost), (3, 1, 0));
+    assert_eq!(stats.recovery_time, ms(35));
+
+    // Too late to count as received.
+    let stats = at(50, &s[1]);
+    assert_eq!((stats.received, stats.source_packets), (3, 4));
+
+    src(&mut e, 4);
+    let c = raw(e.generate_coded().unwrap().unwrap());
+    let stats = at(60, &c);
+    assert_eq!((stats.recovered, stats.coded_packets), (2, 2));
+    assert_eq!(stats.recovery_time, ms(35));
+}
