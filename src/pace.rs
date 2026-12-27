@@ -203,6 +203,11 @@ impl Pacer {
         Some(rate.max(MIN_PER_ROUND_TRIP / self.smoothed_rtt?.as_secs_f64().max(1e-3)))
     }
 
+    /// Whether the bandwidth is known to be all that the link takes.
+    fn is_full(&self) -> bool {
+        self.rates.front().is_some_and(|&(.., full)| full)
+    }
+
     /// Packets that fill the link without queueing.
     pub fn link_capacity(&self) -> Option<f64> {
         Some(self.bandwidth()? * self.min_rtt()?.as_secs_f64())
@@ -590,6 +595,14 @@ struct Receiver {
     late: bool,
     /// Without one, this only keeps track of the packets.
     pacer: Option<Pacer>,
+    /// Since when its link has been known to take less than [`PacedGroup::set_min_rate`].
+    slow_since: Option<Duration>,
+    /// When packets last queued on the way to it.
+    queued_at: Option<Duration>,
+    /// When it last held up a packet because of its rate.
+    limited_at: Option<Duration>,
+    /// How long it has to keep up before it counts again, should it be left out.
+    trial: Duration,
 }
 
 impl Receiver {
@@ -601,6 +614,10 @@ impl Receiver {
             stalls: 0,
             late: false,
             pacer,
+            slow_since: None,
+            queued_at: None,
+            limited_at: None,
+            trial: MIN_TRIAL,
         }
     }
 
@@ -684,6 +701,68 @@ impl Receiver {
     fn is_measured(&self) -> bool {
         self.pacer.as_ref().is_some_and(|p| p.bandwidth().is_some())
     }
+
+    /// Notice whether the link takes less than `min_rate`.  A low estimate alone may
+    /// only mean that there was little to send, or that another receiver held up the
+    /// sender.  So it takes packets that queue.  A machine that is busy for a moment looks
+    /// the same, so that is forgotten unless this one holds up the sender or packets queue
+    /// again.
+    fn compare_with(&mut self, min_rate: f64, now: Duration) {
+        let Some(pacer) = &self.pacer else {
+            return;
+        };
+        if pacer.queueing {
+            self.queued_at = Some(now);
+        }
+        let (fast, full) = (
+            pacer.bandwidth().is_none_or(|rate| rate >= min_rate),
+            pacer.is_full(),
+        );
+        if fast || !self.has_queued(now) && !self.has_limited(now) {
+            self.slow_since = None;
+        } else if full {
+            self.slow_since.get_or_insert(now);
+        }
+    }
+
+    /// Whether it seems to take more than what is being sent.  With a slow link that all
+    /// share, packets queue on the way to each.
+    fn has_room(&self, now: Duration) -> bool {
+        self.stalls < MAX_STALLS
+            && self.is_measured()
+            && self.slow_since.is_none()
+            && !self.has_queued(now)
+    }
+
+    /// Whether packets have queued on the way to it lately.
+    fn has_queued(&self, now: Duration) -> bool {
+        let lately = |at| now.saturating_sub(at) < self.slow_time();
+        self.queued_at.is_some_and(lately)
+    }
+
+    /// Whether it has held up a packet because of its rate lately.
+    fn has_limited(&self, now: Duration) -> bool {
+        let lately = |at| now.saturating_sub(at) < self.slow_time();
+        self.limited_at.is_some_and(lately)
+    }
+
+    /// How long it takes to tell that a link is too slow.
+    fn slow_time(&self) -> Duration {
+        let rtt = self.pacer.as_ref().and_then(Pacer::smoothed_rtt);
+        SLOW_FOR.max(rtt.unwrap_or_default() * SLOW_ROUND_TRIPS)
+    }
+
+    /// Whether it has held up the sender for so long that it should be left out.
+    fn is_too_slow(&self, now: Duration) -> bool {
+        let Some(pacer) = &self.pacer else {
+            return false;
+        };
+        self.has_limited(now)
+            && pacer.is_full()
+            && self
+                .slow_since
+                .is_some_and(|at| now.saturating_sub(at) >= self.slow_time())
+    }
 }
 
 /// Paces the packets of an [`Encoder`](crate::Encoder) to one receiver, for
@@ -745,16 +824,58 @@ impl PacedPath {
 /// Times in a row that a receiver may fail to answer before a [`PacedGroup`] goes on
 /// without it.
 const MAX_STALLS: u32 = 2;
+/// How long a receiver has to be slower than [`PacedGroup::set_min_rate`] to be left
+/// out, and how many round trips at least: a full [`CYCLE`], and as much again.
+const SLOW_FOR: Duration = Duration::from_secs(1);
+const SLOW_ROUND_TRIPS: u32 = 16;
+/// How long one that was left out has to keep up before it counts again.  Doubles each
+/// time that it turns out to be too slow after all.
+const MIN_TRIAL: Duration = Duration::from_secs(1);
+const MAX_TRIAL: Duration = Duration::from_secs(64);
+/// How long to leave out nobody if the others were not any faster without one.  Doubles
+/// each time.
+const MIN_KEEP: Duration = Duration::from_secs(8);
+const MAX_KEEP: Duration = Duration::from_secs(256);
+
+/// A receiver that is too slow for the others.
+struct LeftOut {
+    /// Only keeps track of the packets.
+    receiver: Receiver,
+    /// Fraction of packets that it lost without congestion.
+    usual_loss: f64,
+    /// The time, the packets it had received and those due, at the first report of the
+    /// current trial.
+    from: Option<(Duration, u32, u64)>,
+}
+
+impl LeftOut {
+    /// The packets sent per second, if it has kept up with them for long enough.
+    fn keeps_up(&mut self, sent: &Sent, feedback: &FeedbackPacket, now: Duration) -> Option<f64> {
+        self.receiver.on_feedback(sent, feedback, 1, now);
+        let delivered = feedback.cci.as_slice().try_into().ok()?;
+        let (delivered, due) = (u32::from_be_bytes(delivered), self.receiver.settled);
+        let &mut (since, delivered_before, due_before) =
+            self.from.get_or_insert((now, delivered, due));
+        let due_since = due - due_before;
+        let time = now.saturating_sub(since);
+        if time < self.receiver.trial || due_since < PROBE_PACKETS {
+            return None;
+        }
+        self.from = Some((now, delivered, due));
+        // Feedback may be reordered.
+        let delivered = f64::from((delivered.wrapping_sub(delivered_before) as i32).max(0));
+        let loss = 1.0 - delivered / due_since as f64;
+        (loss <= self.usual_loss + EXCESS_LOSS).then(|| due_since as f64 / time.as_secs_f64())
+    }
+}
 
 /// Paces packets that all go to several receivers, as with multicast, for
 /// applications with their own I/O.
 ///
 /// Used like a [`PacedPath`], but told which receiver each feedback packet comes from.
 /// It measures the way to each of them by itself, and sends no faster than the slowest
-/// one takes.  So one on a very slow link slows down all others:
-/// leave it out ([`Encoder::remove_receiver`](crate::Encoder::remove_receiver) and
-/// [`remove_receiver`](Self::remove_receiver)) if that is not what you want, and tell
-/// it to stop, as its next feedback brings it back.
+/// one takes.  So one on a very slow link slows down all others, unless there is a
+/// [minimum](Self::set_min_rate).
 ///
 /// Receivers need not be announced.  One that stops answering while others go on
 /// holds up the packets two times, for a few round trips in all, and is then ignored
@@ -767,6 +888,14 @@ pub struct PacedGroup {
     /// See [`Self::expect_receivers`].
     expected: usize,
     receivers: BTreeMap<ReceiverId, Receiver>,
+    /// Those that are too slow.  None if there are no `receivers`.
+    left_out: BTreeMap<ReceiverId, LeftOut>,
+    /// See [`Self::set_min_rate`].
+    min_rate: f64,
+    /// Leave out nobody before, as it did not help the last time, and how long to wait
+    /// after the next time.
+    keep_until: Duration,
+    keep_for: Duration,
     pacing: bool,
 }
 
@@ -791,6 +920,10 @@ impl PacedGroup {
             unknown: Some(Receiver::new(None)),
             expected: 0,
             receivers: BTreeMap::new(),
+            left_out: BTreeMap::new(),
+            min_rate: 0.0,
+            keep_until: Duration::ZERO,
+            keep_for: MIN_KEEP,
             pacing: false,
         }
     }
@@ -821,6 +954,107 @@ impl PacedGroup {
         if !self.receivers.is_empty() && self.receivers.len() >= self.expected {
             self.unknown = None;
         }
+    }
+
+    /// Leave out receivers whose links take fewer packets per second than this, repair
+    /// included, instead of slowing down to them (default: 0, for never).
+    ///
+    /// They still get the packets if these are sent to all, as with multicast, but lose
+    /// what their links cannot take, and nothing is repaired for them.  The encoder must
+    /// not count them either, so handle feedback like this:
+    ///
+    /// ```
+    /// # use core::time::Duration;
+    /// # use delp::pace::PacedGroup;
+    /// # use delp::policy::{AllAckPolicy, ConstantFecRate, NoCongestionControl, ReceiverId};
+    /// # use delp::wire::feedback::FeedbackPacket;
+    /// # type Encoder = delp::Encoder<AllAckPolicy, NoCongestionControl, ConstantFecRate>;
+    /// fn on_feedback(
+    ///     encoder: &mut Encoder,
+    ///     group: &mut PacedGroup,
+    ///     from: ReceiverId,
+    ///     feedback: &FeedbackPacket,
+    ///     now: Duration,
+    /// ) {
+    ///     if !group.admits(from, feedback, now) {
+    ///         return;
+    ///     }
+    ///     encoder.handle_feedback(from, feedback);
+    ///     group.on_feedback(from, feedback, encoder.unacknowledged_by(from), now);
+    ///     if let Some(slow) = group.leave_out_slowest(now) {
+    ///         encoder.remove_receiver(slow);
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// A receiver is left out once its link has been full at a lower rate for a second,
+    /// or 16 round trips if that is longer, and holds up the sender.  It counts again
+    /// once it has received nearly everything for a second; if it then turns out to be
+    /// too slow again, for twice as long the next time, and so on.  At least one that seems
+    /// to take more has to be left: if none does, for example because they share a slow
+    /// link, the slowest one sets the pace as usual.  If one kept up only because the
+    /// others were not any faster without it, nobody is left out for a while.
+    pub fn set_min_rate(&mut self, packets_per_second: f64) {
+        if packets_per_second < self.min_rate {
+            // They may be fast enough now, and count again from their next feedback on.
+            self.left_out.clear();
+        }
+        self.min_rate = packets_per_second;
+    }
+
+    /// Whether the encoder and [`Self::on_feedback`] are to be given this feedback.  Not if
+    /// the receiver is left out because of [`Self::set_min_rate`] and this does not show
+    /// that it keeps up by now.
+    pub fn admits(&mut self, from: ReceiverId, feedback: &FeedbackPacket, now: Duration) -> bool {
+        let Some(slow) = self.left_out.get_mut(&from) else {
+            return true;
+        };
+        let Some(rate) = slow.keeps_up(&self.sent, feedback, now) else {
+            return false;
+        };
+        if rate < self.min_rate {
+            self.keep_until = now + self.keep_for;
+            self.keep_for = (self.keep_for * 2).min(MAX_KEEP);
+        }
+        let trial = (slow.receiver.trial * 2).min(MAX_TRIAL);
+        self.left_out.remove(&from);
+        let receiver = Receiver {
+            late: true,
+            trial,
+            ..Receiver::new(Some(Pacer::joining(now, REPORT_DELAY)))
+        };
+        self.receivers.insert(from, receiver);
+        true
+    }
+
+    /// Leave out the slowest receiver if it is too slow: see [`Self::set_min_rate`].
+    /// Returns which one that was, for
+    /// [`Encoder::remove_receiver`](crate::Encoder::remove_receiver).  If the encoder still
+    /// [expects](crate::Encoder::expect_receivers) others, it has to expect one less.
+    pub fn leave_out_slowest(&mut self, now: Duration) -> Option<ReceiverId> {
+        let mut others = self.receivers.values();
+        if now < self.keep_until || !others.any(|r| r.has_room(now)) {
+            return None;
+        }
+        let too_slow = self.receivers.iter().filter(|(_, r)| r.is_too_slow(now));
+        let rates = too_slow.filter_map(|(&id, r)| Some((id, r.pacer.as_ref()?.bandwidth()?)));
+        let (id, _) = rates.min_by(|(_, a), (_, b)| a.total_cmp(b))?;
+        let mut receiver = self.receivers.remove(&id)?;
+        let pacer = receiver.pacer.take();
+        let slow = LeftOut {
+            receiver,
+            usual_loss: pacer.map_or(0.0, |p| p.random_loss),
+            from: None,
+        };
+        self.left_out.insert(id, slow);
+        self.expected = self.expected.saturating_sub(1);
+        self.stop_expecting();
+        Some(id)
+    }
+
+    /// Receivers that are left out at the moment because of [`Self::set_min_rate`].
+    pub fn left_out(&self) -> impl Iterator<Item = ReceiverId> + '_ {
+        self.left_out.keys().copied()
     }
 
     /// A packet is being sent: this source symbol, or a coded packet.
@@ -875,14 +1109,20 @@ impl PacedGroup {
             })
         });
         receiver.on_feedback(&self.sent, feedback, missing, now);
+        receiver.compare_with(self.min_rate, now);
         self.stop_expecting();
     }
 
     /// Take a receiver out of account that has left.  Returns `false` if nothing was
     /// heard from such a receiver.  If it comes back, it is a new one.
     pub fn remove_receiver(&mut self, receiver: ReceiverId) -> bool {
+        if self.left_out.remove(&receiver).is_some() {
+            return true;
+        }
         let known = self.receivers.remove(&receiver).is_some();
         if known && self.receivers.is_empty() {
+            // Better slow ones than none.
+            self.left_out.clear();
             let pacer = Pacer::joining(self.sent.last, REPORT_DELAY);
             let mut unknown = Receiver::new(self.pacing.then_some(pacer));
             unknown.settled = self.sent.count;
@@ -891,7 +1131,8 @@ impl PacedGroup {
         known
     }
 
-    /// Receivers that feedback has come from, except those that were removed.
+    /// Receivers that feedback has come from, except those that were removed or are left
+    /// out.
     pub fn receiver_ids(&self) -> impl Iterator<Item = ReceiverId> + '_ {
         self.receivers.keys().copied()
     }
@@ -943,6 +1184,9 @@ impl PacedGroup {
         let (at, by_rate, limiting) = latest?;
         for (index, receiver) in all_mut(&mut self.unknown, &mut self.receivers).enumerate() {
             let ready = receiver.next_send(&self.sent) <= now;
+            if index == limiting && by_rate {
+                receiver.limited_at = Some(now);
+            }
             let Some(pacer) = &mut receiver.pacer else {
                 continue;
             };
