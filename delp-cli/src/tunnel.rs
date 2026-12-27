@@ -103,8 +103,8 @@ pub struct Config {
     pub gap_kbps: u32,
     /// Whether datagrams that wait at the same time may share a packet.
     pub sharing: bool,
-    /// Whether everything takes both links if there are two.
-    pub duplicate: bool,
+    /// How to use two links if there are two.
+    pub spread: Spread,
     /// Consider the other end gone after this long without a message.
     pub silence: Duration,
 }
@@ -541,12 +541,7 @@ async fn carry(
     let silence = cfg.silence;
     let batch = if cfg.sharing { BATCH } else { 1 };
     let mut allowance = Allowance::new(cfg.gap_kbps);
-    let session = if cfg.duplicate {
-        session.spread(Spread::Duplicate)
-    } else {
-        session
-    };
-    let (mut tx, rx) = session.split();
+    let (mut tx, rx) = session.spread(cfg.spread).split();
     let mut rx = rx
         .max_message_len(FLOW_LEN + MAX_DATAGRAM)
         .calm_feedback_interval(CALM_FEEDBACK);
