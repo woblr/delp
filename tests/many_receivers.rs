@@ -479,6 +479,74 @@ mod transport {
         }
     }
 
+    /// It gets whole messages from where it joined on, without anything having to be
+    /// repaired for it, also if a coded packet is the first that it sees.
+    #[tokio::test]
+    async fn a_receiver_can_join_later() {
+        const BEFORE: u32 = 200;
+        const AFTER: u32 = 50;
+        // Three symbols each.
+        let message = |n: u32| vec![n as u8; 2 * SYM];
+        for unordered in [false, true] {
+            let socket = bind().await;
+            let to_sender = socket.local_addr().unwrap();
+            let joined = Arc::new(AtomicUsize::new(usize::MAX));
+            let from = Arc::clone(&joined);
+            let lose =
+                move |receiver, packet| receiver == 1 && packet < from.load(Ordering::Relaxed);
+            let group = group(to_sender, 2, Duration::ZERO, lose).await;
+            let mut inboxes = group.members.into_iter().map(|(inbox, member)| {
+                let config = DecoderConfig::builder(SYM)
+                    .join_late(true)
+                    .unordered(unordered)
+                    .build()
+                    .unwrap();
+                let decoder = Decoder::new(config, LossAwareFeedbackPolicy::default());
+                FecReceiver::new(decoder, inbox, member)
+            });
+            let (mut first, mut second) = (inboxes.next().unwrap(), inboxes.next().unwrap());
+            tokio::spawn(async move { while first.recv_message().await.is_ok() {} });
+
+            let mut sender = FecSender::new(encoder(BackpressureMode::Reject), socket, group.addr);
+            for n in 0..BEFORE {
+                sender.send_message(&message(n)).await.unwrap();
+                sleep(Duration::from_millis(1)).await;
+                sender.recv_feedback().await.unwrap();
+            }
+            assert!(sender.flush(Duration::from_secs(10)).await.unwrap());
+            assert_eq!(sender.encoder().receiver_ids().count(), 1);
+
+            let receiving = tokio::spawn(async move {
+                let mut got = Vec::new();
+                while got.len() < AFTER as usize {
+                    got.push(second.recv_message().await.unwrap());
+                }
+                // Answers until the sender knows.
+                let _ = timeout(Duration::from_secs(1), second.recv_message()).await;
+                (got, second.symbols_lost())
+            });
+            // It misses the symbols of the next message, but not the coded packet after
+            // them.  That tells it nothing, and an answer would ask for everything.
+            let stats = sender.monitor().stats().sent;
+            let sent = (stats.symbols + stats.coded_packets) as usize;
+            joined.store(sent + 3, Ordering::Relaxed);
+            for n in 0..=AFTER {
+                sender.send_message(&message(n)).await.unwrap();
+                sender.send_coded().await.unwrap();
+                sleep(Duration::from_millis(20)).await;
+                sender.recv_feedback().await.unwrap();
+                let known = sender.encoder().receiver_ids().count();
+                assert_eq!(known, if n == 0 { 1 } else { 2 });
+            }
+            assert_eq!(sender.encoder().loss_rate(), 0.0);
+            assert!(sender.flush(Duration::from_secs(10)).await.unwrap());
+            let (got, lost) = receiving.await.unwrap();
+            let expected: Vec<_> = (1..=AFTER).map(message).collect();
+            assert_eq!(got, expected);
+            assert_eq!(lost, 0);
+        }
+    }
+
     #[tokio::test]
     async fn one_sender_repairs_different_losses() {
         let mut feedback = Vec::new();

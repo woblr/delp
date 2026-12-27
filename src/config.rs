@@ -285,6 +285,8 @@ pub struct DecoderConfig {
     pub(crate) unordered: bool,
     /// See [`DecoderConfigBuilder::gather_feedback`].
     pub(crate) gather_feedback: Option<(Duration, u64)>,
+    /// See [`DecoderConfigBuilder::join_late`].
+    pub(crate) join_late: bool,
 }
 
 impl DecoderConfig {
@@ -317,6 +319,9 @@ impl DecoderConfig {
     pub fn feedback_wait(&self) -> Option<Duration> {
         self.gather_feedback.map(|(wait, _)| wait)
     }
+    pub fn join_late(&self) -> bool {
+        self.join_late
+    }
 }
 
 /// Builder for [`DecoderConfig`].
@@ -330,6 +335,7 @@ pub struct DecoderConfigBuilder {
     max_wait: Option<Duration>,
     unordered: bool,
     gather_feedback: Option<(Duration, u64)>,
+    join_late: bool,
 }
 
 impl DecoderConfigBuilder {
@@ -343,6 +349,7 @@ impl DecoderConfigBuilder {
             max_wait: None,
             unordered: false,
             gather_feedback: None,
+            join_late: false,
         }
     }
 
@@ -444,6 +451,25 @@ impl DecoderConfigBuilder {
         self
     }
 
+    /// Begin with the first symbol that arrives, whatever was sent before it
+    /// (default: `false`, the stream begins with symbol 0).
+    ///
+    /// For receivers that join a stream which others already receive, or that are
+    /// started again in the middle of one.  Otherwise everything sent earlier counts
+    /// as missing: symbols are held back for it, and the sender is told of a loss of
+    /// nearly 100 % and repairs it for all receivers.
+    ///
+    /// Coded packets that arrive before the first symbol are ignored, and symbols that
+    /// it has overtaken are not delivered.  So if a receiver that is there from the
+    /// beginning loses the first packets, it does not get what was in them: leave this
+    /// off if it needs all.  The first symbol is acknowledged at once, as the sender
+    /// only keeps symbols for receivers that it has heard from.  See also
+    /// [`Decoder::has_started`](crate::codec::Decoder::has_started).
+    pub fn join_late(mut self, on: bool) -> Self {
+        self.join_late = on;
+        self
+    }
+
     pub fn build(self) -> Result<DecoderConfig> {
         if self.symbol_size == 0 || self.symbol_size > 65_535 {
             return Err(DelpError::InvalidSymbolSize(self.symbol_size));
@@ -457,6 +483,7 @@ impl DecoderConfigBuilder {
             max_wait: self.max_wait,
             unordered: self.unordered,
             gather_feedback: self.gather_feedback,
+            join_late: self.join_late,
         })
     }
 }

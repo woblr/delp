@@ -261,7 +261,7 @@ impl<P: FeedbackPolicy> FecReceiver<P> {
                 let feedback = self.queue(events);
                 if !feedback.is_empty() {
                     self.on_report();
-                } else if coded || self.report_at.is_some() {
+                } else if (coded || self.report_at.is_some()) && self.decoder.has_started() {
                     // Sooner if a symbol turns out to be missing by now.
                     self.report_at = [self.report_at, self.next_report()]
                         .into_iter()

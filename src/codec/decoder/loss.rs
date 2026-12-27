@@ -69,6 +69,11 @@ impl LossTracker {
         }
     }
 
+    /// Nothing before `id` counts.  Only for one that no source packet has come to.
+    pub fn start_at(&mut self, id: SourceSymbolId) {
+        self.next_expected = id;
+    }
+
     /// Take symbols for lost that have not come for too long as of `now`.
     pub fn settle(&mut self, now: Duration) {
         // Those with higher IDs were overtaken later, if not at the same time.
