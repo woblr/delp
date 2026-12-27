@@ -547,7 +547,6 @@ pub struct delp_decoder {
     current: Bytes,
     /// When to report on a repair packet that no feedback has followed yet.
     report_at: Option<Duration>,
-    symbols_lost: u64,
 }
 
 impl delp_decoder {
@@ -571,7 +570,6 @@ impl delp_decoder {
             feedback: VecDeque::new(),
             current: Bytes::new(),
             report_at: None,
-            symbols_lost: 0,
         })
     }
 
@@ -614,9 +612,7 @@ impl delp_decoder {
                     self.feedback.push_back(raw);
                     reported = true;
                 }
-                DecoderEvent::UnrecoverableGap { count, .. } => {
-                    self.symbols_lost += u64::from(count);
-                }
+                DecoderEvent::UnrecoverableGap { .. } => {}
             }
         }
         reported
@@ -762,5 +758,67 @@ pub unsafe extern "C" fn delp_decoder_poll_symbol(
 #[no_mangle]
 pub unsafe extern "C" fn delp_decoder_symbols_lost(decoder: *const delp_decoder) -> u64 {
     // SAFETY: the caller passes NULL or a valid pointer.
-    unsafe { decoder.as_ref() }.map_or(0, |d| d.symbols_lost)
+    unsafe { decoder.as_ref() }.map_or(0, |d| d.codec.stats().lost)
+}
+
+#[repr(C)]
+#[derive(Default)]
+#[allow(non_camel_case_types)]
+pub struct delp_stats {
+    pub received: u64,
+    pub recovered: u64,
+    pub lost: u64,
+    pub recovery_time_us: u64,
+    pub source_packets: u64,
+    pub coded_packets: u64,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn delp_decoder_stats(decoder: *const delp_decoder, stats: *mut delp_stats) {
+    if stats.is_null() {
+        return;
+    }
+    // SAFETY: the caller passes NULL or a valid pointer.
+    let now = unsafe { decoder.as_ref() }.map_or_else(delp_stats::default, |d| {
+        let stats = d.codec.stats();
+        delp_stats {
+            received: stats.received,
+            recovered: stats.recovered,
+            lost: stats.lost,
+            recovery_time_us: micros(stats.recovery_time),
+            source_packets: stats.source_packets,
+            coded_packets: stats.coded_packets,
+        }
+    });
+    // SAFETY: valid, but maybe not initialised yet.
+    unsafe { stats.write(now) };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn delp_decoder_recovery_quantile(
+    decoder: *const delp_decoder,
+    fraction: f64,
+    time_us: *mut u64,
+) -> c_int {
+    poll(|| {
+        // SAFETY: the caller passes NULL or valid pointers.
+        let times = unsafe { decoder.as_ref() }?.codec.stats().recovery_times;
+        let time = times.quantile(fraction)?;
+        if let Some(out) = unsafe { time_us.as_mut() } {
+            *out = micros(time);
+        }
+        Some(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn delp_decoder_recovered_within(
+    decoder: *const delp_decoder,
+    limit_us: u64,
+) -> u64 {
+    // SAFETY: the caller passes NULL or a valid pointer.
+    unsafe { decoder.as_ref() }.map_or(0, |d| {
+        let times = d.codec.stats().recovery_times;
+        times.within(Duration::from_micros(limit_us))
+    })
 }

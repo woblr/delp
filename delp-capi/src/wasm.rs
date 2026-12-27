@@ -1,10 +1,11 @@
 //! What JavaScript needs besides the C interface: memory to put arguments in, and
-//! a [`delp_config`] and [`delp_message`]s whose layout it can rely on.  See `delp-js/delp.mjs`.
+//! a [`delp_config`], [`delp_message`]s and [`delp_stats`] whose layout it can rely on.
+//! See `delp-js/delp.mjs`.
 
 use std::alloc::{alloc, dealloc, Layout};
 use std::mem::{offset_of, size_of};
 
-use crate::{delp_config, delp_message};
+use crate::{delp_config, delp_message, delp_stats};
 
 /// Enough for all types in the interface.
 const ALIGN: usize = 8;
@@ -49,4 +50,11 @@ const _: () = {
     assert!(size_of::<delp_message>() == 8);
     assert!(offset_of!(delp_message, data) == 0);
     assert!(offset_of!(delp_message, len) == 4);
+    assert!(size_of::<delp_stats>() == 48);
+    assert!(offset_of!(delp_stats, received) == 0);
+    assert!(offset_of!(delp_stats, recovered) == 8);
+    assert!(offset_of!(delp_stats, lost) == 16);
+    assert!(offset_of!(delp_stats, recovery_time_us) == 24);
+    assert!(offset_of!(delp_stats, source_packets) == 32);
+    assert!(offset_of!(delp_stats, coded_packets) == 40);
 };

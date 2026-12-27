@@ -128,6 +128,7 @@ pub use error::{DelpError, Result};
 
 pub use codec::{
     Decoder, DecoderEvent, DecoderStats, DefaultDecoder, DefaultEncoder, Encoder, EncoderOutput,
+    RecoveryTimes,
 };
 
 pub use policy::{

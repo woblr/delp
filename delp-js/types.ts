@@ -2,7 +2,7 @@
 // delp.d.mts declares.
 
 import { DelpError, load } from "./delp.mjs";
-import type { Decoder, DecoderOptions, Delp, Encoder, EncoderOptions } from "./delp.mjs";
+import type { Decoder, DecoderOptions, DecoderStats, Delp, Encoder, EncoderOptions } from "./delp.mjs";
 
 export async function use(channel: { send(data: Uint8Array): void }): Promise<void> {
   const delp: Delp = await load(fetch("delp.wasm"));
@@ -27,6 +27,9 @@ export async function use(channel: { send(data: Uint8Array): void }): Promise<vo
   const id: number | undefined = decoder.pollSymbol()?.id;
   const rest: number = encoder.unacknowledged + encoder.lossRate + decoder.symbolsLost;
   console.log(times, id, rest, decoder.pollMessage(), decoder.pollFeedback());
+  const stats: DecoderStats = decoder.stats();
+  const slowest: number | null = decoder.recoveryQuantile(0.99);
+  console.log(stats.recovered - decoder.recoveredWithin(50), stats.recoveryTime, slowest);
   // @ts-expect-error: no such strategy.
   new delp.Encoder({ strategy: "random" });
   encoder.free();

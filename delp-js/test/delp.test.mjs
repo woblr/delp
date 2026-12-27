@@ -225,6 +225,42 @@ test("deadlines", () => {
   assert.equal(decoder.symbolsLost, 1);
 });
 
+test("statistics", () => {
+  const encoder = new simd.Encoder({ symbolSize: 4, fec: [0, 1] });
+  const decoder = new simd.Decoder({ symbolSize: 4 });
+  const nothing = {
+    received: 0,
+    recovered: 0,
+    lost: 0,
+    recoveryTime: 0,
+    sourcePackets: 0,
+    codedPackets: 0,
+  };
+  assert.deepEqual(decoder.stats(), nothing);
+  assert.equal(decoder.recoveryQuantile(0.99), null);
+  const packets = [1, 2, 3].map((i) => {
+    encoder.sendSymbol(Uint8Array.of(i, i, i, i));
+    return encoder.pollPacket(0);
+  });
+  encoder.repair();
+  decoder.receive(packets[0], 1000);
+  decoder.receive(packets[2], 1010);
+  decoder.receive(packets[2], 1011);
+  decoder.receive(encoder.pollPacket(0), 1030.5);
+  assert.deepEqual(decoder.stats(), {
+    received: 2,
+    recovered: 1,
+    lost: 0,
+    recoveryTime: 20.5,
+    sourcePackets: 3,
+    codedPackets: 1,
+  });
+  const longest = decoder.recoveryQuantile(1);
+  assert.ok(longest >= 20.5 && longest <= 25.625, `${longest}`);
+  assert.deepEqual([10, 20, longest].map((ms) => decoder.recoveredWithin(ms)), [0, 0, 1]);
+  assert.throws(() => decoder.recoveryQuantile(99), RangeError);
+});
+
 test("acknowledgments empty the window", () => {
   const encoder = new simd.Encoder({ window: 2 });
   const decoder = new simd.Decoder();

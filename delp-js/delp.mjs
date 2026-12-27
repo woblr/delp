@@ -293,6 +293,31 @@ export async function load(source) {
       return Number(wasm.delp_decoder_symbols_lost(this.#handle.at));
     }
 
+    stats() {
+      wasm.delp_decoder_stats(this.#handle.at, OUT);
+      const stats = view();
+      const field = (offset) => Number(stats.getBigUint64(OUT + offset, true));
+      return {
+        received: field(0),
+        recovered: field(8),
+        lost: field(16),
+        recoveryTime: field(24) / 1000,
+        sourcePackets: field(32),
+        codedPackets: field(40),
+      };
+    }
+
+    recoveryQuantile(fraction) {
+      if (!(fraction >= 0 && fraction <= 1)) {
+        throw new RangeError("fraction must be a number from 0 to 1");
+      }
+      return wasm.delp_decoder_recovery_quantile(this.#handle.at, fraction, OUT) ? time() : null;
+    }
+
+    recoveredWithin(limit) {
+      return Number(wasm.delp_decoder_recovered_within(this.#handle.at, micros("limit", limit)));
+    }
+
     free() {
       this.#handle.free();
     }
