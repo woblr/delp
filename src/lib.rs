@@ -126,7 +126,9 @@ pub mod transport;
 pub use config::{BackpressureMode, DecoderConfig, EncoderConfig, Field, MatrixStrategy};
 pub use error::{DelpError, Result};
 
-pub use codec::{Decoder, DecoderEvent, DefaultDecoder, DefaultEncoder, Encoder, EncoderOutput};
+pub use codec::{
+    Decoder, DecoderEvent, DecoderStats, DefaultDecoder, DefaultEncoder, Encoder, EncoderOutput,
+};
 
 pub use policy::{
     CodedSymbolId, CongestionControl, FecRateController, FeedbackPolicy, ReceiverAckState,

@@ -55,6 +55,29 @@ pub enum DecoderEvent {
     },
 }
 
+/// What a [`Decoder`] has received so far and made of it.
+///
+/// `received + recovered + lost` is the number of symbols whose fate is known.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DecoderStats {
+    /// Symbols that arrived by themselves.
+    pub received: u64,
+    /// Symbols obtained from coded packets, as they were lost on the way or late.
+    pub recovered: u64,
+    /// Symbols given up on.
+    pub lost: u64,
+    /// How long the recovered ones were missing, added up: from the arrival of the
+    /// first symbol after each of them to its recovery.  More than two seconds may
+    /// count as two.  Zero if the decoder is not told the time.
+    pub recovery_time: Duration,
+    /// Valid source packets.  Those beyond `received` were repetitions, or came when
+    /// the symbol had been recovered or given up on.
+    pub source_packets: u64,
+    /// Valid coded packets.
+    pub coded_packets: u64,
+}
+
 /// Delivered symbols kept for decoding when the encoder's window minimum is
 /// unknown.  Comfortably more than a full SACK vector plus a full window, the
 /// furthest back a window can reach with one receiver.
@@ -83,7 +106,7 @@ pub struct Decoder<P: FeedbackPolicy> {
     /// Missing symbols as of the last time that the policy was asked.
     missing_seen: u32,
     feedback_policy: P,
-    packets_received: u64,
+    stats: DecoderStats,
     /// Latest time given by the caller.
     now: Duration,
     /// Symbols in `buffer` in order of arrival, for `max_wait`.  May contain
@@ -109,7 +132,7 @@ impl<P: FeedbackPolicy> Decoder<P> {
             loss: LossTracker::default(),
             missing_seen: 0,
             feedback_policy,
-            packets_received: 0,
+            stats: DecoderStats::default(),
             now: Duration::ZERO,
             held: VecDeque::new(),
             fresh: Vec::new(),
@@ -126,7 +149,7 @@ impl<P: FeedbackPolicy> Decoder<P> {
         let id = pkt.source_symbol_id;
         trace!(id, "received source packet");
         self.loss.on_source(id, self.now);
-        self.packets_received += 1;
+        self.stats.source_packets += 1;
 
         // No coded packet can span further back than this, so anything older
         // has left the encoder's reach even if no coded packet says so.
@@ -135,7 +158,7 @@ impl<P: FeedbackPolicy> Decoder<P> {
         if !self.known.contains_key(&id) {
             let data = Bytes::from(self.padded(pkt.payload).into_owned());
             let recovered = self.matrix.add_known_source(id, &data)?;
-            self.store(id, data);
+            self.stats.received += u64::from(self.store(id, data));
             self.absorb_recovered(recovered);
         }
 
@@ -147,7 +170,7 @@ impl<P: FeedbackPolicy> Decoder<P> {
         self.check_size(&pkt.header, pkt.payload)?;
 
         trace!(coded_id = pkt.coded_symbol_id, "received coded packet");
-        self.packets_received += 1;
+        self.stats.coded_packets += 1;
 
         let recovered = self
             .matrix
@@ -232,7 +255,11 @@ impl<P: FeedbackPolicy> Decoder<P> {
         self.loss.loss_rate()
     }
     pub fn packets_received(&self) -> u64 {
-        self.packets_received
+        self.stats.source_packets + self.stats.coded_packets
+    }
+    /// What has arrived, been recovered and been lost so far.
+    pub fn stats(&self) -> DecoderStats {
+        self.stats
     }
 
     // ── Internals ────────────────────────────────────────────────────────
@@ -263,22 +290,27 @@ impl<P: FeedbackPolicy> Decoder<P> {
         self.encoder_win_min = self.encoder_win_min.max(first);
     }
 
-    fn store(&mut self, id: SourceSymbolId, data: Bytes) {
+    /// Returns whether the symbol was still wanted.
+    fn store(&mut self, id: SourceSymbolId, data: Bytes) -> bool {
         self.known.insert(id, data.clone());
-        if !self.config.unordered {
-            self.buffer.insert(id, data);
-        } else if self.buffer.insert(id, data.clone()) {
+        let copy = self.config.unordered.then(|| data.clone());
+        let wanted = self.buffer.insert(id, data);
+        if let (true, Some(data)) = (wanted, copy) {
             self.fresh.push((id, data));
         }
         if self.config.max_wait.is_some() && self.buffer.contains(id) {
             self.held.push_back((self.now, id));
         }
+        wanted
     }
 
     fn absorb_recovered(&mut self, recovered: Vec<(SourceSymbolId, Bytes)>) {
         for (id, data) in recovered {
             debug!(id, "recovered source symbol");
-            self.store(id, data);
+            if self.store(id, data) {
+                self.stats.recovered += 1;
+                self.stats.recovery_time += self.loss.missing_for(id, self.now);
+            }
         }
     }
 
@@ -341,6 +373,7 @@ impl<P: FeedbackPolicy> Decoder<P> {
     /// deliver what follows.
     fn skip_to(&mut self, resume: SourceSymbolId, events: &mut Vec<DecoderEvent>) {
         let first_missing = self.buffer.next_delivery_id;
+        self.stats.lost += u64::from(resume - first_missing);
         events.push(DecoderEvent::UnrecoverableGap {
             first_missing,
             count: resume - first_missing,
@@ -421,7 +454,7 @@ impl<P: FeedbackPolicy> Decoder<P> {
             self.loss.loss_rate(),
             &acked,
         );
-        pkt.cci = (self.packets_received as u32).to_be_bytes().to_vec();
+        pkt.cci = (self.packets_received() as u32).to_be_bytes().to_vec();
         pkt.serialise()
     }
 
@@ -446,7 +479,7 @@ impl<P: FeedbackPolicy> Decoder<P> {
     fn make_state(&self) -> DecoderState {
         DecoderState {
             next_delivery_id: self.buffer.next_delivery_id,
-            packets_received: self.packets_received,
+            packets_received: self.packets_received(),
             loss_rate: self.loss.loss_rate(),
             nb_missing_src: self.count_missing(),
             nb_not_used_coded: self.matrix.rows_from(self.buffer.next_delivery_id) as u32,

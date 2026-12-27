@@ -199,6 +199,7 @@ proptest! {
         let (mut ordered, mut unordered) = (decoder(false), decoder(true));
         let (mut in_order, mut delivered) = (BTreeSet::new(), BTreeSet::new());
         let (mut gaps, mut same_gaps) = (Vec::new(), Vec::new());
+        let mut by_themselves = 0;
         for (now, p) in &arrivals {
             let source = match DelpPacket::parse(p) {
                 Ok(DelpPacket::Source(p)) => Some(p.source_symbol_id),
@@ -234,6 +235,7 @@ proptest! {
             }
             prop_assert_eq!(feedback, same_feedback);
             prop_assert!(missing.is_none_or(|id| delivered.contains(&id)));
+            by_themselves += u64::from(missing.is_some());
             prop_assert_eq!(ordered.next_delivery_id(), unordered.next_delivery_id());
             prop_assert_eq!(ordered.next_deadline(), unordered.next_deadline());
             prop_assert!(in_order.is_subset(&delivered));
@@ -242,6 +244,13 @@ proptest! {
         let next = ordered.next_delivery_id();
         prop_assert!(delivered.range(..next).eq(&in_order));
         prop_assert!(gaps.iter().all(|id| !delivered.contains(id)));
+
+        let stats = unordered.stats();
+        prop_assert_eq!(stats, ordered.stats());
+        prop_assert_eq!(stats.received, by_themselves);
+        prop_assert_eq!(stats.received + stats.recovered, delivered.len() as u64);
+        prop_assert_eq!(stats.lost, gaps.len() as u64);
+        prop_assert_eq!(stats.source_packets + stats.coded_packets, arrivals.len() as u64);
     }
 
     /// Whatever the network does to valid packets, what is delivered is

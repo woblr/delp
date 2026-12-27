@@ -322,6 +322,10 @@ struct TunnelOptions {
     /// Connect anew after this many seconds without a sign of the other end.
     #[arg(long, default_value = "10")]
     timeout_secs: u64,
+    /// Print every this many seconds what each session has sent, received and
+    /// repaired since the last time (0: never).
+    #[arg(long, default_value = "0", value_name = "SECS")]
+    stats_secs: u64,
 }
 
 impl TunnelOptions {
@@ -340,6 +344,7 @@ impl TunnelOptions {
                 _ => Spread::Switch,
             },
             silence: Duration::from_secs(self.timeout_secs),
+            stats_every: Duration::from_secs(self.stats_secs),
         })
     }
 }

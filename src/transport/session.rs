@@ -32,7 +32,7 @@ use crate::policy::{CongestionControl, FecRateController, FeedbackPolicy, Window
 use super::channel::Channel;
 use super::demux::{self, Link};
 use super::handshake::{shake_hands, Envelope, Established};
-use super::{FecReceiver, FecSender, TransportResult};
+use super::{FecReceiver, FecSender, Monitor, TransportResult};
 #[cfg(feature = "secure")]
 use super::{Listener, SecondLink};
 
@@ -181,6 +181,11 @@ where
     #[cfg(feature = "secure")]
     pub fn has_two_links(&self) -> bool {
         self.channel.routes().two_work()
+    }
+
+    /// Shows what the session has carried and repaired, also after [`Self::split`].
+    pub fn monitor(&self) -> Monitor {
+        self.sender.monitor()
     }
 
     // ── Split ─────────────────────────────────────────────────────────────

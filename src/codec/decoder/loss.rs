@@ -104,6 +104,16 @@ impl LossTracker {
         self.waiting.iter().map(until)
     }
 
+    /// How long symbols after this one have been arriving without it.  Not much more
+    /// than [`Self::MEMORY`] is remembered.
+    pub fn missing_for(&self, id: SourceSymbolId, now: Duration) -> Duration {
+        match self.waiting.get(&id).or_else(|| self.lost.get(&id)) {
+            Some(&since) => now.saturating_sub(since),
+            None if id < self.next_expected => Self::MEMORY,
+            None => Duration::ZERO,
+        }
+    }
+
     fn lost(&self) -> u64 {
         self.expected.saturating_sub(self.received)
     }
