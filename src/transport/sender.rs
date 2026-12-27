@@ -46,6 +46,7 @@ use super::channel::Channel;
 use super::contact::Contact;
 use super::demux::{self, Link};
 use super::monitor::Monitor;
+use super::silence::Silence;
 use super::{TransportError, TransportResult};
 
 // ── FecSender ────────────────────────────────────────────────────────────
@@ -94,6 +95,8 @@ struct Path {
     contact: Contact,
     /// That of the channel.
     monitor: Monitor,
+    /// See [`FecSender::forget_silent_after`].
+    silence: Option<Silence>,
 }
 
 impl Path {
@@ -105,6 +108,7 @@ impl Path {
             bytes_sent: 0,
             contact: channel.contact.clone(),
             monitor: channel.monitor.clone(),
+            silence: None,
         }
     }
 
@@ -117,11 +121,21 @@ impl Path {
         self.packets.on_send(source, now);
         if source.is_none() {
             self.contact.on_ask();
+            if let Some(silence) = &mut self.silence {
+                silence.on_ask();
+            }
             if self.coded_at.len() >= MAX_TIMED {
                 self.coded_at.pop_front();
             }
             self.coded_at.push_back(now);
         }
+    }
+
+    /// Receivers that seem to have left, now that this one has reported.
+    fn gone(&mut self, from: ReceiverId) -> Vec<ReceiverId> {
+        let now = self.epoch.elapsed();
+        let silence = self.silence.as_mut();
+        silence.map_or_else(Vec::new, |s| s.on_feedback(from, now))
     }
 
     /// `missing` symbols are not acknowledged by this receiver after this feedback.
@@ -301,6 +315,32 @@ where
         self
     }
 
+    /// With several receivers, stop waiting for one that has not answered for `limit`
+    /// while others have (default: off).
+    ///
+    /// With [`AllAckPolicy`](crate::policy::AllAckPolicy) and
+    /// [`BackpressureMode::Reject`], one that leaves without a word otherwise holds up
+    /// the others for good as soon as the window is full, and
+    /// [`flush`](Self::flush) until its time is up.  This calls
+    /// [`Encoder::remove_receiver`] for it.
+    ///
+    /// Only the time in which others answer coded packets counts, and at least 16
+    /// answers.  So nobody is removed because the sender itself was cut off for a
+    /// while, nor the only receiver there is, nor one that was never heard from (see
+    /// [`Encoder::expect_receivers`]).
+    ///
+    /// One that was cut off alone and comes back is counted again from its next
+    /// feedback on, but may have missed symbols for good.  `limit` should be as long as
+    /// the longest such outage to get over, and several times the longest round trip
+    /// plus the time that receivers take to answer: see
+    /// [`FecReceiver::feedback_delay`](super::FecReceiver::feedback_delay), which must
+    /// not be `None`, and
+    /// [`calm_feedback_interval`](super::FecReceiver::calm_feedback_interval).
+    pub fn forget_silent_after(mut self, limit: Duration) -> Self {
+        self.path.silence = Some(Silence::new(limit));
+        self
+    }
+
     /// How to use two links, if there are two (default: [`Spread::Switch`]).  Concerns
     /// what this end sends; the other end decides for itself.  See
     /// [`DelpSession::add_link`](super::DelpSession::add_link).
@@ -412,7 +452,8 @@ where
     ///
     /// Processes feedback by itself.  While the window is full and backpressure
     /// is [`BackpressureMode::Reject`], this waits for the receiver, for as long
-    /// as it takes: use a timeout if the receiver may be gone.  If that cancels
+    /// as it takes: use a timeout if the receiver may be gone, or
+    /// [`Self::forget_silent_after`] if one of several may be.  If a timeout cancels
     /// this in the middle of a message, the receiver drops the message and goes
     /// on with the next one.
     pub async fn send_message(&mut self, message: &[u8]) -> TransportResult<()> {
@@ -864,6 +905,12 @@ where
         self
     }
 
+    /// See [`FecSender::forget_silent_after`].
+    pub fn forget_silent_after(mut self, limit: Duration) -> Self {
+        self.inner = self.inner.forget_silent_after(limit);
+        self
+    }
+
     /// How long closing waits for the receiver to acknowledge everything
     /// (default: 1 s).  It succeeds either way; if symbols are left in the
     /// window of `inner().encoder()`, they were not acknowledged in time.
@@ -984,6 +1031,9 @@ where
 {
     let fp = FeedbackPacket::parse(raw).ok()?;
     encoder.handle_feedback(from, &fp);
+    for gone in path.gone(from) {
+        encoder.remove_receiver(gone);
+    }
     let missing = encoder.unacknowledged_by(from);
     path.on_feedback(from, &fp, missing);
     // Not before that: the last receiver that was expected is no late one.

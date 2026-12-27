@@ -42,6 +42,7 @@ mod secure;
 mod secure_socket;
 pub mod sender;
 pub mod session;
+mod silence;
 
 pub use crate::pace::Pacer;
 pub use contact::Contact;

@@ -542,8 +542,9 @@ where
     /// Needed with several receivers if the window can fill up, that is with
     /// [`AllAckPolicy`](crate::policy::AllAckPolicy) and
     /// [`BackpressureMode::Reject`]: then nothing more is sent, and a receiver that
-    /// has left is never found out by its silence.  If it was not gone after all,
-    /// its next feedback brings it back.
+    /// has left is never found out by its silence.
+    /// `FecSender::forget_silent_after` does this for it.  If it was not gone after
+    /// all, its next feedback brings it back.
     ///
     /// Returns `false` if nothing was heard from such a receiver.
     pub fn remove_receiver(&mut self, receiver_id: ReceiverId) -> bool {
