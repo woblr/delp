@@ -8,7 +8,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 2. **An independent review of the encryption.** The primitives are established ones, the handshake around them is delp's own. An established protocol such as Noise would replace it, but it needs the two ends to agree on who starts.
 3. **AVX-512, and faster code for other architectures.** The GFNI kernel uses 32-byte vectors; 64-byte ones need Rust 1.89 for the target feature. On aarch64 GF(2⁴) still goes through fewer than 48 symbols one by one. 32-bit ARM, RISC-V and others look up every byte in tables: the faster portable code reads 64 bits at any address, which some of them cannot do in one step, and was not measured there. CI has no guaranteed GFNI: some of its x86-64 runners have it and some do not, and the kernel is only tested on those that do.
 4. **JavaScript in real browsers.** `delp-js` is only tested in Node.js, over a simulated link. Missing are a run in browsers over WebRTC or WebTransport, where timers are coarser than pacing would like, and a package on npm. Rust's own tests do not run on WebAssembly either; a test compares the SIMD code with the portable one instead.
-5. **More for `delp tunnel`.** A serving end decrypts the datagrams of all other ends in one task, which has not been measured with many busy ones. With 10 datagrams per second, filling gaps between them made no clear difference, and each takes about 3.7 packets. Real VPNs, games and links are untested.
+5. **More for `delp tunnel`.** One task still reads the datagrams of all other ends, one system call each; Linux could hand over several at once (`recvmmsg`, GRO). How many a serving end takes on Linux was not measured. With 48 or more busy ends on one Mac, a sending socket sometimes failed with `EPIPE`, which ended its session; the cause is not known. With 10 datagrams per second, filling gaps between them made no clear difference, and each takes about 3.7 packets. Real VPNs, games and links are untested.
 6. **Two links in real networks.** Sessions and `delp tunnel` can use two links (below), but only emulated ones were tried. It still takes about half a second to notice that a link has failed in one direction only: a symbol has to be missed first, then an answer, and then two more. After an outage, `--max-overhead` also slows down the repair of what it cost: with 2 instead of 0.5, the p99 latency went from 601 to 376 ms where the links failed in turn (one run). Pacing measures two links as if they were one. `Spread::Balance` left fewer symbols late than the default in most simulations and all emulated links (below); before it becomes the default it should be tried on real links, whose delays vary more. Next to a much slower link it sends twice as many repair packets as `Switch`, mostly because it prefers the faster one even where that loses more (below). If a session of the tunnel began over the second link, that one's socket is not opened anew when its address changes. On macOS and Windows a link has to be given by its address, not by the name of its interface.
 
 ## Done
@@ -432,6 +432,16 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | 2040, 1000, 2 % | 36.6 → 9.1 µs | 2.64 → 1.95 µs |
 
   Nothing else changes: five simulations print exactly the same as before. `cargo bench --bench codec_bench handle_feedback` measures the sender's part.
+- A listener decrypts in several tasks when it falls behind. One task read the socket and decrypted for all sessions; beyond what it could take, more load even meant that less arrived. Now each session gets a task for its own datagrams while others already wait in the socket; otherwise nothing changes. The order is kept, and a datagram that belongs to another session finds it as before. 32 peers with symbols of 1200 bytes, all on one Apple M1 (`examples/many_peers.rs`), symbols per second that arrived:
+
+  | Sent per second | Before | Now | Before, machine busy | Now, machine busy |
+  |---|---|---|---|---|
+  | 128 000 | 128 000 | 128 000 | 42 900 | 103 500 |
+  | 160 000 | 156 700 | 160 000 | 38 700 | 90 900 |
+  | 192 000 | 131 400 | 192 100 | 40 100 | 91 400 |
+  | 256 000 | 100 400 | 154 100 | 34 300 | 83 300 |
+
+  The first two columns are one run each, the others the median of three interleaved ones while another program used most of the CPU. It takes more CPU time where it steps in: 42 % more at 128 000 per second, where the old way was still enough. At 32 000 per second everything arrived either way. A `current_thread` runtime works as before.
 
 ## Tried or considered, not worth it for now
 

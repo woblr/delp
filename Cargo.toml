@@ -50,6 +50,10 @@ harness = false
 name    = "codec_bench"
 harness = false
 
+[[example]]
+name              = "many_peers"
+required-features = ["secure"]
+
 # For delp-js, where size matters too.
 [profile.wasm]
 inherits      = "release"
