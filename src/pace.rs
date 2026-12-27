@@ -805,10 +805,6 @@ impl PacedGroup {
         }
     }
 
-    pub(crate) fn is_pacing(&self) -> bool {
-        self.pacing
-    }
-
     /// Send no more than a few packets at first until `count` receivers have been heard
     /// from, or the others do not seem to come (default: 0, for not waiting).  Call this
     /// before the first packet, like
@@ -959,6 +955,14 @@ impl PacedGroup {
             }
         }
         Some(at)
+    }
+}
+
+/// What only the async transport asks for.
+#[cfg(feature = "async")]
+impl PacedGroup {
+    pub(crate) fn is_pacing(&self) -> bool {
+        self.pacing
     }
 
     /// When the latest packet was sent.
