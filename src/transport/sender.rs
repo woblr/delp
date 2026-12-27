@@ -281,7 +281,7 @@ where
         let now = self.path.epoch.elapsed();
         match source {
             Some(id) => {
-                let before = self.links.on_second();
+                let before = self.links.doubts();
                 let via = self.links.symbol(id, now);
                 self.doubt_if_changed(before);
                 via
@@ -290,10 +290,10 @@ where
         }
     }
 
-    /// Symbols leave a link if it has lost something or was silent, so it may have
-    /// failed.  `before` tells whether they took the second one until now.
-    fn doubt_if_changed(&self, before: bool) {
-        if self.links.on_second() != before {
+    /// A link that has lost something or was silent may have failed.  `before` is
+    /// what [`TwoLinks::doubts`] was until now.
+    fn doubt_if_changed(&self, before: u32) {
+        if self.links.doubts() != before {
             self.channel.on_doubt();
         }
     }
@@ -675,7 +675,7 @@ where
         };
         if demux::is_feedback(raw) {
             let from = receiver_at(src, &self.channel, self.receiver_id);
-            let before = self.links.on_second();
+            let before = self.links.doubts();
             let processed = ingest_feedback(
                 &mut self.encoder,
                 &mut self.path,
@@ -696,7 +696,7 @@ where
 
     fn ingest(&mut self, raw: &[u8], src: SocketAddr) -> bool {
         let from = receiver_at(src, &self.channel, self.receiver_id);
-        let before = self.links.on_second();
+        let before = self.links.doubts();
         let processed = ingest_feedback(
             &mut self.encoder,
             &mut self.path,

@@ -251,6 +251,23 @@ async fn duplicates_bridge_an_outage_without_delay() {
     }
 }
 
+/// Both links are used while they work, and an outage of either is bridged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn balance_takes_both_links_and_goes_on_when_either_fails() {
+    let (client, served, relays) = pair(true).await;
+    let client = client.spread(Spread::Balance);
+    let before = relays.each_ref().map(|r| r.carried.load(Ordering::Relaxed));
+    let times = stream(client, served, OUTAGES, outages(&relays)).await;
+    let max = times.iter().max().unwrap();
+    let late = later_than(800, &times);
+    println!("late: {late} of {}, longest delay: {max:?}", times.len());
+    assert!(late < 10, "{late}, {max:?}");
+    for (relay, before) in relays.iter().zip(before) {
+        let carried = relay.carried.load(Ordering::Relaxed) - before;
+        assert!(carried > times.len() as u64 / 4, "{carried}");
+    }
+}
+
 /// Without a listener, both ends read their own sockets.
 #[tokio::test]
 async fn an_accepted_session_has_two_links_too() {

@@ -40,6 +40,8 @@ pub enum Spread {
     /// Symbols one link until one of them is lost or nothing is heard of them, and
     /// then the other; coded packets the one that symbols do not take.
     Switch,
+    /// Symbols the links in turn while both are good, or else mostly the better one.
+    Balance,
     /// Every packet takes both.
     Duplicate,
 }
@@ -238,7 +240,7 @@ struct Links {
     second: Option<(Spread, Channel)>,
     /// The last packet took the second one.
     on_second: bool,
-    /// Chooses with [`Spread::Switch`].
+    /// Chooses with [`Spread::Switch`] and [`Spread::Balance`].
     chooser: TwoLinks,
 }
 
@@ -249,6 +251,10 @@ impl Links {
             let channel = Channel::new(sc, link.loss, link.burst, link.delay_us, seed);
             (link.spread, channel)
         });
+        let spread = match sc.second_link {
+            Some(link) if link.spread == Spread::Balance => delp::links::Spread::Balance,
+            _ => delp::links::Spread::Switch,
+        };
         Self {
             first: Channel::new(sc, sc.loss, sc.burst, sc.delay_us, seed),
             second,
@@ -256,7 +262,7 @@ impl Links {
             on_second: sc
                 .second_link
                 .is_some_and(|l| l.spread == Spread::Alternate),
-            chooser: TwoLinks::new(delp::links::Spread::Switch),
+            chooser: TwoLinks::new(spread),
         }
     }
 
@@ -267,7 +273,7 @@ impl Links {
             return [Some(self.first.send(now)), None];
         };
         let (on_first, on_second) = match spread {
-            Spread::Switch => {
+            Spread::Switch | Spread::Balance => {
                 let time = Duration::from_micros(now);
                 let via = match symbol {
                     Some(id) => self.chooser.symbol(id, time),
@@ -683,6 +689,7 @@ mod tests {
         assert_eq!(taken(Spread::Repair), [FIRST, FIRST, SECOND, FIRST]);
         assert_eq!(taken(Spread::Switch), [FIRST, FIRST, SECOND, FIRST]);
         assert_eq!(taken(Spread::Alternate), [FIRST, SECOND, FIRST, SECOND]);
+        assert_eq!(taken(Spread::Balance), [SECOND, FIRST, SECOND, SECOND]);
         assert_eq!(taken(Spread::Duplicate), [BOTH; 4]);
     }
 
@@ -725,6 +732,56 @@ mod tests {
         assert!(overhead < 0.15);
         assert!(doubled < alone / 5.0);
         assert!(overhead_doubled > 1.0);
+    }
+
+    /// Short bursts take only half of the symbols, for as many packets, and an outage
+    /// or a bad link costs no more than if symbols take one link.
+    #[test]
+    fn balance_loses_fewer_symbols_to_bursts() {
+        let run = |spread, loss, burst_ms: f64, second_loss| {
+            let sc = Scenario {
+                symbols: 10_000,
+                window: 256,
+                loss,
+                burst_us: Some(burst_ms * 1000.0),
+                second_link: Some(SecondLink {
+                    spread,
+                    loss: second_loss,
+                    burst: 1.0,
+                    delay_us: 25_000,
+                }),
+                rate: Rate::Hybrid(1.25),
+                feedback_every: 32,
+                feedback_busy: Some(4),
+                delay_us: 25_000,
+                unordered: true,
+                repair_at_once: true,
+                ..scenario()
+            };
+            let r = simulate_many(&sc, MatrixStrategy::Vandermonde, 20).unwrap();
+            (r.unusable(100_000), r.overhead())
+        };
+        let run = &run;
+        // Loss, duration of a burst in ms, loss of the second link; largest share of
+        // what is late with `Switch`.
+        let cases = [
+            (0.1, 10.0, 0.1, 0.85),
+            (0.05, 50.0, 0.05, 0.7),
+            (0.05, 500.0, 0.05, 0.9),
+            (0.3, 10.0, 0.01, 0.6),
+        ];
+        let results = std::thread::scope(|scope| {
+            let runs = cases.map(|(loss, burst, second, _)| {
+                [Spread::Switch, Spread::Balance]
+                    .map(|spread| scope.spawn(move || run(spread, loss, burst, second)))
+            });
+            runs.map(|both| both.map(|run| run.join().unwrap()))
+        });
+        println!("late and overhead, switch and balance: {results:?}");
+        for ((.., share), [switch, balance]) in cases.iter().zip(results) {
+            assert!(balance.0 < switch.0 * share, "{balance:?}, {switch:?}");
+            assert!(balance.1 < switch.1 + 0.02, "{balance:?}, {switch:?}");
+        }
     }
 
     #[test]

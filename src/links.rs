@@ -1,10 +1,16 @@
 //! [`TwoLinks`] — which of two links between the same ends each packet takes.
 
+mod balance;
+
 use alloc::collections::VecDeque;
 use core::time::Duration;
 
 use crate::policy::SourceSymbolId;
 use crate::wire::FeedbackPacket;
+use balance::Balance;
+
+/// How long to wait for an acknowledgement before anything was acknowledged.
+const FIRST_PATIENCE: Duration = Duration::from_secs(1);
 
 /// How a sender uses two links, for example Wi-Fi and a mobile network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -15,6 +21,13 @@ pub enum Spread {
     /// link.
     #[default]
     Switch,
+    /// Symbols take the links in turn while both are good.  Once one of them loses
+    /// something, is much slower or loses much more than the other, they take that
+    /// one, except for a few that show when both are good again.  A burst of losses
+    /// then only takes half of the symbols, for about as many packets as with
+    /// `Switch`.  If the links are not equally fast, it prefers the faster one, which
+    /// can take more packets when that one loses more.
+    Balance,
     /// Every packet takes both links.  Loses the least, for twice the packets.
     Duplicate,
 }
@@ -64,6 +77,10 @@ pub struct TwoLinks {
     answer_time: Option<Duration>,
     /// When `answer_time` was last updated.
     learned: Duration,
+    /// Decides with [`Spread::Balance`].
+    balance: Balance,
+    /// How often a link has given cause for doubt.
+    doubts: u32,
 }
 
 impl Default for TwoLinks {
@@ -75,8 +92,6 @@ impl Default for TwoLinks {
 impl TwoLinks {
     /// Symbols remembered at most.  Without feedback nothing else removes them.
     const MAX_TIMED: usize = 2048;
-    /// Patience before anything was acknowledged, and at most.
-    const FIRST_PATIENCE: Duration = Duration::from_secs(1);
     /// In the order of the time after which `answer_time` is forgotten.
     const MEMORY: Duration = Duration::from_secs(10);
     /// Longest time for which coded packets avoid a link after it was silent.
@@ -94,6 +109,8 @@ impl TwoLinks {
             min_rtt: None,
             answer_time: None,
             learned: Duration::ZERO,
+            balance: Balance::default(),
+            doubts: 0,
         }
     }
 
@@ -101,26 +118,40 @@ impl TwoLinks {
         self.spread
     }
 
-    /// Whether symbols take the second link at present.
+    /// Whether symbols take the second link at present.  With [`Spread::Balance`],
+    /// whether the latest one did.
     pub fn on_second(&self) -> bool {
         self.on_second
+    }
+
+    /// Changes whenever a link has lost something or was silent, so that it may have
+    /// failed.
+    #[cfg(feature = "async")]
+    pub(crate) fn doubts(&self) -> u32 {
+        self.doubts
     }
 
     /// Call this when packets are sent without asking, for example as only one link
     /// is there.  What is on its way then says nothing about the links.
     pub fn forget(&mut self) {
         self.sent.clear();
+        self.balance.forget();
     }
 
     /// The way of symbol `id`, which is sent now.
     pub fn symbol(&mut self, id: SourceSymbolId, now: Duration) -> Via {
-        if self.spread == Spread::Duplicate {
-            return Via::Both;
+        match self.spread {
+            Spread::Duplicate => return Via::Both,
+            Spread::Balance => {
+                self.on_second = self.balance.symbol(id, self.on_second, now);
+                return Via::one(self.on_second);
+            }
+            Spread::Switch => {}
         }
         let waiting = self.sent.front().map(|&(_, at)| now.saturating_sub(at));
         if let Some(time) = waiting.filter(|&time| time > self.patience()) {
             // The other link may just be slower, so be more patient next time.
-            self.answer_time = Some((time + time / 4).min(Self::FIRST_PATIENCE));
+            self.answer_time = Some((time + time / 4).min(FIRST_PATIENCE));
             // Symbols that are far apart have their repair sent between them, which
             // is worth more on a link of its own.
             if time < Self::FAR_APART * self.sent.len() as u32 {
@@ -139,6 +170,7 @@ impl TwoLinks {
     pub fn coded(&self, now: Duration) -> Via {
         match self.spread {
             Spread::Duplicate => Via::Both,
+            Spread::Balance => Via::one(self.balance.coded(self.on_second)),
             Spread::Switch => Via::one(self.on_second != (now >= self.avoid_until)),
         }
     }
@@ -149,6 +181,12 @@ impl TwoLinks {
         let Some(high) = high.or(feedback.first_src_id.checked_sub(1)) else {
             return;
         };
+        if self.spread == Spread::Balance {
+            if self.balance.on_feedback(feedback, high, now) {
+                self.doubts = self.doubts.wrapping_add(1);
+            }
+            return;
+        }
         let known = self.sent.partition_point(|&(id, _)| id <= high);
         let Some(&(newest, newest_at)) = known.checked_sub(1).and_then(|i| self.sent.get(i)) else {
             return;
@@ -174,7 +212,7 @@ impl TwoLinks {
             let before = self.answer_time.unwrap_or_default();
             let before = before.mul_f64(kept / Self::MEMORY.as_secs_f64());
             // More than that is more likely to be a pause of the sender.
-            self.answer_time = Some(time.max(before).min(Self::FIRST_PATIENCE));
+            self.answer_time = Some(time.max(before).min(FIRST_PATIENCE));
             return;
         }
         // One that was only overtaken may still come.
@@ -190,13 +228,14 @@ impl TwoLinks {
 
     /// How long to wait for the acknowledgement of a symbol.
     fn patience(&self) -> Duration {
-        self.answer_time.map_or(Self::FIRST_PATIENCE, |time| {
+        self.answer_time.map_or(FIRST_PATIENCE, |time| {
             (time + time / 8).max(Self::MIN_PATIENCE)
         })
     }
 
     fn switch(&mut self) {
         self.on_second = !self.on_second;
+        self.doubts = self.doubts.wrapping_add(1);
         // What was sent before says nothing about the other link.
         self.sent.clear();
     }

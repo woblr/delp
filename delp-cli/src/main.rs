@@ -4,6 +4,7 @@
 //! and run live demos of delp's ALTC and Generation-Rotation extensions.
 
 use clap::{Parser, Subcommand, ValueEnum};
+use delp::links::Spread;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -312,6 +313,10 @@ struct TunnelOptions {
     /// this end sends.
     #[arg(long)]
     duplicate: bool,
+    /// Send datagrams over both links in turn if there are two and both are good,
+    /// so that fewer of them are lost at once.  Concerns what this end sends.
+    #[arg(long, conflicts_with = "duplicate")]
+    balance: bool,
     /// Connect anew after this many seconds without a sign of the other end.
     #[arg(long, default_value = "10")]
     timeout_secs: u64,
@@ -327,7 +332,11 @@ impl TunnelOptions {
             max_overhead: self.max_overhead,
             gap_kbps: self.gap_kbps,
             sharing: !self.no_sharing,
-            duplicate: self.duplicate,
+            spread: match (self.duplicate, self.balance) {
+                (true, _) => Spread::Duplicate,
+                (_, true) => Spread::Balance,
+                _ => Spread::Switch,
+            },
             silence: Duration::from_secs(self.timeout_secs),
         })
     }

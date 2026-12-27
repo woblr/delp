@@ -9,7 +9,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 3. **AVX-512, and faster code for other architectures.** The GFNI kernel uses 32-byte vectors; 64-byte ones need Rust 1.89 for the target feature. On aarch64 GF(2⁴) still goes through fewer than 48 symbols one by one. 32-bit ARM, RISC-V and others look up every byte in tables: the faster portable code reads 64 bits at any address, which some of them cannot do in one step, and was not measured there. CI has no guaranteed GFNI: some of its x86-64 runners have it and some do not, and the kernel is only tested on those that do.
 4. **JavaScript in real browsers.** `delp-js` is only tested in Node.js, over a simulated link. Missing are a run in browsers over WebRTC or WebTransport, where timers are coarser than pacing would like, and a package on npm. Rust's own tests do not run on WebAssembly either; a test compares the SIMD code with the portable one instead.
 5. **More for `delp tunnel`.** A serving end decrypts the datagrams of all other ends in one task, which has not been measured with many busy ones. With 10 datagrams per second, filling gaps between them made no clear difference, and each takes about 3.7 packets. Real VPNs, games and links are untested.
-6. **Two links in real networks.** Sessions and `delp tunnel` can use two links (below), but only emulated ones were tried. It still takes about half a second to notice that a link has failed in one direction only: a symbol has to be missed first, then an answer, and then two more. After an outage, `--max-overhead` also slows down the repair of what it cost: with 2 instead of 0.5, the p99 latency went from 601 to 376 ms where the links failed in turn (one run). Pacing measures two links as if they were one. A slower link is used as much as its losses allow, whatever the delay costs; copying only the packets that matter most was not tried. If a session of the tunnel began over the second link, that one's socket is not opened anew when its address changes. On macOS and Windows a link has to be given by its address, not by the name of its interface.
+6. **Two links in real networks.** Sessions and `delp tunnel` can use two links (below), but only emulated ones were tried. It still takes about half a second to notice that a link has failed in one direction only: a symbol has to be missed first, then an answer, and then two more. After an outage, `--max-overhead` also slows down the repair of what it cost: with 2 instead of 0.5, the p99 latency went from 601 to 376 ms where the links failed in turn (one run). Pacing measures two links as if they were one. `Spread::Balance` left fewer symbols late than the default in most simulations and all emulated links (below); before it becomes the default it should be tried on real links, whose delays vary more. Next to a much slower link it sends twice as many repair packets as `Switch`, as symbols that come back from the slower link overtake others. If a session of the tunnel began over the second link, that one's socket is not opened anew when its address changes. On macOS and Windows a link has to be given by its address, not by the name of its interface.
 
 ## Done
 
@@ -367,6 +367,32 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | same | 5 % | 22.4 %, 9.8 %, 495 | 4.5 %, 2.1 %, 105 |
 
   In 5 other runs before the change, the fourth row was 17.5 %, 7.9 %, 381: without loss it depends on whether symbols ever go back to the broken link. If neither link fails, there was no clear difference at 0, 10 and 20 % loss, except for up to 6 % more packets at 20 %, most of them signs of life.
+- Symbols take two links in turn while both are good (`Spread::Balance`, `delp tunnel --balance`, `delp sim --spread balance`), so that a burst of losses takes only half of them. A link that has lost something, is much slower or loses much more is left out, except for a symbol now and then that shows when it is good again. No change to the wire format, and each end decides for itself. Real tunnels over two emulated links with a 25 ms one-way delay, 200 datagrams of 200 bytes per second one way, 4 runs of 25 s each, all three at the same time with the same losses; mean and range of the datagrams later than 100 ms, and packets there per datagram. None were lost for good:
+
+  | Losses | Default | `--balance` | `--duplicate` |
+  |---|---|---|---|
+  | None | 0.07 % (0–0.2), 1.00 | 0.07 % (0–0.2), 1.00 | 0.07 % (0–0.2), 1.98 |
+  | 10 % on each, for 10 ms at a time | 3.2 % (2.4–3.9), 1.28 | 1.8 % (1.4–2.1), 1.31 | 0.4 % (0.2–0.5), 2.05 |
+  | 5 % on each, for 50 ms at a time | 4.9 % (4.2–5.6), 1.16 | 2.7 % (2.3–3.3), 1.15 | 0.2 % (0.1–0.6), 1.97 |
+  | 10 % on each, for 500 ms at a time | 7.2 % (3.7–13.3), 1.17 | 4.3 % (1.0–10.5), 1.15 | 2.9 % (0.4–8.8), 1.92 |
+  | First link 30 %, for 10 ms at a time, second 1 % | 1.8 % (1.7–2.0), 1.14 | 0.6 % (0.3–1.0), 1.19 | 0.1 % (0–0.3), 1.98 |
+
+  `delp sim`, a million symbols each, one per ms unless noted, set up as for the tables above; symbols lost or later than 100 ms, packets beyond one per symbol, and mean latency:
+
+  | Loss, burst | `switch` | `balance` |
+  |---|---|---|
+  | 2 %, independent | 0.014 %, 5 %, 26 ms | 0.013 %, 5 %, 26 ms |
+  | 10 %, 10 ms | 2.2 %, 24 %, 31 ms | 1.5 %, 24 %, 30 ms |
+  | 20 %, 10 ms | 5.2 %, 48 %, 37 ms | 3.7 %, 48 %, 35 ms |
+  | 5 %, 50 ms | 2.9 %, 12 %, 29 ms | 1.5 %, 10 %, 28 ms |
+  | 5 %, 500 ms | 1.4 %, 5 %, 27 ms | 0.56 %, 4 %, 26 ms |
+  | 30 %, 10 ms; second link 1 % | 1.3 %, 9 %, 28 ms | 0.45 %, 8 %, 26 ms |
+  | 10 %, 10 ms; second link 2 %, 60 ms delay | 2.3 %, 16 %, 55 ms | 2.5 %, 34 %, 32 ms |
+  | 5 %, 10 ms; 10 ms of jitter | 1.9 %, 21 %, 33 ms | 1 %, 20 %, 32 ms |
+  | 10 %, 10 ms; one per 16 ms, gaps filled | 0.028 %, 115 %, 26 ms | 0.062 %, 115 %, 26 ms |
+  | 5 %, 500 ms; one per 16 ms, gaps filled | 0.55 %, 102 %, 29 ms | 0.27 %, 102 %, 26 ms |
+
+  With a second link that is much slower, it trades packets for latency: symbols return to the faster one as soon as it works. Where symbols are 16 ms apart and gaps are filled it is a bit worse with short bursts. Outages of several seconds make no clear difference, as only the few moments count in which both links are down. The machine was busy with other programs.
 - Signs of life as soon as something is lost. When symbols leave a link because one was lost or nothing was heard of them, the end that added the second link sends signs of life at once instead of within half a second, and the other end asks for them with one of its own over each link; at most every 100 ms. If they are not answered, more follow every 50 ms as before. No new packet or field: earlier versions just answer the questions. Symbols of 200 bytes, one per 5 ms for 8 s, over two emulated links with a 25 ms one-way delay, of which the first one fails after 0.7 to 1.2 s in the direction of the symbols and stays that way; both also lose some at random. Mean of 24 runs in a release build, before and after at the same time; time until the end that added the link leaves it out, symbols later than 100 ms and later than 200 ms, and packets sent over the first link in vain:
 
   | From | Random loss | Before | Now |
@@ -397,6 +423,8 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 
 ## Tried or considered, not worth it for now
 
+- **Copying only repair packets, or everything for a moment after a loss, to both of two links.** A higher `margin` does more with fewer packets. Simulated, `Switch`, losses for 10 ms at a time, symbols lost or later than 100 ms and packets beyond one per symbol: at 20 % loss, 3.0 % and 89 % with all repair copied, 3.2 % and 84 % if only copied for 100 ms after a loss, and 2.1 % and 74 % with a margin of 3 instead of 1.25; at 10 %, 1.7 % and 48 %, 1.7 % and 42 %, and 1.5 % and 40 %.
+- **Telling a slower link by how long acknowledgements take alone** in `Spread::Balance`. The receiver holds some back, often those of the same link time and again. In a real tunnel over two links with a 10 ms one-way delay, one then got only a fifth of the packets in 7 of 10 runs, and never showed that it was as fast. It now also takes symbols that others have overtaken: none of 10.
 - **Keeping repair off a link after every loss, not only after silence.** Good for outages, but where symbols are 20 ms apart and gaps are filled, 2.1 % instead of 0.4 % came late (simulated, 5 % loss, 500 ms at a time): there a coded packet over the other link replaces a lost symbol at once. For the same reason repair does not avoid a silent link if symbols are more than 8 ms apart.
 - **Adding up symbols in groups before multiplying, with AVX2, GFNI or NEON over GF(2⁸).** It reads every symbol twice, and the multiplication it saves is fast there. 64 symbols of 1200 bytes: 42 → 31 GB/s with AVX2 on an EPYC 7763, and 30 → 17 on an Apple M1. On a Neoverse N2 it was 17 → 20, and 17 → 24 with 128. On WebAssembly with 64 symbols, encoding was 11 % faster on x86-64 and 14 % slower on the Neoverse N2.
 

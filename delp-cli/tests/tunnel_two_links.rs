@@ -131,6 +131,32 @@ fn duplicates_take_both_links() {
     }
 }
 
+/// About half of the datagrams take each link, and all take one if the other fails.
+#[test]
+fn balance_uses_both_links() {
+    let key = keygen("tunnel_balance.key");
+    let (near, far) = (free_addr(), free_addr());
+    let _serve = patient_serve(far, &key);
+    let (first, first_up, first_count) = switched_link(far, true);
+    let (second, _, second_count) = switched_link(far, true);
+    let _connect = connect_two(near, [first, second], &["--balance"], &key);
+    let socket = program(near);
+    ask(&socket, b"hello", LIMIT).expect("no answer");
+    let counts = [&first_count, &second_count];
+    wait_for_both(counts);
+
+    let there = || counts.map(|count| count.there.load(Ordering::Relaxed));
+    let before = there();
+    longest_silence(&socket, Duration::from_secs(2), || {});
+    let after = there();
+    for i in 0..2 {
+        let packets = after[i] - before[i];
+        assert!(packets >= 60, "{packets} packets over link {i}");
+    }
+    first_up.store(false, Ordering::Relaxed);
+    ask(&socket, b"still there", LIMIT).expect("no answer over the second link");
+}
+
 /// By the name of an interface.  Needs no privileges since Linux 5.7.
 #[cfg(target_os = "linux")]
 #[test]
