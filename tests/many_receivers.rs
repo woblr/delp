@@ -190,7 +190,8 @@ mod transport {
     use delp::codec::decoder::Decoder;
     use delp::config::DecoderConfig;
     use delp::policy::defaults::{ConstantFecRate, LossAwareFeedbackPolicy};
-    use delp::transport::{FecReceiver, FecSender};
+    use delp::transport::{FecReceiver, FecSender, SinkSender};
+    use futures_util::SinkExt;
     use tokio::net::UdpSocket;
     use tokio::sync::mpsc;
     use tokio::time::{sleep, sleep_until, timeout, Instant};
@@ -242,6 +243,14 @@ mod transport {
         });
     }
 
+    fn random_losses(loss: f64, seed: u64) -> impl FnMut() -> bool + Send {
+        let mut rng = seed;
+        move || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((rng >> 33) as f64) < loss * (1u64 << 31) as f64
+        }
+    }
+
     /// `lose` is called with the numbers of the receiver and of the packet.
     async fn group(
         sender: SocketAddr,
@@ -249,15 +258,29 @@ mod transport {
         delay: Duration,
         lose: impl FnMut(usize, usize) -> bool + Send + 'static,
     ) -> Group {
+        group_with_lossy_feedback(sender, receivers, delay, lose, 0.0).await
+    }
+
+    /// The same, losing this fraction of the feedback.
+    async fn group_with_lossy_feedback(
+        sender: SocketAddr,
+        receivers: usize,
+        delay: Duration,
+        lose: impl FnMut(usize, usize) -> bool + Send + 'static,
+        feedback_loss: f64,
+    ) -> Group {
         let (data, feedback) = (Arc::default(), Arc::<AtomicUsize>::default());
         let mut members = Vec::new();
         let mut inboxes = Vec::new();
-        for _ in 0..receivers {
+        for number in 0..receivers {
             let (member, inbox) = (bind().await, bind().await);
             inboxes.push((Arc::clone(&member), inbox.local_addr().unwrap()));
             members.push((inbox, member.local_addr().unwrap()));
             let back = vec![(Arc::clone(&member), sender)];
-            relay(member, back, delay, Arc::clone(&feedback), |_, _| false);
+            let mut lost = random_losses(feedback_loss, 1000 + number as u64);
+            relay(member, back, delay, Arc::clone(&feedback), move |_, _| {
+                lost()
+            });
         }
         let socket = bind().await;
         let addr = socket.local_addr().unwrap();
@@ -372,12 +395,12 @@ mod transport {
     ) -> Flushed {
         const SYMBOLS: usize = 100;
         let socket = bind().await;
-        let mut rng = seed;
+        let mut lost = random_losses(loss, seed);
         let lose = move |_, packet| {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let lost = lost();
             // They have to get the first two to make themselves known.
             let kept = known == Known::All && packet < 2;
-            !kept && ((rng >> 33) as f64) < loss * (1u64 << 31) as f64
+            !kept && lost
         };
         let to_sender = socket.local_addr().unwrap();
         let delay = Duration::from_millis(delay_ms);
@@ -444,6 +467,168 @@ mod transport {
     async fn expected_receivers_get_the_beginning() {
         let runs = flush_with_seeds(4, 0.1, Known::Number).await;
         assert!(runs.iter().all(|r| r.incomplete == 0), "{runs:?}");
+    }
+
+    #[derive(Debug)]
+    struct Streamed {
+        time: Duration,
+        /// Between two symbols.
+        longest_gap: Duration,
+        repaired: bool,
+        /// Receivers that the sender still knows of.
+        known: usize,
+    }
+
+    /// Sends this many symbols, one per ms if the window permits, and repairs the end.
+    async fn stream(
+        mut sender: FecSender<AllAckPolicy, NoCongestionControl, HybridFecRate>,
+        symbols: u32,
+    ) -> Streamed {
+        let start = Instant::now();
+        let (mut last, mut longest_gap) = (start, Duration::ZERO);
+        for id in 0..symbols {
+            sender.recv_feedback().await.unwrap();
+            while sender.encoder().window_size() == WINDOW {
+                sender.send_coded().await.unwrap();
+                let _ = timeout(Duration::from_millis(20), sender.wait_feedback()).await;
+            }
+            sender.send_source(payload(id)).await.unwrap();
+            longest_gap = longest_gap.max(last.elapsed());
+            last = Instant::now();
+            sleep(Duration::from_millis(1)).await;
+        }
+        let repaired = sender.flush(Duration::from_secs(5)).await.unwrap();
+        Streamed {
+            time: start.elapsed(),
+            longest_gap,
+            repaired,
+            known: sender.encoder().receiver_ids().count(),
+        }
+    }
+
+    /// Without a word, while the window can fill up.
+    #[tokio::test]
+    async fn one_that_leaves_does_not_stop_the_others() {
+        const SYMBOLS: u32 = 1000;
+        const LIMIT: Duration = Duration::from_millis(400);
+        for sink in [false, true] {
+            let socket = bind().await;
+            let lose = |receiver, packet| receiver == 2 && packet >= 300;
+            let to_sender = socket.local_addr().unwrap();
+            let group = group(to_sender, 3, Duration::from_millis(5), lose).await;
+            let got = receive(group.members);
+            let mut encoder = encoder(BackpressureMode::Reject);
+            encoder.expect_receivers(3);
+            let sending = async {
+                if sink {
+                    let mut sink =
+                        SinkSender::new(encoder, socket, group.addr).forget_silent_after(LIMIT);
+                    for id in 0..SYMBOLS {
+                        sink.send(payload(id)).await.unwrap();
+                    }
+                    sink.close().await.unwrap();
+                    let encoder = sink.inner().encoder();
+                    (encoder.window_size() == 0, encoder.receiver_ids().count())
+                } else {
+                    let sender =
+                        FecSender::new(encoder, socket, group.addr).forget_silent_after(LIMIT);
+                    let sent = stream(sender, SYMBOLS).await;
+                    (sent.repaired, sent.known)
+                }
+            };
+            let sent = timeout(Duration::from_secs(20), sending).await;
+            assert_eq!(sent.expect("held up"), (true, 2), "sink: {sink}");
+            sleep(Duration::from_millis(50)).await;
+            let got: Vec<_> = got.iter().map(|n| n.load(Ordering::Relaxed)).collect();
+            assert_eq!(got[..2], [SYMBOLS as usize; 2], "sink: {sink}");
+            assert!(got[2] <= 300, "{got:?}");
+        }
+    }
+
+    /// Nobody has left if the sender was cut off from all of them, for much longer than
+    /// it would wait for one.
+    #[tokio::test]
+    async fn an_outage_of_all_removes_nobody() {
+        const SYMBOLS: u32 = 600;
+        let socket = bind().await;
+        let start = Instant::now();
+        let lose = move |_, _| (300..1800).contains(&start.elapsed().as_millis());
+        let to_sender = socket.local_addr().unwrap();
+        let group = group(to_sender, 3, Duration::from_millis(5), lose).await;
+        let got = receive(group.members);
+        let mut encoder = encoder(BackpressureMode::Reject);
+        encoder.expect_receivers(3);
+        let sender = FecSender::new(encoder, socket, group.addr)
+            .forget_silent_after(Duration::from_millis(400));
+        let sent = timeout(Duration::from_secs(20), stream(sender, SYMBOLS)).await;
+        let sent = sent.expect("held up");
+        assert!(sent.time > Duration::from_millis(1800), "{sent:?}");
+        assert!(sent.repaired && sent.known == 3, "{sent:?}");
+        sleep(Duration::from_millis(50)).await;
+        let all = |n: &Arc<AtomicUsize>| n.load(Ordering::Relaxed) == SYMBOLS as usize;
+        assert!(got.iter().all(all), "{got:?}");
+    }
+
+    /// How long one receiver of four that has left holds up the others, and how many of
+    /// those were wrongly taken for gone and so missed something.  25 ms one way, losses in
+    /// both directions.
+    /// `cargo test --release --test many_receivers measure_leaving -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "a measurement"]
+    async fn measure_leaving() {
+        const RECEIVERS: usize = 4;
+        const SYMBOLS: u32 = 2000;
+        const RUNS: u64 = 10;
+        /// Returns the longest gap unless it was held up for good, and how many that stayed did
+        /// not get everything.
+        async fn run(limit: Option<Duration>, loss: f64, seed: u64) -> (Option<Duration>, usize) {
+            let socket = bind().await;
+            let mut lost = random_losses(loss, seed);
+            let lose = move |receiver, packet| lost() || receiver == 0 && packet >= 500;
+            let to_sender = socket.local_addr().unwrap();
+            let delay = Duration::from_millis(25);
+            let group = group_with_lossy_feedback(to_sender, RECEIVERS, delay, lose, loss).await;
+            let got = receive(group.members);
+            let mut encoder = encoder(BackpressureMode::Reject);
+            encoder.expect_receivers(RECEIVERS);
+            let mut sender = FecSender::new(encoder, socket, group.addr);
+            if let Some(limit) = limit {
+                sender = sender.forget_silent_after(limit);
+            }
+            let sent = timeout(Duration::from_secs(12), stream(sender, SYMBOLS)).await;
+            sleep(Duration::from_millis(100)).await;
+            let short = |n: &&Arc<AtomicUsize>| n.load(Ordering::Relaxed) < SYMBOLS as usize;
+            let incomplete = got[1..].iter().filter(short).count();
+            (sent.ok().map(|sent| sent.longest_gap), incomplete)
+        }
+        let limits = [250, 500, 1000].map(|ms| Some(Duration::from_millis(ms)));
+        let mut cases = vec![(None, 0.0)];
+        for limit in limits {
+            cases.extend([0.0, 0.1, 0.3, 0.5].map(|loss| (limit, loss)));
+        }
+        // Some at the same time, but not so many that they get in each other's way.
+        for cases in cases.chunks(2) {
+            let start = |&(limit, loss)| {
+                let runs = (1..=RUNS).map(|seed| tokio::spawn(run(limit, loss, seed)));
+                (limit, loss, runs.collect::<Vec<_>>())
+            };
+            for (limit, loss, runs) in cases.iter().map(start).collect::<Vec<_>>() {
+                let (mut gaps, mut incomplete) = (Vec::new(), 0);
+                for run in runs {
+                    let (gap, short) = run.await.unwrap();
+                    gaps.extend(gap.map(|gap| gap.as_millis()));
+                    incomplete += short;
+                }
+                gaps.sort_unstable();
+                println!(
+                    "limit {limit:?}, {loss} lost: {} of {RUNS} done, held up for {:?} ms (median), \
+                     {:?} ms (longest), {incomplete} of those that stayed incomplete",
+                    gaps.len(),
+                    gaps.get(gaps.len() / 2),
+                    gaps.last(),
+                );
+            }
+        }
     }
 
     /// `cargo test --release --test many_receivers measure -- --ignored --nocapture`
