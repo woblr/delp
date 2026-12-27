@@ -6,9 +6,9 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 
 1. **Pacing on shared links.** Up to four paced flows share the links in the tests evenly. On 960 random links (500–10 000 packets/s, 8–200 ms RTT, queues from 12 packets to 4 round trips, 1–8 flows, simulated) more than 20 % of the packets are dropped in 0 of 160 cases with one flow, 7 with two, 13 with three and 81 with eight: with several flows a queue that never empties hides what the round trip would be without it. Next to a modelled TCP flow a paced one gets only 1–12 % of a link with a long queue. Real networks and real TCP are untested. On a machine so busy that programs get to run up to 50 ms late, a paced sender still uses only a quarter to half of a link (simulated, below), and on links with a queue of 16 packets it loses 5 to 7 % while catching up. Only the lateness of the sender is noticed, not that of the receiver. All of that has to come before turning pacing on by default.
 2. **An independent review of the encryption.** The primitives are established ones, the handshake around them is delp's own. An established protocol such as Noise would replace it, but it needs the two ends to agree on who starts.
-3. **AVX-512, and faster code for other architectures.** The GFNI kernel uses 32-byte vectors; 64-byte ones need Rust 1.89 for the target feature. On aarch64 GF(2⁴) still goes through fewer than 48 symbols one by one. 32-bit ARM, RISC-V and others look up every byte in tables: the faster portable code reads 64 bits at any address, which some of them cannot do in one step, and was not measured there. CI has no guaranteed GFNI: some of its x86-64 runners have it and some do not, and the kernel is only tested on those that do.
+3. **AVX-512, and faster code for other architectures.** The GFNI kernel uses 32-byte vectors; 64-byte ones need Rust 1.89 for the target feature. On aarch64 the limits between the kernels are a compromise between two CPUs (below). 32-bit ARM, RISC-V and others look up every byte in tables: the faster portable code reads 64 bits at any address, which some of them cannot do in one step, and was not measured there. CI has no guaranteed GFNI: some of its x86-64 runners have it and some do not, and the kernel is only tested on those that do.
 4. **JavaScript in real browsers.** `delp-js` is only tested in Node.js, over a simulated link. Missing are a run in browsers over WebRTC or WebTransport, where timers are coarser than pacing would like, and a package on npm. Rust's own tests do not run on WebAssembly either; a test compares the SIMD code with the portable one instead.
-5. **More for `delp tunnel`.** One task still reads the datagrams of all other ends, one system call each; Linux could hand over several at once (`recvmmsg`, GRO). How many a serving end takes on Linux was not measured. With 48 or more busy ends on one Mac, a sending socket sometimes failed with `EPIPE`, which ended its session; the cause is not known. With 10 datagrams per second, filling gaps between them made no clear difference, and each takes about 3.7 packets. Real VPNs, games and links are untested.
+5. **More for `delp tunnel`.** One task still reads the datagrams of all other ends, one system call each; Linux could hand over several at once (`recvmmsg`, GRO). How many a serving end takes on Linux was not measured. With 48 or more busy ends on one Mac, a sending socket sometimes failed with `EPIPE`, which ended its session; the cause is not known. It did not happen again in three runs of 8 s on macOS 13.0 with 48 to 80 tunnels and 14 000 to 38 000 datagrams per second, nor with plain sockets that several threads share, so nothing was changed. With 10 datagrams per second, filling gaps between them made no clear difference, and each takes about 3.7 packets. Real VPNs, games and links are untested.
 6. **Two links in real networks.** Sessions and `delp tunnel` can use two links (below), but only emulated ones were tried. It still takes about half a second to notice that a link has failed in one direction only: a symbol has to be missed first, then an answer, and then two more. After an outage, `--max-overhead` also slows down the repair of what it cost: with 2 instead of 0.5, the p99 latency went from 601 to 376 ms where the links failed in turn (one run). Pacing measures two links as if they were one. `Spread::Balance` left fewer symbols late than the default in most simulations and all emulated links (below); before it becomes the default it should be tried on real links, whose delays vary more. Next to a much slower link it sends twice as many repair packets as `Switch`, mostly because it prefers the faster one even where that loses more (below). If a session of the tunnel began over the second link, that one's socket is not opened anew when its address changes. On macOS and Windows a link has to be given by its address, not by the name of its interface.
 
 ## Done
@@ -442,8 +442,37 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | 256 000 | 100 400 | 154 100 | 34 300 | 83 300 |
 
   The first two columns are one run each, the others the median of three interleaved ones while another program used most of the CPU. It takes more CPU time where it steps in: 42 % more at 128 000 per second, where the old way was still enough. At 32 000 per second everything arrived either way. A `current_thread` runtime works as before.
+- Faster sums over up to 47 symbols in GF(2⁴) on aarch64, and over 4 to 7 short ones in both fields. GF(2⁴) went through them one by one with table lookups. Now it uses carry-less multiplication like GF(2⁸) does: the products of the two halves of a byte overlap, but with a second product of the upper half alone the sums can be told apart and are reduced once. The kernels alone, best of 15, GB/s:
+
+  | Symbols, bytes | GF(2⁴), Apple M1 | GF(2⁴), Neoverse N2 | GF(2⁸), Apple M1 | GF(2⁸), Neoverse N2 |
+  |---|---|---|---|---|
+  | 4, 64 | 7.3 → 20.5 | 11.5 → 10.9 | 7.3 → 22.8 | 11.8 → 11.1 |
+  | 4, 128 | 9.2 → 24.7 | 14.0 → 11.1 | 9.2 → 28.0 | 14.0 → 12.2 |
+  | 4, 200 | 18.9 → 24.9 | 10.8 → 10.8 | 18.9 → 28.3 | 11.0 → 12.0 |
+  | 7, 64 | 7.4 → 26.5 | 12.6 → 12.9 | 7.4 → 30.8 | 13.1 → 13.2 |
+  | 16, 64 | 7.6 → 35.7 | 13.6 → 15.3 | as before | as before |
+  | 32, 200 | 19.9 → 40.3 | 11.5 → 16.1 | as before | as before |
+  | 32, 1200 | 38.6 → 43.2 | 15.4 → 16.9 | as before | as before |
+
+  So a Neoverse N2 is up to a fifth slower with 4 to 6 symbols of about 128 bytes. The whole encoder gains less, `delp bench` on the M1, best of 15 interleaved runs, MB/s:
+
+  | Field, symbol size, window, loss | Encode | Decode |
+  |---|---|---|
+  | GF(2⁴), 64, 8, 0 % | 148 → 162 | 127 → 129 |
+  | GF(2⁴), 64, 32, 10 % | 82 → 107 | 98 → 101 |
+  | GF(2⁴), 64, 64, 10 % | 53 → 76 | 78 → 81 |
+  | GF(2⁴), 200, 64, 10 % | 140 → 179 | 244 → 253 |
+  | GF(2⁴), 1200, 8, 0 % | 1332 → 1280 | 2264 → 2276 |
+  | GF(2⁴), 1200, 32, 10 % | 671 → 714 | 1489 → 1512 |
+  | GF(2⁴), 1200, 64, 10 % | 432 → 432 | 1178 → 1175 |
+  | GF(2⁸), 64, 6, 0 % | 148 → 160 | 132 → 132 |
+  | GF(2⁸), 200, 6, 0 % | 397 → 422 | 411 → 410 |
+
+  GF(2⁸) with windows of 8 or more is as fast as before. The fifth row is slower although it uses the same kernel as before, for a reason that is not known: in 40 more runs the median was 1 % and the best run 5 % lower. `delp bench --field gf16` is new.
 
 ## Tried or considered, not worth it for now
+
+- **Adding up symbols by the bits of their coefficients for fewer than 48 symbols in GF(2⁴) with NEON,** as the portable code does. Sorting them takes 0.2 to 0.4 µs for each coded packet: 16 symbols of 64 bytes 8.1 GB/s, against 7.6 one by one and 35.7 as above, and with 1200 bytes 34.1, 38.3 and 40.2 (Apple M1). An instruction that adds three vectors did not help.
 
 - **Not repairing symbols that are only still on their way over the slower of two links.** When symbols return to the faster link they overtake those, which then count as missing. With a second link of 60 ms instead of 25 ms, 2 % instead of 10 % loss and bursts of 10 ms, `Spread::Balance` sends 34.5 % more packets than symbols, against 16 % with `Switch`. But 93 % of its symbols take the link that loses 10 %, which alone needs 25 %. A sender that knew the exact delays of both links and left out what was not due yet still sent 31.6 to 32.4 %, and a receiver that knew which link each packet took 33.5 %. More symbols came late in several other cases, and with bursts of 200 ms to 2 s (150 runs) there was no clear gain.
 - **Holding back the repair packets that are only sent in case others are lost,** so that one burst does not take all of them. In 16 simulated scenarios (2 to 30 % loss, independent or in bursts of up to 50 ms) one of them per symbol made 11 % more symbols late (geometric mean), one per two symbols 18 % and one per eight 55 %, for up to 9 points less overhead. Sooner is better than apart.

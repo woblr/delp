@@ -32,22 +32,22 @@ fn bench_mul_acc_gf2_8(c: &mut Criterion) {
     group.finish();
 }
 
-// ── Sums over many symbols, 1200 bytes each ───────────────────────────────
+// ── Sums over many symbols ────────────────────────────────────────────────
 
 type MulAcc = fn(&mut [u8], &[u8], u8);
 type MulAccMany = fn(&mut [u8], &[(&[u8], u8)]);
 
-fn bench_many(c: &mut Criterion, name: &str, many: MulAccMany, one: MulAcc) {
-    let mut group = c.benchmark_group(name);
+fn bench_many(c: &mut Criterion, name: &str, len: usize, many: MulAccMany, one: MulAcc) {
+    let mut group = c.benchmark_group(format!("{name}/{len} bytes"));
     for n in [1usize, 2, 4, 7, 8, 9, 16, 64, 254] {
-        let data = vec![vec![0xABu8; 1200]; n];
+        let data = vec![vec![0xABu8; len]; n];
         let sources: Vec<(&[u8], u8)> = data
             .iter()
             .enumerate()
             .map(|(i, d)| (&d[..], (i % 15) as u8 + 1))
             .collect();
-        let mut dst = vec![0u8; 1200];
-        group.throughput(Throughput::Bytes(1200 * n as u64));
+        let mut dst = vec![0u8; len];
+        group.throughput(Throughput::Bytes((len * n) as u64));
         group.bench_with_input(BenchmarkId::new("together", n), &n, |b, _| {
             b.iter(|| many(black_box(&mut dst), black_box(&sources)));
         });
@@ -63,8 +63,22 @@ fn bench_many(c: &mut Criterion, name: &str, many: MulAccMany, one: MulAcc) {
 }
 
 fn bench_mul_acc_many(c: &mut Criterion) {
-    bench_many(c, "mul_acc_many_gf2_8", mul_acc_many_gf2_8, mul_acc_gf2_8);
-    bench_many(c, "mul_acc_many_gf2_4", mul_acc_many_gf2_4, mul_acc_gf2_4);
+    for len in [64, 1200] {
+        bench_many(
+            c,
+            "mul_acc_many_gf2_8",
+            len,
+            mul_acc_many_gf2_8,
+            mul_acc_gf2_8,
+        );
+        bench_many(
+            c,
+            "mul_acc_many_gf2_4",
+            len,
+            mul_acc_many_gf2_4,
+            mul_acc_gf2_4,
+        );
+    }
 }
 
 // ── GF(2^8) mul-scale (in-place) ─────────────────────────────────────────
