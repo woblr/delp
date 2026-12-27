@@ -10,6 +10,7 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
 4. **JavaScript in real browsers.** `delp-js` is only tested in Node.js, over a simulated link. Missing are a run in browsers over WebRTC or WebTransport, where timers are coarser than pacing would like, and a package on npm. Rust's own tests do not run on WebAssembly either; a test compares the SIMD code with the portable one instead.
 5. **More for `delp tunnel`.** One task still reads the datagrams of all other ends, one system call each; Linux could hand over several at once (`recvmmsg`, GRO). How many a serving end takes on Linux was not measured. With 48 or more busy ends on one Mac, a sending socket sometimes failed with `EPIPE`, which ended its session; the cause is not known. It did not happen again in three runs of 8 s on macOS 13.0 with 48 to 80 tunnels and 14 000 to 38 000 datagrams per second, nor with plain sockets that several threads share, so nothing was changed. With 10 datagrams per second, filling gaps between them made no clear difference, and each takes about 3.7 packets. Real VPNs, games and links are untested; `--stats-secs` now shows how the tunnel does on them.
 6. **Two links in real networks.** Sessions and `delp tunnel` can use two links (below), but only emulated ones were tried; `--stats-secs` shows what each link loses. It still takes about half a second to notice that a link has failed in one direction only: a symbol has to be missed first, then an answer, and then two more. After an outage, `--max-overhead` also slows down the repair of what it cost: with 2 instead of 0.5, the p99 latency went from 601 to 376 ms where the links failed in turn (one run). Pacing measures two links as if they were one. `Spread::Balance` left fewer symbols late than the default in most simulations and all emulated links (below); before it becomes the default it should be tried on real links, whose delays vary more. Next to a much slower link it sends twice as many repair packets as `Switch`, mostly because it prefers the faster one even where that loses more (below). If a session of the tunnel began over the second link, that one's socket is not opened anew when its address changes. On macOS and Windows a link has to be given by its address, not by the name of its interface.
+7. **Many receivers.** The codec serves them (below), the rest does not yet. Each sends feedback of its own: with 16 receivers and 10 % loss, two feedback packets per symbol in all, and a coded packet makes all of them answer within the same 10 ms. They should wait for a random time and stay silent if another one has asked for as much. In `FecSender`, `flush` and pacing take the reports of several receivers for those of one, and a receiver that has left blocks a full window until the application removes it. Untested are receivers that join later, and real multicast networks. There is no encryption for groups.
 
 ## Done
 
@@ -482,6 +483,19 @@ Changes to recovery behaviour are judged with `delp sim` (use `--runs 100` to co
   | Second link, back | 0 %, 0 % | 0 %, 0 % | 0 %, 0 % |
 
   The relay counted the whole time, so they need not be the same. The serving end's numbers differ from these by at most 0.1 points. A listener with 32 peers that sent 80 000 symbols of 1200 bytes per second in all took as many as before: 75 100 to 78 100 before and 75 300 to 77 700 now, three interleaved runs each on a machine busy with other programs.
+- Several receivers of the same packets (`HybridFecRate`, `Encoder::remove_receiver`, `delp sim --receivers`). `HybridFecRate` took the latest report for that of all receivers, so one that missed nothing cancelled the repair for one that did. Now it follows each of them and sends what the neediest one needs. The encoder forgets receivers that stay silent for four windows; before, one that had left kept its symbols in the window for good. A window of 128, a 25 ms one-way delay, one symbol per ms, a margin of 1.25, unordered, 400 000 symbols or more for each line, counted at each receiver; symbols lost or later than 100 ms, and overhead:
+
+  | Receivers | Loss | Before | Now |
+  |---|---|---|---|
+  | 1 | 10 % | 0.081 %, 18.7 % | the same packets |
+  | 4 | 10 % | 0.051 %, 20.8 % | 0.027 %, 21.9 % |
+  | 16 | 10 % | 0.057 %, 21.9 % | 0.007 %, 24.5 % |
+  | 16 | 10 % in bursts of 5 | 0.71 %, 39.2 % | 0.25 %, 46.6 % |
+  | 64 | 5 % | 0.035 %, 13.4 % | 0.001 %, 17.0 % |
+  | 16 | one 10 %, the others 1 % | 0.23 %, 12.8 % | 0.004 %, 18.8 % |
+  | 16 | one 20 %, the others 1 % | 0.81 %, 25.9 % | 0.034 %, 35.1 % |
+
+  Part of that is bought with more packets. Where all lose alike, a higher margin did nearly as well before for the same overhead (16 receivers, 10 % in bursts of 5: 0.34 % at 45.1 % and 0.21 % at 49.2 %). Where one loses more than the others it did not: 0.10 % at 34.7 % for the last line, with a margin of 7, and 0.026 % at 18.4 % for the one above, with 5. With a session for each of 16 receivers that lose 10 %, the sender would send 19 packets per symbol instead of 1.25.
 
 ## Tried or considered, not worth it for now
 

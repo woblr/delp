@@ -1,8 +1,11 @@
-use alloc::{collections::VecDeque, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    vec::Vec,
+};
 
 use super::{
     CongestionControl, DecoderState, EncoderState, FecRateController, FeedbackPolicy,
-    ReceiverAckState, SourceSymbolId, WindowPolicy,
+    ReceiverAckState, ReceiverId, SourceSymbolId, WindowPolicy,
 };
 
 // ── WindowPolicy implementations ─────────────────────────────────────────
@@ -211,6 +214,9 @@ impl FecRateController for AdaptiveFecRate {
 /// round trip.  They come on top of a proactive rate of `margin × loss` that
 /// avoids the first round trip in the common case.
 ///
+/// If several receivers get the same packets, both are sized for the one that needs
+/// most: a coded packet makes up for a different loss at each of them.
+///
 /// Repair needs the symbols to be in the window when feedback arrives: the
 /// window has to hold more than one round trip's worth of symbols.
 #[derive(Debug, Clone)]
@@ -226,9 +232,23 @@ pub struct HybridFecRate {
     acc: f64,
     /// Repair packets still to be sent.
     pending: usize,
-    /// Repair packets sent, as `(next source ID at the time, count)`, that the
-    /// receiver's feedback does not reflect yet.
-    in_flight: VecDeque<(SourceSymbolId, usize)>,
+    receivers: BTreeMap<ReceiverId, Need>,
+    /// Repair packets sent, as `(next source ID at the time, number of all up to
+    /// then)`, that the feedback of some receiver does not reflect yet.
+    in_flight: VecDeque<(SourceSymbolId, u64)>,
+    /// Number of those that all feedback reflects.
+    settled: u64,
+    /// Number of all repair packets sent.
+    repaired: u64,
+}
+
+/// What one receiver has reported last.
+#[derive(Debug, Clone, Copy)]
+struct Need {
+    loss_rate: f64,
+    /// Repair packets to send for it, those on their way included.
+    repair: usize,
+    high_id: SourceSymbolId,
 }
 
 impl HybridFecRate {
@@ -261,8 +281,40 @@ impl HybridFecRate {
             rate: min_rate,
             acc: 0.0,
             pending: 0,
+            receivers: BTreeMap::new(),
             in_flight: VecDeque::new(),
+            settled: 0,
+            repaired: 0,
         }
+    }
+
+    /// Follow what the receivers have reported.
+    fn update(&mut self) {
+        let needs = self.receivers.values();
+        let loss_rate = needs.clone().map(|n| n.loss_rate).fold(0.0, f64::max);
+        self.rate = (loss_rate * self.margin).clamp(self.min_rate, self.max_rate);
+
+        let seen_by_all = needs.clone().map(|n| n.high_id).min();
+        while self
+            .in_flight
+            .front()
+            .is_some_and(|&(id, _)| seen_by_all.is_none_or(|seen| id <= seen))
+        {
+            self.settled = self.in_flight.pop_front().map_or(0, |(_, n)| n);
+        }
+        let missing = needs.map(|need| {
+            let seen = self
+                .in_flight
+                .partition_point(|&(id, _)| id <= need.high_id);
+            // Those before the first that it has not seen.
+            let before = match seen.checked_sub(1) {
+                Some(last) => self.in_flight[last].1,
+                None => self.settled,
+            };
+            need.repair
+                .saturating_sub((self.repaired - before) as usize)
+        });
+        self.pending = missing.max().unwrap_or(0);
     }
 
     /// Whether to send more repair packets than needed, for those that get lost
@@ -346,7 +398,13 @@ impl FecRateController for HybridFecRate {
         let repair = self.spend(self.pending.min(share));
         if repair > 0 {
             self.pending -= repair;
-            self.in_flight.push_back((state.next_source_id, repair));
+            self.repaired += repair as u64;
+            match self.in_flight.back_mut() {
+                Some((id, repaired)) if *id == state.next_source_id => *repaired = self.repaired,
+                _ => self
+                    .in_flight
+                    .push_back((state.next_source_id, self.repaired)),
+            }
         }
         repair
     }
@@ -358,17 +416,17 @@ impl FecRateController for HybridFecRate {
         nb_missing: u32,
         nb_unused: u32,
     ) {
-        self.rate = (loss_rate * self.margin).clamp(self.min_rate, self.max_rate);
+        self.on_feedback_from(0, state, loss_rate, nb_missing, nb_unused);
+    }
 
-        while self
-            .in_flight
-            .front()
-            .is_some_and(|&(id, _)| id <= state.receiver_high_id)
-        {
-            self.in_flight.pop_front();
-        }
-        let in_flight: usize = self.in_flight.iter().map(|&(_, n)| n).sum();
-
+    fn on_feedback_from(
+        &mut self,
+        receiver_id: ReceiverId,
+        state: EncoderState<'_>,
+        loss_rate: f64,
+        nb_missing: u32,
+        nb_unused: u32,
+    ) {
         // No more than the window can be repaired, whatever the peer claims.
         let deficit = nb_missing.saturating_sub(nb_unused) as usize;
         let deficit = deficit.min(state.window_size);
@@ -377,7 +435,18 @@ impl FecRateController for HybridFecRate {
         } else {
             deficit
         };
-        self.pending = repair.saturating_sub(in_flight);
+        let need = Need {
+            loss_rate,
+            repair,
+            high_id: state.receiver_high_id,
+        };
+        self.receivers.insert(receiver_id, need);
+        self.update();
+    }
+
+    fn on_receiver_removed(&mut self, receiver_id: ReceiverId) {
+        self.receivers.remove(&receiver_id);
+        self.update();
     }
 }
 
@@ -662,6 +731,46 @@ mod tests {
             total += ctrl.repair_packets_to_generate(state);
         }
         assert_eq!(total, 32);
+    }
+
+    /// The report of one receiver says nothing about another one.
+    #[test]
+    fn hybrid_serves_the_receiver_that_needs_most() {
+        let at = |next_source_id, receiver_high_id| EncoderState {
+            window_size: 100,
+            next_source_id,
+            receiver_high_id,
+            ..dummy_state()
+        };
+        let mut ctrl = HybridFecRate::new(1.0, 0.0, 1.0).repair_allowance(false);
+        ctrl.on_feedback_from(1, at(20, 9), 0.5, 6, 0);
+        ctrl.on_feedback_from(2, at(20, 9), 0.0, 0, 0);
+        ctrl.on_feedback_from(3, at(20, 9), 0.25, 2, 0);
+        assert_eq!(ctrl.rate, 0.5);
+        // The same packets repair the losses of both, so 6 are enough.
+        assert_eq!(drain_repair(&mut ctrl, at(20, 9)), 6);
+
+        // One has seen all of these and misses 3 more.  The others have not seen
+        // them yet, and need no more than what is on its way.
+        ctrl.on_feedback_from(3, at(30, 25), 0.25, 3, 0);
+        ctrl.on_feedback_from(1, at(30, 15), 0.5, 6, 0);
+        assert_eq!(drain_repair(&mut ctrl, at(30, 0)), 3);
+        // This one has seen the first 6 and still misses 4: 3 are on their way.
+        ctrl.on_feedback_from(1, at(30, 22), 0.5, 4, 0);
+        assert_eq!(drain_repair(&mut ctrl, at(30, 0)), 1);
+
+        ctrl.on_feedback_from(1, at(40, 22), 0.5, 50, 0);
+        ctrl.on_receiver_removed(1);
+        assert_eq!(ctrl.rate, 0.25);
+        assert_eq!(drain_repair(&mut ctrl, at(40, 0)), 0);
+        ctrl.on_receiver_removed(2);
+        ctrl.on_receiver_removed(3);
+        assert_eq!((ctrl.rate, ctrl.in_flight.len()), (0.0, 0));
+    }
+
+    fn drain_repair(ctrl: &mut HybridFecRate, state: EncoderState<'_>) -> usize {
+        let sent = core::iter::repeat_with(|| ctrl.repair_packets_to_generate(state));
+        sent.take_while(|&n| n > 0).sum()
     }
 
     /// A burst is repaired at once, but not one after the other.

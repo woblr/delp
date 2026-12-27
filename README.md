@@ -124,6 +124,8 @@ They count all packets, also acknowledgements and signs of life, and what is los
 
 `--burst-ms 500` makes a link lose everything for 500 ms at a time on average, however many packets that are, instead of a number of packets in a row. `--spread` adds a second link with losses of its own (`--second-loss`, `--second-delay-ms`): `repair` sends coded packets over it, `alternate` every other packet, `duplicate` a copy of every packet, `switch` keeps symbols on one link until one is reported lost or nothing is heard of them, and `balance` lets them take turns while both links are good. The transport (`DelpSession::add_link`) and `delp tunnel` can do the last three; `delp send` and `delp recv` use one link.
 
+`--receivers 16` sends the same packets to 16 receivers, each with losses of its own. `--others-loss 0.01` gives all but the first another loss rate. Residual loss, latency and feedback are then over all receivers, while the overhead counts each packet once.
+
 `--symbol-size 1200 --data 60:200` fills each symbol with 60 to 200 bytes of data and reports the bytes sent; with `--trim`, the padding is left out of the packets.
 
 `--playout-ms` also reports the symbols that were lost or came later than that, which is what a player with a fixed delay cares about.
@@ -169,7 +171,7 @@ Library:
 - `FecSender::send_message` / `FecReceiver::recv_message`: messages of any length (up to 16 MiB by default) on top of the fixed-size symbols, at a cost of two bytes per symbol plus padding, which `trim` keeps off the network. A symbol that is lost for good costs only the message it belongs to. `delp::message` offers the same without the transport.
 - `FecSender::send_messages`: several short messages in one symbol, for those that are there at the same time. Saves packets and their headers, but a lost packet delays all messages in it. Versions before this one only see the first message in a symbol; `connect` finds out and then sends each in a symbol of its own. `delp_encoder_send_messages` in C and `sendMessages` in JavaScript do the same, but without a handshake it is up to you to know what the other end can read.
 - Short packets for short data: with `EncoderConfig::trim` or `SessionBuilder::trim`, zeros at the end of a symbol are left out of its packets, so a short message takes little more bandwidth than its own length. A repair packet is as long as the longest symbol it covers. Off by default, for two reasons: versions before this one drop such packets (`connect` finds out and then sends full ones), and the length of a packet tells the length of the data in it, even if it is encrypted.
-- Multi-receiver ACK tracking with cumulative + selective acknowledgment encoding.
+- One sender, several receivers of the same packets, as with multicast: `AllAckPolicy` keeps a symbol until all of them have it, and `HybridFecRate` sends as much as the one that needs most. A coded packet repairs a different loss at each of them. In simulation, 16 receivers that each lose 10 % independently took 24.5 % more packets than symbols, all of them together, against 18.7 % for one alone. The encoder tells them apart by the ID given to `Encoder::handle_feedback`; `FecSender` uses their addresses, so its destination may be a multicast group. A receiver that stays silent while others report is forgotten after four windows of symbols. If the window can fill up (`BackpressureMode::Reject`), nothing more is sent then, and the application has to call `Encoder::remove_receiver` for those that have left. Not solved yet: every receiver sends feedback of its own, the transport has no key for a group and has not been tried on a real multicast network, and `SessionBuilder` is for two ends only.
 - Optional async UDP transport built on `tokio::net::UdpSocket`, with `Stream` and `Sink` impls.
 - Backpressure flow control — the encoder can return `WindowFull` to the caller instead of evicting unacknowledged symbols.
 
@@ -261,6 +263,7 @@ Encoding is dominated by the SIMD multiply-accumulate and scales with the window
 - Messages of any length over lossy sessions, one by one and several in one symbol, with and without symbols that are lost for good.
 - Sessions with a key against someone in between who drops, damages, repeats, reflects and forges packets, or replays a recorded session.
 - Sessions whose ends change their addresses, swap them, or have recordings of theirs sent from elsewhere.
+- One sender with several receivers that lose different packets, and with some that leave.
 - Sessions over two emulated links, of which one after the other fails, or one in one direction only.
 - File transfers and tunnels with the real `delp` binary, over links that lose packets.
 - The JavaScript interface, in Node.js (`cd delp-js && ./build.sh && node --test`), including that the SIMD code computes the same as the portable code.
