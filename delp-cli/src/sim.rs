@@ -18,7 +18,7 @@ use delp::links::{TwoLinks, Via};
 use delp::policy::{FecRateController, FeedbackPolicy};
 use delp::wire::{CommonHeader, DelpPacket};
 use delp::{
-    AnyAckPolicy, ConstantFecRate, ConstantFeedbackPolicy, HybridFecRate, LossAwareFeedbackPolicy,
+    AllAckPolicy, ConstantFecRate, ConstantFeedbackPolicy, HybridFecRate, LossAwareFeedbackPolicy,
     NoCongestionControl,
 };
 
@@ -83,6 +83,10 @@ pub struct Scenario {
     /// Mean time for which a link loses everything, instead of `burst`.
     pub burst_us: Option<f64>,
     pub second_link: Option<SecondLink>,
+    /// Receivers of the same packets, each with losses of its own.
+    pub receivers: u32,
+    /// Loss of all receivers but the first, with the same `burst`, if not `loss`.
+    pub others_loss: Option<f64>,
     /// Time between source symbols, in microseconds.
     pub interval_us: u64,
     pub delay_us: u64,
@@ -97,7 +101,11 @@ pub struct Scenario {
 
 #[derive(Clone, Debug, Default)]
 pub struct Report {
+    /// Packets that should have reached a receiver, for each receiver, and those
+    /// that did not.
+    pub expected: u64,
     pub channel_lost: u64,
+    /// Packets sent, once for all receivers.
     pub sent: u64,
     /// Bytes of data, and of all packets that carry it or repair it.
     pub data_bytes: u64,
@@ -108,7 +116,9 @@ pub struct Report {
     /// has the most.
     pub coded_header_bytes: u64,
     pub max_coded_header: usize,
+    /// By all receivers.
     pub feedback_sent: u64,
+    /// Symbols to deliver, for each receiver.
     pub symbols: u64,
     pub undelivered: u64,
     /// Submission-to-delivery time of each delivered symbol, ascending.
@@ -125,7 +135,7 @@ impl Report {
         1.0 - in_time as f64 / self.symbols.max(1) as f64
     }
     pub fn channel_loss(&self) -> f64 {
-        self.channel_lost as f64 / self.sent.max(1) as f64
+        self.channel_lost as f64 / self.expected.max(1) as f64
     }
     /// Packets sent per symbol, beyond the first.
     pub fn overhead(&self) -> f64 {
@@ -144,6 +154,7 @@ impl Report {
         self.latency_us.get(i).copied().unwrap_or(0) as f64 / 1000.0
     }
     fn merge(&mut self, other: Report) {
+        self.expected += other.expected;
         self.channel_lost += other.channel_lost;
         self.sent += other.sent;
         self.data_bytes += other.data_bytes;
@@ -307,9 +318,43 @@ enum Event {
     Submit(u32),
     /// No symbol has followed the last one for a while.
     Gap,
-    Data(Vec<u8>),
-    Feedback(Vec<u8>),
-    Deadline,
+    /// The number of the receiver, and the packet.
+    Data(usize, Bytes),
+    Feedback(usize, Vec<u8>),
+    Deadline(usize),
+}
+
+/// One of the receivers, and its links.
+struct Receiver<P: FeedbackPolicy> {
+    decoder: Decoder<P>,
+    forward: Links,
+    reverse: Links,
+    deadline: Option<Duration>,
+}
+
+impl<P: FeedbackPolicy> Receiver<P> {
+    fn new(sc: &Scenario, number: u32, feedback: P) -> anyhow::Result<Self> {
+        let mut config = DecoderConfig::builder(sc.symbol_size)
+            .field(sc.field)
+            .unordered(sc.unordered);
+        if let Some(us) = sc.max_wait_us {
+            config = config.max_wait(Duration::from_micros(us));
+        }
+        let (loss, seed) = match number {
+            0 => (sc.loss, sc.seed),
+            _ => (
+                sc.others_loss.unwrap_or(sc.loss),
+                Rng(sc.seed ^ u64::from(number) << 32).next(),
+            ),
+        };
+        let sc = Scenario { loss, ..sc.clone() };
+        Ok(Self {
+            decoder: Decoder::new(config.build()?, feedback),
+            forward: Links::new(&sc, seed),
+            reverse: Links::new(&sc, !seed),
+            deadline: None,
+        })
+    }
 }
 
 /// The symbol with this ID, and how much of it is data.
@@ -358,14 +403,16 @@ fn with_rate<F: FecRateController>(
     }
 }
 
-fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
+fn simulate_with<F: FecRateController, P: FeedbackPolicy + Clone>(
     sc: &Scenario,
     strategy: MatrixStrategy,
     rate: F,
     feedback: P,
 ) -> anyhow::Result<Report> {
     let second = sc.second_link.map(|link| (link.loss, link.burst));
-    for (loss, burst) in [Some((sc.loss, sc.burst)), second].into_iter().flatten() {
+    let others = sc.others_loss.map(|loss| (loss, sc.burst));
+    let losses = [Some((sc.loss, sc.burst)), second, others];
+    for (loss, burst) in losses.into_iter().flatten() {
         ensure!((0.0..1.0).contains(&loss), "the loss must be in 0.0..1.0");
         ensure!(
             sc.burst_us.is_some() || burst >= 1.0 && loss / (1.0 - loss) <= burst,
@@ -382,6 +429,12 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
         "--data must be MIN:MAX with MIN <= MAX <= --symbol-size"
     );
 
+    ensure!(sc.receivers > 0, "--receivers must be at least 1");
+    ensure!(
+        sc.receivers == 1 || sc.second_link.is_none(),
+        "--spread is for one receiver only"
+    );
+
     let mut enc = Encoder::new(
         EncoderConfig::builder(sc.symbol_size)
             .trim(sc.trim)
@@ -390,19 +443,13 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
             .matrix_strategy(strategy)
             .backpressure(BackpressureMode::EvictOldest)
             .build()?,
-        AnyAckPolicy,
+        AllAckPolicy,
         NoCongestionControl,
         rate,
     );
-    let mut dec_cfg = DecoderConfig::builder(sc.symbol_size)
-        .field(sc.field)
-        .unordered(sc.unordered);
-    if let Some(us) = sc.max_wait_us {
-        dec_cfg = dec_cfg.max_wait(Duration::from_micros(us));
-    }
-    let mut dec = Decoder::new(dec_cfg.build()?, feedback);
-    let mut forward = Links::new(sc, sc.seed);
-    let mut reverse = Links::new(sc, !sc.seed);
+    let mut receivers = (0..sc.receivers)
+        .map(|number| Receiver::new(sc, number, feedback.clone()))
+        .collect::<anyhow::Result<Vec<_>>>()?;
 
     // The stream runs on past the measured symbols, so that the last of them
     // have the same chance of recovery as the rest.
@@ -416,10 +463,9 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
     push(&mut events, 0, Event::Submit(0));
 
     let mut report = Report {
-        symbols: u64::from(sc.symbols),
+        symbols: u64::from(sc.symbols) * u64::from(sc.receivers),
         ..Report::default()
     };
-    let mut deadline = None;
     while let Some(Reverse((now, _, ev))) = events.pop() {
         let time = Duration::from_micros(now);
         // What the encoder sends, if this is an event at its end.
@@ -439,10 +485,10 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
             Event::Gap if enc.loss_rate() >= GAP_MIN_LOSS => {
                 enc.generate_coded()?.into_iter().collect()
             }
-            Event::Feedback(raw) => {
+            Event::Feedback(from, raw) => {
                 if let DelpPacket::Feedback(p) = DelpPacket::parse(raw)? {
-                    enc.handle_feedback(0, &p);
-                    forward.chooser.on_feedback(&p, time);
+                    enc.handle_feedback(*from as u64, &p);
+                    receivers[*from].forward.chooser.on_feedback(&p, time);
                 }
                 if sc.repair_at_once {
                     enc.generate_repair()?
@@ -450,7 +496,7 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
                     Vec::new()
                 }
             }
-            Event::Gap | Event::Data(_) | Event::Deadline => Vec::new(),
+            Event::Gap | Event::Data(..) | Event::Deadline(_) => Vec::new(),
         };
         for out in sent {
             let (raw, symbol) = match out {
@@ -466,18 +512,29 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
                     (b, None)
                 }
             };
-            for arrival in forward.send(now, symbol).into_iter().flatten() {
-                report.sent += 1;
-                report.sent_bytes += raw.len() as u64;
-                match arrival {
-                    Some(at) => push(&mut events, at, Event::Data(raw.clone())),
-                    None => report.channel_lost += 1,
+            let raw = Bytes::from(raw);
+            for (number, receiver) in receivers.iter_mut().enumerate() {
+                for arrival in receiver.forward.send(now, symbol).into_iter().flatten() {
+                    // Two links are two packets, several receivers are not.
+                    if number == 0 {
+                        report.sent += 1;
+                        report.sent_bytes += raw.len() as u64;
+                    }
+                    report.expected += 1;
+                    match arrival {
+                        Some(at) => push(&mut events, at, Event::Data(number, raw.clone())),
+                        None => report.channel_lost += 1,
+                    }
                 }
             }
         }
+        let (Event::Data(number, _) | Event::Deadline(number)) = ev else {
+            continue;
+        };
+        let receiver = &mut receivers[number];
+        let dec = &mut receiver.decoder;
         let decoded = match ev {
-            Event::Submit(_) | Event::Gap | Event::Feedback(_) => continue,
-            Event::Data(raw) => {
+            Event::Data(_, raw) => {
                 dec.set_time(time);
                 match DelpPacket::parse(&raw)? {
                     DelpPacket::Source(p) => dec.handle_source(&p)?,
@@ -485,7 +542,7 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
                     DelpPacket::Feedback(_) => unreachable!("only data goes forward"),
                 }
             }
-            Event::Deadline => dec.handle_timeout(time),
+            _ => dec.handle_timeout(time),
         };
         for ev in decoded {
             match ev {
@@ -498,18 +555,18 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy>(
                 }
                 DecoderEvent::SendFeedback(raw) => {
                     report.feedback_sent += 1;
-                    for at in reverse.send_feedback(now).into_iter().flatten() {
-                        push(&mut events, at, Event::Feedback(raw.clone()));
+                    for at in receiver.reverse.send_feedback(now).into_iter().flatten() {
+                        push(&mut events, at, Event::Feedback(number, raw.clone()));
                     }
                 }
                 _ => {}
             }
         }
         // One that is no longer current when it comes up does nothing.
-        if dec.next_deadline() != deadline {
-            deadline = dec.next_deadline();
-            if let Some(at) = deadline {
-                push(&mut events, at.as_micros() as u64, Event::Deadline);
+        if dec.next_deadline() != receiver.deadline {
+            receiver.deadline = dec.next_deadline();
+            if let Some(at) = receiver.deadline {
+                push(&mut events, at.as_micros() as u64, Event::Deadline(number));
             }
         }
     }
@@ -558,6 +615,13 @@ pub fn run(
             link.spread,
             link.loss * 100.0,
             link.delay_us as f64 / 1000.0,
+        );
+    }
+    if sc.receivers > 1 {
+        println!(
+            "  {} receivers, all but the first with loss={:.1}%\n",
+            sc.receivers,
+            sc.others_loss.unwrap_or(sc.loss) * 100.0,
         );
     }
     println!(
@@ -624,6 +688,8 @@ mod tests {
             burst: 4.0,
             burst_us: None,
             second_link: None,
+            receivers: 1,
+            others_loss: None,
             interval_us: 1000,
             delay_us: 20_000,
             jitter_us: 0,
@@ -969,6 +1035,49 @@ mod tests {
         let (late_filled, _) = run(3.0, true, Some(8000));
         println!("late, in bursts: {late}, gaps filled: {late_filled}");
         assert!(late_filled < late / 2.5);
+    }
+
+    /// Each coded packet repairs other losses at each receiver, so sixteen take little
+    /// more than one, and the one with the worst link is not forgotten when the
+    /// others report that all is well.
+    #[test]
+    fn many_receivers_share_repair() {
+        let run = |receivers, loss, others_loss| {
+            let sc = Scenario {
+                symbols: 5000,
+                window: 128,
+                loss,
+                burst: independent_burst(loss),
+                receivers,
+                others_loss: Some(others_loss),
+                rate: Rate::Hybrid(1.25),
+                feedback_every: 32,
+                feedback_busy: Some(4),
+                delay_us: 25_000,
+                unordered: true,
+                ..scenario()
+            };
+            let r = simulate_many(&sc, MatrixStrategy::Vandermonde, 4).unwrap();
+            assert_eq!(r.expected, r.sent * u64::from(receivers));
+            (r.unusable(100_000), r.overhead())
+        };
+        let run = &run;
+        let cases = [
+            (1, 0.1, 0.1),
+            (16, 0.1, 0.1),
+            (1, 0.2, 0.2),
+            (16, 0.2, 0.01),
+        ];
+        let [alone, alike, alone_worse, one_worse] = std::thread::scope(|scope| {
+            let runs = cases.map(|(n, loss, others)| scope.spawn(move || run(n, loss, others)));
+            runs.map(|run| run.join().unwrap())
+        });
+        println!("late and overhead: {alone:?}, {alike:?}, {alone_worse:?}, {one_worse:?}");
+        assert!(alike.0 < 0.0003);
+        assert!(alike.1 < alone.1 + 0.08);
+        // Taking the latest report for that of all: 0.8 %.
+        assert!(one_worse.0 < 0.001);
+        assert!(one_worse.1 < alone_worse.1 + 0.05);
     }
 
     /// Leaving out the padding changes nothing but the size of the packets.

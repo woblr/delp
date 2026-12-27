@@ -32,7 +32,8 @@ pub struct EncoderState<'a> {
     /// Highest source ID the receiver is known to have, from the latest
     /// feedback packet.  Anything sent after it may still be in flight.
     pub receiver_high_id: SourceSymbolId,
-    /// Loss rate from the latest feedback packet (0.0..=1.0).
+    /// Loss rate from the latest feedback packet (0.0..=1.0).  When packets are
+    /// about to be generated: the highest of all receivers.
     pub loss_rate: f64,
     /// Source IDs currently in the encoding window.
     pub window_ids: &'a [SourceSymbolId],
@@ -66,6 +67,10 @@ struct ReceiverEntry {
     sack: VecDeque<u64>,
     /// [`FeedbackPacket::compact_ids`] of the latest packet.
     compact_ids: bool,
+    /// Loss rate in the latest packet.
+    loss_rate: f64,
+    /// The next source ID when the latest packet came.
+    heard_at: SourceSymbolId,
 }
 
 impl ReceiverEntry {
@@ -138,6 +143,38 @@ impl ReceiverAckState {
             }
             entry.advance_to(next);
         }
+    }
+
+    /// Feedback has come from this receiver, which [`Self::update`] knows.
+    pub(crate) fn on_heard(
+        &mut self,
+        receiver_id: ReceiverId,
+        loss_rate: f64,
+        next_source_id: SourceSymbolId,
+    ) {
+        if let Some(entry) = self.receivers.get_mut(&receiver_id) {
+            entry.loss_rate = loss_rate;
+            entry.heard_at = next_source_id;
+        }
+    }
+
+    /// Receivers that were last heard from before `id` was the next source ID.
+    pub(crate) fn silent_since(&self, id: SourceSymbolId) -> Vec<ReceiverId> {
+        let silent = self.receivers.iter().filter(|(_, e)| e.heard_at < id);
+        silent.map(|(&receiver_id, _)| receiver_id).collect()
+    }
+
+    /// Returns `false` if there is no such receiver.
+    pub(crate) fn remove(&mut self, receiver_id: ReceiverId) -> bool {
+        self.receivers.remove(&receiver_id).is_some()
+    }
+
+    /// The highest loss rate that a receiver has reported last.
+    pub(crate) fn max_loss_rate(&self) -> f64 {
+        self.receivers
+            .values()
+            .map(|e| e.loss_rate)
+            .fold(0.0, f64::max)
     }
 
     /// Returns `true` if `id` has been acknowledged by `receiver_id`.
@@ -238,6 +275,26 @@ pub trait FecRateController: Send + 'static {
         nb_missing: u32,
         nb_unused: u32,
     );
+
+    /// Called instead of [`Self::on_feedback`], with the receiver that sent it.
+    ///
+    /// The default leaves out who it was.  Controllers that serve several receivers
+    /// at once have to tell their reports apart, and those that wrap another
+    /// controller should pass this on.
+    fn on_feedback_from(
+        &mut self,
+        _receiver_id: ReceiverId,
+        state: EncoderState<'_>,
+        loss_rate: f64,
+        nb_missing: u32,
+        nb_unused: u32,
+    ) {
+        self.on_feedback(state, loss_rate, nb_missing, nb_unused);
+    }
+
+    /// Called when a receiver is not taken into account any more, see
+    /// [`Encoder::remove_receiver`](crate::codec::Encoder::remove_receiver).
+    fn on_receiver_removed(&mut self, _receiver_id: ReceiverId) {}
 }
 
 // ── FeedbackPolicy ───────────────────────────────────────────────────────

@@ -72,7 +72,7 @@ where
     /// rotating the y-point assignment so successive cycles produce
     /// linearly-independent rows.  Vandermonde always uses generation 0.
     generation: u8,
-    /// Loss rate from the latest feedback packet.
+    /// Highest loss rate that a receiver has reported last.
     loss_rate: f64,
     /// Highest source ID covered by the latest feedback packet.
     receiver_high_id: SourceSymbolId,
@@ -460,21 +460,25 @@ where
     }
 
     /// Process a received feedback (window update) packet from a decoder.
+    ///
+    /// If several receivers get the same packets, `receiver_id` tells them apart.
+    /// One that stays silent while others report is forgotten after a while, as by
+    /// [`Self::remove_receiver`]: once as many symbols were sent as fit into four
+    /// windows, and at least 256.  Its next feedback brings it back.
     pub fn handle_feedback(&mut self, receiver_id: ReceiverId, pkt: &FeedbackPacket) {
-        self.ack_state.update(receiver_id, pkt);
-
-        let ids = self.window.id_slice();
-        let to_rm = self.window_policy.symbols_to_remove(&self.ack_state, &ids);
-        if !to_rm.is_empty() {
-            debug!(?to_rm, "evicting ACK'd symbols from window");
-            self.window.remove_ids(&to_rm);
-        }
-
         let loss = FeedbackPacket::decode_plr(pkt.plr_raw);
+        let next = self.window.next_id;
+        self.ack_state.update(receiver_id, pkt);
+        self.ack_state.on_heard(receiver_id, loss, next);
+        for silent in self.ack_state.silent_since(self.silence_limit()) {
+            self.forget(silent);
+        }
+        self.remove_acknowledged();
+
         let nb_miss = pkt.nb_missing_src;
         let nb_unused = pkt.nb_not_used_coded;
 
-        self.loss_rate = loss;
+        self.loss_rate = self.ack_state.max_loss_rate();
         self.receiver_high_id = pkt
             .acked_ids()
             .last()
@@ -488,11 +492,61 @@ where
             self.receiver_high_id,
             loss,
         );
-        self.fec.on_feedback(state, loss, nb_miss, nb_unused);
+        self.fec
+            .on_feedback_from(receiver_id, state, loss, nb_miss, nb_unused);
         if !pkt.cci.is_empty() {
             self.cc.process_cci(&pkt.cci);
         }
         self.cc.on_feedback(state, loss, nb_miss, nb_unused);
+    }
+
+    /// Take a receiver out of account that has left: symbols no longer wait for its
+    /// acknowledgement, and repair and redundancy no longer allow for its losses.
+    ///
+    /// Needed with several receivers if the window can fill up, that is with
+    /// [`AllAckPolicy`](crate::policy::AllAckPolicy) and
+    /// [`BackpressureMode::Reject`]: then nothing more is sent, and a receiver that
+    /// has left is never found out by its silence.  If it was not gone after all,
+    /// its next feedback brings it back.
+    ///
+    /// Returns `false` if nothing was heard from such a receiver.
+    pub fn remove_receiver(&mut self, receiver_id: ReceiverId) -> bool {
+        let known = self.forget(receiver_id);
+        if known {
+            self.loss_rate = self.ack_state.max_loss_rate();
+            self.remove_acknowledged();
+        }
+        known
+    }
+
+    fn forget(&mut self, receiver_id: ReceiverId) -> bool {
+        let known = self.ack_state.remove(receiver_id);
+        if known {
+            debug!(receiver_id, "forgetting a receiver");
+            self.fec.on_receiver_removed(receiver_id);
+        }
+        known
+    }
+
+    /// A receiver last heard from before this was the next source ID may be gone.
+    fn silence_limit(&self) -> SourceSymbolId {
+        let symbols = self.config.window_capacity.saturating_mul(4).max(256);
+        let symbols = SourceSymbolId::try_from(symbols).unwrap_or(SourceSymbolId::MAX);
+        self.window.next_id.saturating_sub(symbols)
+    }
+
+    fn remove_acknowledged(&mut self) {
+        let ids = self.window.id_slice();
+        let to_rm = self.window_policy.symbols_to_remove(&self.ack_state, &ids);
+        if !to_rm.is_empty() {
+            debug!(?to_rm, "evicting ACK'd symbols from window");
+            self.window.remove_ids(&to_rm);
+        }
+    }
+
+    /// Receivers that feedback has come from, except those that were removed.
+    pub fn receiver_ids(&self) -> impl Iterator<Item = ReceiverId> + '_ {
+        self.ack_state.receiver_ids()
     }
 
     /// Whether the congestion controller currently permits sending.
@@ -514,7 +568,8 @@ where
     pub fn next_source_id(&self) -> u32 {
         self.window.next_id
     }
-    /// Loss rate the receiver reported last (0.0..=1.0).
+    /// Loss rate the receiver reported last (0.0..=1.0), or the highest of several
+    /// receivers.
     pub fn loss_rate(&self) -> f64 {
         self.loss_rate
     }

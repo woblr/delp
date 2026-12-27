@@ -214,6 +214,14 @@ enum Command {
         /// One-way delay of the second link (default: as the first).
         #[arg(long, value_name = "MS", requires = "spread")]
         second_delay_ms: Option<f64>,
+        /// Receivers of the same packets, as with multicast, each with losses of its
+        /// own.  Only the overhead counts packets once, the rest is over all receivers.
+        #[arg(long, default_value = "1", conflicts_with = "spread")]
+        receivers: u32,
+        /// Average packet loss rate of all receivers but the first (default: as the
+        /// first).
+        #[arg(long, value_name = "LOSS", requires = "receivers")]
+        others_loss: Option<f64>,
         /// Milliseconds between source symbols.
         #[arg(long, default_value = "1.0")]
         interval_ms: f64,
@@ -480,6 +488,8 @@ async fn main() -> anyhow::Result<()> {
             spread,
             second_loss,
             second_delay_ms,
+            receivers,
+            others_loss,
             interval_ms,
             delay_ms,
             jitter_ms,
@@ -524,6 +534,8 @@ async fn main() -> anyhow::Result<()> {
                         delay_us: us(second_delay_ms.unwrap_or(delay_ms)),
                     }
                 }),
+                receivers,
+                others_loss,
                 interval_us: us(interval_ms),
                 delay_us: us(delay_ms),
                 jitter_us: us(jitter_ms),
