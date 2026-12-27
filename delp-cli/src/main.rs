@@ -146,6 +146,8 @@ enum Command {
         symbols: usize,
         #[arg(long, value_enum, default_value_t = Strategy::Vandermonde)]
         strategy: Strategy,
+        #[arg(long, value_enum, default_value_t = FieldArg::Gf256)]
+        field: FieldArg,
         /// Drop this fraction of source packets before decoding (0.0..=1.0).
         #[arg(long, default_value = "0.0")]
         loss_rate: f64,
@@ -450,8 +452,9 @@ async fn main() -> anyhow::Result<()> {
             window,
             symbols,
             strategy,
+            field,
             loss_rate,
-        } => bench::run(symbol_size, window, symbols, strategy, loss_rate),
+        } => bench::run(symbol_size, window, symbols, strategy, field, loss_rate),
         Command::Sim {
             symbols,
             runs,

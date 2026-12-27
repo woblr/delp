@@ -14,24 +14,26 @@ use delp::codec::DecoderEvent;
 use delp::config::{BackpressureMode, DecoderConfig, EncoderConfig};
 use delp::wire::{coded::CodedPacket, source::SourcePacket};
 
-use crate::Strategy;
+use crate::{FieldArg, Strategy};
 
 pub fn run(
     symbol_size: usize,
     window: usize,
     n_symbols: usize,
     strategy: Strategy,
+    field: FieldArg,
     loss_rate: f64,
 ) -> anyhow::Result<()> {
     let total_bytes = (symbol_size * n_symbols) as u64;
     println!("delp bench");
     println!(
-        "  symbol_size={} window={} symbols={} total={} MiB strategy={:?} loss={:.1}%",
+        "  symbol_size={} window={} symbols={} total={} MiB strategy={:?} field={:?} loss={:.1}%",
         symbol_size,
         window,
         n_symbols,
         total_bytes / (1024 * 1024),
         strategy,
+        field,
         loss_rate * 100.0
     );
 
@@ -43,6 +45,7 @@ pub fn run(
         .window_capacity(window)
         .fec_rate(1, 1)
         .matrix_strategy(strategy.into_delp())
+        .field(field.into_delp())
         // EvictOldest lets the bench stream past `window` symbols without
         // a real feedback loop — the decoder still receives every coded
         // packet it needs to deliver in order.
@@ -52,6 +55,7 @@ pub fn run(
 
     // Build a matched decoder.
     let dec_cfg = DecoderConfig::builder(symbol_size)
+        .field(field.into_delp())
         .feedback_every(u32::MAX)
         .build()?;
     let mut decoder = DefaultDecoder::with_defaults(dec_cfg);
@@ -137,4 +141,17 @@ pub fn run(
         anyhow::bail!("decoder delivered {delivered}/{n_symbols} symbols — bench is unsound");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// It fails if not every symbol is recovered.
+    #[test]
+    fn runs_over_both_fields() {
+        for field in [FieldArg::Gf16, FieldArg::Gf256] {
+            run(64, 16, 500, Strategy::Vandermonde, field, 0.1).unwrap();
+        }
+    }
 }
