@@ -8,8 +8,6 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::time::{interval, sleep, Instant, MissedTickBehavior};
 
-use crate::wire::LinkPacket;
-
 use super::channel::Channel;
 use super::demux::Inlet;
 use super::routes::SIGN_OF_LIFE;
@@ -18,6 +16,9 @@ use super::routes::SIGN_OF_LIFE;
 const FIRST_SIGNS: Duration = Duration::from_millis(50);
 /// For how long to try that often.
 const EAGER: Duration = Duration::from_secs(1);
+/// Signs of life sent in quick succession when a link has failed or works again, as
+/// some may get lost.
+const REPEAT: u32 = 3;
 
 /// The second link of a session, which can be opened at any time and more than once.
 /// Made by [`DelpSession::second_link`](super::DelpSession::second_link), and of use
@@ -46,7 +47,8 @@ impl SecondLink {
     }
 
     /// Whether the link that the session began with and the second one work, as far
-    /// as this end can tell: something has come over them of late.
+    /// as this end can tell: something has come over them of late, and what it sends
+    /// over them is answered.
     pub fn working(&self) -> [bool; 2] {
         self.channel.routes().working()
     }
@@ -57,6 +59,8 @@ async fn run(channel: Channel, socket: Arc<UdpSocket>, inlet: Inlet) {
     let mut buf = vec![0u8; 65536];
     let begin = Instant::now();
     let mut last = None;
+    let mut working = [false; 2];
+    let mut repeat = 0;
     let mut tick = interval(FIRST_SIGNS);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -66,8 +70,18 @@ async fn run(channel: Channel, socket: Arc<UdpSocket>, inlet: Inlet) {
                 if !channel.routes().is_second(&socket) {
                     return;
                 }
-                let eager = begin.elapsed() < EAGER && !channel.routes().two_work();
-                if eager || last.is_none_or(|at: Instant| at.elapsed() >= SIGN_OF_LIFE) {
+                let (now, in_doubt) = {
+                    let routes = channel.routes();
+                    (routes.working(), routes.in_doubt())
+                };
+                if now != working {
+                    working = now;
+                    repeat = REPEAT;
+                }
+                let eager = begin.elapsed() < EAGER && now != [true; 2];
+                let soon = eager || in_doubt || repeat > 0;
+                repeat = repeat.saturating_sub(1);
+                if soon || last.is_none_or(|at: Instant| at.elapsed() >= SIGN_OF_LIFE) {
                     last = Some(Instant::now());
                     show_life(&channel);
                 }
@@ -88,14 +102,10 @@ async fn run(channel: Channel, socket: Arc<UdpSocket>, inlet: Inlet) {
 /// Tells the other end which link is which, keeps NATs on the way from forgetting
 /// them, and asks for an answer over each.
 fn show_life(channel: &Channel) {
-    let Some(routes) = channel.routes().own() else {
+    let Some(signs) = channel.routes().signs_of_life() else {
         return;
     };
-    for (route, second) in routes.iter().zip([false, true]) {
-        let packet = LinkPacket {
-            second,
-            answer: false,
-        };
+    for (route, packet) in &signs {
         channel.send_copy(&packet.serialise(), route);
     }
 }

@@ -267,11 +267,10 @@ impl Channel {
             Some(link) => Some(link.ok()?),
             None => None,
         };
-        let told = link.map(|link| link.second);
         // An answer only goes back where it was asked for.
         let both = feedback || link.is_some_and(|link| !link.answer);
         self.routes()
-            .on_genuine(counter, src, second.is_some(), told, both);
+            .on_genuine(counter, src, second.is_some(), link, both);
         let Some(link) = link else {
             return Some(packet);
         };
@@ -282,6 +281,7 @@ impl Channel {
             };
             let answer = LinkPacket {
                 answer: true,
+                deaf: false,
                 ..link
             };
             self.send_copy(&answer.serialise(), &back);

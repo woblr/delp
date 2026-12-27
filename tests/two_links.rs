@@ -39,7 +39,8 @@ fn builder() -> SessionBuilder {
 /// A link to `dest` that takes 25 ms each way while it works.
 struct Relay {
     inside: SocketAddr,
-    up: Arc<AtomicBool>,
+    /// From the end that connects, and to it.
+    up: [Arc<AtomicBool>; 2],
     carried: Arc<AtomicU64>,
 }
 
@@ -49,13 +50,14 @@ impl Relay {
         let (inside, outside) = (bind().await, bind().await);
         let relay = Self {
             inside: inside.local_addr().unwrap(),
-            up: Arc::new(AtomicBool::new(true)),
+            up: [(); 2].map(|()| Arc::new(AtomicBool::new(true))),
             carried: Arc::default(),
         };
         let client = Arc::new(Mutex::new(dest));
         for (from, to, there) in [(&inside, &outside, true), (&outside, &inside, false)] {
             let (from, to, client) = (Arc::clone(from), Arc::clone(to), Arc::clone(&client));
-            let (up, carried) = (Arc::clone(&relay.up), Arc::clone(&relay.carried));
+            let up = Arc::clone(&relay.up[usize::from(!there)]);
+            let carried = Arc::clone(&relay.carried);
             tokio::spawn(async move {
                 let mut buf = [0; 4096];
                 loop {
@@ -82,7 +84,9 @@ impl Relay {
     }
 
     fn set_up(&self, up: bool) {
-        self.up.store(up, Ordering::Relaxed);
+        for direction in &self.up {
+            direction.store(up, Ordering::Relaxed);
+        }
     }
 }
 
@@ -113,6 +117,14 @@ async fn meet(client: &mut Session, served: &mut Session) {
             _ = served.receiver_mut().recv_source() => unreachable!(),
             () = sleep(Duration::from_millis(5)) => {}
         }
+    }
+}
+
+async fn read_for(client: &mut Session, served: &mut Session, time: Duration) {
+    tokio::select! {
+        _ = client.receiver_mut().recv_source() => unreachable!(),
+        _ = served.receiver_mut().recv_source() => unreachable!(),
+        () = sleep(time) => {}
     }
 }
 
@@ -325,6 +337,34 @@ async fn a_second_link_can_be_replaced_at_any_time() {
         }
     };
     timeout(LIMIT, steps).await.unwrap();
+}
+
+/// The end that still gets something over the link has to learn that the other one
+/// does not, and neither may think that it works again before it does.
+#[tokio::test]
+async fn a_link_that_fails_in_one_direction_is_left_out_by_both_ends() {
+    let case = |link: usize, direction: usize| async move {
+        let (mut client, mut served, relays) = pair(true).await;
+        // Learn how long answers take.
+        read_for(&mut client, &mut served, Duration::from_millis(1200)).await;
+        let up = &relays[link].up[direction];
+        up.store(false, Ordering::Relaxed);
+        let noticed = async {
+            while client.has_two_links() || served.has_two_links() {
+                read_for(&mut client, &mut served, Duration::from_millis(5)).await;
+            }
+        };
+        timeout(LIMIT, noticed).await.unwrap();
+        for _ in 0..150 {
+            read_for(&mut client, &mut served, Duration::from_millis(10)).await;
+            assert!(!client.has_two_links() && !served.has_two_links());
+        }
+        up.store(true, Ordering::Relaxed);
+        timeout(LIMIT, meet(&mut client, &mut served))
+            .await
+            .unwrap();
+    };
+    tokio::join!(case(0, 0), case(0, 1), case(1, 0), case(1, 1));
 }
 
 #[tokio::test]

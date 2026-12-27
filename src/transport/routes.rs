@@ -1,5 +1,7 @@
 //! Where the other end of a session is: at one address, or at the ends of two links.
 
+#[cfg(feature = "secure")]
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,6 +10,8 @@ use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
 use crate::links::Via;
+#[cfg(feature = "secure")]
+use crate::wire::LinkPacket;
 
 /// Over each of two links, each end shows this often that the link works.
 #[cfg(feature = "secure")]
@@ -19,12 +23,70 @@ const SILENCE: Duration = Duration::from_secs(2);
 /// the other one, of those that take both, and nothing else for `BEHIND`.
 const MISSED: u32 = 3;
 const BEHIND: Duration = Duration::from_millis(100);
+/// An answer to a sign of life is overdue after twice the usual time and this.  A
+/// link is not used either while `MISSED` answers are.
+#[cfg(feature = "secure")]
+const SLACK: Duration = Duration::from_millis(50);
 
 /// Where a datagram goes.
 pub(super) struct Route {
     /// `None` for the socket that the session began with.
     pub(super) socket: Option<Arc<UdpSocket>>,
     pub(super) addr: SocketAddr,
+}
+
+/// The signs of life that this end has sent over a link.  Something may still come
+/// over one that takes nothing there any more, so only the answers tell.
+#[cfg(feature = "secure")]
+#[derive(Default)]
+struct Signs {
+    /// The number of the latest one.
+    number: u8,
+    /// Those that neither they nor any later ones were answered, and when they were
+    /// sent.
+    open: VecDeque<(u8, Instant)>,
+    /// How long answers take.  `None` before the first one, and if the other end is
+    /// a version that does not repeat the numbers.
+    rtt: Option<Duration>,
+}
+
+#[cfg(feature = "secure")]
+impl Signs {
+    /// Fewer than there are numbers.
+    const MAX_OPEN: usize = 128;
+
+    /// The number of one that is sent now.
+    fn next(&mut self) -> u8 {
+        // Earlier versions answer with 0.
+        self.number = self.number.checked_add(1).unwrap_or(1);
+        if self.open.len() >= Self::MAX_OPEN {
+            self.open.pop_front();
+        }
+        self.open.push_back((self.number, Instant::now()));
+        self.number
+    }
+
+    fn on_answer(&mut self, number: u8) {
+        let Some(i) = self.open.iter().position(|&(n, _)| n == number) else {
+            return;
+        };
+        let rtt = self.open[i].1.elapsed();
+        self.open.drain(..=i);
+        // Forgets slowly how long they may take.
+        self.rtt = Some(self.rtt.map_or(rtt, |before| rtt.max(before * 7 / 8)));
+    }
+
+    /// How many should have been answered by now.
+    fn overdue(&self) -> usize {
+        let Some(rtt) = self.rtt else {
+            return 0;
+        };
+        let patience = rtt * 2 + SLACK;
+        self.open
+            .iter()
+            .take_while(|(_, sent)| sent.elapsed() > patience)
+            .count()
+    }
 }
 
 /// One link, or the only one.
@@ -36,6 +98,11 @@ struct Way {
     heard: Instant,
     /// Packets that take both links and have come over the other one since then.
     missed: u32,
+    #[cfg(feature = "secure")]
+    signs: Signs,
+    /// The other end has said that nothing reaches it from here.
+    #[cfg(feature = "secure")]
+    refused: bool,
     /// Of this end, if it is not the one that the session began with.
     socket: Option<Arc<UdpSocket>>,
 }
@@ -48,6 +115,10 @@ impl Way {
             as_of: None,
             heard: Instant::now(),
             missed: 0,
+            #[cfg(feature = "secure")]
+            signs: Signs::default(),
+            #[cfg(feature = "secure")]
+            refused: false,
             socket,
         }
     }
@@ -64,6 +135,10 @@ impl Way {
     }
 
     fn is_alive(&self) -> bool {
+        #[cfg(feature = "secure")]
+        if self.refused || self.signs.overdue() >= MISSED as usize {
+            return false;
+        }
         let silence = self.heard.elapsed();
         silence < BEHIND || silence < SILENCE && self.missed < MISSED
     }
@@ -112,19 +187,20 @@ impl Routes {
     }
 
     /// The other end sealed the datagram with this counter, which came from `src`,
-    /// to the second socket or the first.  If it told the link it came over, that is
-    /// `link`: `Some(true)` for the second.  `both` if it takes both links.
+    /// to the second socket or the first.  `link` if it is a sign of life or an answer
+    /// to one, which tell the link they came over.  `both` if it takes both links.
     #[cfg(feature = "secure")]
     pub(super) fn on_genuine(
         &mut self,
         counter: u64,
         src: SocketAddr,
         second_socket: bool,
-        link: Option<bool>,
+        link: Option<LinkPacket>,
         both: bool,
     ) {
         let own = self.has_second_socket();
-        if !own && link == Some(true) {
+        let told = link.map(|link| link.second);
+        if !own && told == Some(true) {
             self.second.get_or_insert_with(|| Way::new(src, None));
         }
         let Some(second) = &mut self.second else {
@@ -134,7 +210,7 @@ impl Routes {
             second_socket
         } else {
             // Both links lead to the only socket of this end.
-            link.unwrap_or(second.addr == src)
+            told.unwrap_or(second.addr == src)
         };
         let (way, other) = if over_second {
             (second, &mut self.first)
@@ -143,6 +219,22 @@ impl Routes {
         };
         way.on_genuine(counter, src);
         other.missed += u32::from(both);
+        match link {
+            Some(link) if link.answer => way.signs.on_answer(link.number),
+            // They may overtake each other.
+            Some(link) if way.as_of == Some(counter) => way.refused = link.deaf,
+            _ => {}
+        }
+    }
+
+    /// Whether it takes another sign of life to tell if both links work.
+    #[cfg(feature = "secure")]
+    pub(super) fn in_doubt(&self) -> bool {
+        let second = self.second.as_ref();
+        let mut overdue = [Some(&self.first), second].map(|w| w.map_or(0, |w| w.signs.overdue()));
+        overdue.sort_unstable();
+        // If neither is answered, the other end may just be gone.
+        overdue[0] == 0 && (1..MISSED as usize).contains(&overdue[1])
     }
 
     /// Whether the first and the second link work.
@@ -181,12 +273,22 @@ impl Routes {
         [Some(self.first.addr), second].into_iter().flatten()
     }
 
-    /// Both links, whether they work or not.  `None` if there is only one, or the
-    /// other end has added the second.
+    /// A sign of life for each link, whether it works or not.  `None` if there is only
+    /// one, or the other end has added the second.
     #[cfg(feature = "secure")]
-    pub(super) fn own(&self) -> Option<[Route; 2]> {
-        let second = self.second.as_ref().filter(|way| way.socket.is_some())?;
-        Some([self.first.route(), second.route()])
+    pub(super) fn signs_of_life(&mut self) -> Option<[(Route, LinkPacket); 2]> {
+        let second = self.second.as_mut().filter(|way| way.socket.is_some())?;
+        Some(
+            [(&mut self.first, false), (second, true)].map(|(way, second)| {
+                let packet = LinkPacket {
+                    second,
+                    answer: false,
+                    deaf: !way.is_alive(),
+                    number: way.signs.next(),
+                };
+                (way.route(), packet)
+            }),
+        )
     }
 }
 
@@ -199,6 +301,15 @@ mod tests {
         ([127, 0, 0, 1], port).into()
     }
 
+    fn sign(second: bool) -> Option<LinkPacket> {
+        Some(LinkPacket {
+            second,
+            answer: false,
+            deaf: false,
+            number: 1,
+        })
+    }
+
     fn ports(routes: &Routes, via: Via) -> (u16, Option<u16>) {
         let (one, copy) = routes.get(via);
         (one.addr.port(), copy.map(|route| route.addr.port()))
@@ -207,12 +318,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_announced_link_is_used_while_it_works() {
         let mut routes = Routes::new(addr(1));
-        routes.on_genuine(1, addr(1), false, Some(false), false);
+        routes.on_genuine(1, addr(1), false, sign(false), false);
         assert_eq!(ports(&routes, Via::Second), (1, None));
         // A new address alone is no second link.
         routes.on_genuine(2, addr(3), false, None, false);
         assert_eq!(ports(&routes, Via::Both), (3, None));
-        routes.on_genuine(3, addr(2), false, Some(true), false);
+        routes.on_genuine(3, addr(2), false, sign(true), false);
         assert_eq!(ports(&routes, Via::First), (3, None));
         assert_eq!(ports(&routes, Via::Second), (2, None));
         assert_eq!(ports(&routes, Via::Both), (3, Some(2)));
@@ -220,7 +331,7 @@ mod tests {
         // The second one goes on alone, wherever it comes from.
         advance(SILENCE / 2).await;
         routes.on_genuine(4, addr(2), false, None, false);
-        routes.on_genuine(5, addr(4), false, Some(true), false);
+        routes.on_genuine(5, addr(4), false, sign(true), false);
         advance(SILENCE / 2).await;
         assert!(!routes.two_work());
         for via in [Via::First, Via::Second, Via::Both] {
@@ -241,7 +352,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_link_that_falls_behind_is_left_out() {
         let mut routes = Routes::new(addr(1));
-        routes.on_genuine(1, addr(2), false, Some(true), true);
+        routes.on_genuine(1, addr(2), false, sign(true), true);
         routes.on_genuine(2, addr(1), false, None, true);
         for i in 0..2 {
             advance(BEHIND).await;
@@ -274,9 +385,99 @@ mod tests {
         assert!(!routes.two_work());
         routes.on_genuine(1, addr(1), false, None, false);
         assert!(!routes.two_work());
-        routes.on_genuine(2, addr(1), true, Some(true), false);
+        routes.on_genuine(2, addr(1), true, sign(true), false);
         assert!(routes.two_work());
         assert!(routes.get(Via::First).0.socket.is_none());
         assert!(routes.get(Via::Second).0.socket.is_some());
+    }
+
+    /// Sends signs of life, of which the other end answers those over these links at
+    /// once, and returns what it was told about the links.
+    fn show_life(routes: &mut Routes, counter: &mut u64, answered: [bool; 2]) -> [bool; 2] {
+        let signs = routes.signs_of_life().unwrap();
+        for ((_, packet), _) in signs.iter().zip(answered).filter(|(_, answered)| *answered) {
+            *counter += 1;
+            let answer = LinkPacket {
+                answer: true,
+                deaf: false,
+                ..*packet
+            };
+            routes.on_genuine(*counter, addr(1), packet.second, Some(answer), false);
+        }
+        signs.map(|(_, packet)| packet.deaf)
+    }
+
+    async fn with_own_link() -> Routes {
+        advance(SILENCE).await;
+        let mut routes = Routes::new(addr(1));
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        routes.add(socket, addr(1));
+        routes
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_link_without_answers_is_left_out_though_something_comes_over_it() {
+        let (mut routes, mut counter) = (with_own_link().await, 0);
+        show_life(&mut routes, &mut counter, [true; 2]);
+        assert!(routes.two_work() && !routes.in_doubt());
+        for i in 0..MISSED {
+            assert!(routes.two_work());
+            assert_eq!(routes.in_doubt(), i > 0);
+            let deaf = show_life(&mut routes, &mut counter, [false, true]);
+            assert_eq!(deaf, [false; 2]);
+            // Data, which is no answer.
+            counter += 1;
+            routes.on_genuine(counter, addr(1), false, None, false);
+            advance(SLACK + Duration::from_millis(1)).await;
+        }
+        assert_eq!(routes.working(), [false, true]);
+        assert!(!routes.in_doubt());
+        let deaf = show_life(&mut routes, &mut counter, [true; 2]);
+        assert_eq!(deaf, [true, false]);
+        assert!(routes.two_work());
+        assert_eq!(show_life(&mut routes, &mut counter, [true; 2]), [false; 2]);
+    }
+
+    /// They answer with 0 whatever they were asked.
+    #[tokio::test(start_paused = true)]
+    async fn missing_answers_mean_nothing_with_earlier_versions() {
+        let mut routes = with_own_link().await;
+        for counter in 1..300 {
+            routes.signs_of_life().unwrap();
+            for second in [false, true] {
+                let answer = LinkPacket {
+                    second,
+                    answer: true,
+                    deaf: false,
+                    number: 0,
+                };
+                let counter = 2 * counter + u64::from(second);
+                routes.on_genuine(counter, addr(1), second, Some(answer), false);
+            }
+            advance(SIGN_OF_LIFE).await;
+            assert!(routes.two_work() && !routes.in_doubt());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_link_that_the_other_end_refuses_is_left_out() {
+        let mut routes = Routes::new(addr(1));
+        let deaf = |second, deaf| sign(second).map(|sign| LinkPacket { deaf, ..sign });
+        routes.on_genuine(1, addr(1), false, deaf(false, false), true);
+        routes.on_genuine(2, addr(2), false, deaf(true, false), true);
+        assert!(routes.two_work());
+        routes.on_genuine(4, addr(1), false, deaf(false, true), true);
+        assert_eq!(ports(&routes, Via::First), (2, None));
+        // Data does not change that, nor what was sent before.
+        routes.on_genuine(5, addr(1), false, None, false);
+        assert_eq!(routes.working(), [false, true]);
+        routes.on_genuine(3, addr(1), false, deaf(false, false), true);
+        assert_eq!(routes.working(), [false, true]);
+        routes.on_genuine(6, addr(1), false, deaf(false, false), true);
+        assert!(routes.two_work());
+        // If neither is any good, both are tried.
+        routes.on_genuine(7, addr(1), false, deaf(false, true), true);
+        routes.on_genuine(8, addr(2), false, deaf(true, true), true);
+        assert_eq!(ports(&routes, Via::First), (1, Some(2)));
     }
 }

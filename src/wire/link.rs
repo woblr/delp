@@ -7,7 +7,7 @@ use crate::error::{DelpError, Result};
 /// works (delp extension).
 ///
 /// ```text
-/// [CommonHeader][flags: u8][reserved: 3 bytes]
+/// [CommonHeader][flags: u8][number: u8][reserved: 2 bytes]
 /// ```
 ///
 /// Only used in sessions with a key, encrypted like everything else, and if the
@@ -19,6 +19,12 @@ pub struct LinkPacket {
     pub second: bool,
     /// Whether this answers another one, and needs no answer itself (bit 1).
     pub answer: bool,
+    /// Whether the end that sends this gets no answers over this link, so that the
+    /// other one had better not use it (bit 2).  Earlier versions ignore it.
+    pub deaf: bool,
+    /// Tells the packets over a link apart; an answer repeats that of the packet it
+    /// answers.  0 from earlier versions, which do not repeat it either.
+    pub number: u8,
 }
 
 impl LinkPacket {
@@ -37,7 +43,7 @@ impl LinkPacket {
         if header.pkt_type != Self::PACKET_TYPE {
             return Err(DelpError::UnknownPacketType(header.pkt_type));
         }
-        let Some(flags) = buf.get(..Self::SIZE).map(|b| b[CommonHeader::SIZE]) else {
+        let Some(&[flags, number, ..]) = buf.get(CommonHeader::SIZE..Self::SIZE) else {
             return Err(DelpError::BufferTooShort {
                 needed: Self::SIZE,
                 available: buf.len(),
@@ -46,15 +52,17 @@ impl LinkPacket {
         Ok(Self {
             second: flags & 1 != 0,
             answer: flags & 2 != 0,
+            deaf: flags & 4 != 0,
+            number,
         })
     }
 
     pub fn serialise(&self) -> Vec<u8> {
-        let flags = u8::from(self.second) + 2 * u8::from(self.answer);
+        let flags = u8::from(self.second) + 2 * u8::from(self.answer) + 4 * u8::from(self.deaf);
         let mut out = Vec::with_capacity(Self::SIZE);
         out.push(CommonHeader::VERSION << 4);
         out.extend_from_slice(&[0, (Self::SIZE / 4) as u8, Self::PACKET_TYPE]);
-        out.extend_from_slice(&[flags, 0, 0, 0]);
+        out.extend_from_slice(&[flags, self.number, 0, 0]);
         out
     }
 }
@@ -66,8 +74,13 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        for (second, answer) in [(false, false), (true, false), (false, true), (true, true)] {
-            let packet = LinkPacket { second, answer };
+        for flags in 0..8 {
+            let packet = LinkPacket {
+                second: flags & 1 != 0,
+                answer: flags & 2 != 0,
+                deaf: flags & 4 != 0,
+                number: 31 * flags,
+            };
             let mut raw = packet.serialise();
             assert!(LinkPacket::matches(&raw));
             assert_eq!(LinkPacket::parse(&raw).unwrap(), packet);

@@ -125,9 +125,10 @@ where
     /// Only one end does this, usually the one that called
     /// [`SessionBuilder::connect`].  The other one learns of it by itself, and then
     /// uses both links as well.  How is up to each end: see [`Self::spread`].  The
-    /// second link is used once something has come over it, and a link over which
-    /// nothing has come for two seconds is left out until it works again.  What cannot
-    /// be sent over it counts as lost, whatever the reason.
+    /// second link is used once something has come over it.  A link over which nothing
+    /// has come for two seconds, or that has failed in one direction only, is left out
+    /// until it works again.  What cannot be sent over it counts as lost, whatever the
+    /// reason.
     ///
     /// Each end sends a small packet over each link every half second, also while
     /// there is nothing else to send, and feedback takes both links.  This is not
