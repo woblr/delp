@@ -87,6 +87,8 @@ pub struct Scenario {
     pub receivers: u32,
     /// Loss of all receivers but the first, with the same `burst`, if not `loss`.
     pub others_loss: Option<f64>,
+    /// Longest time that a receiver waits before it sends feedback.
+    pub feedback_wait_us: Option<u64>,
     /// Time between source symbols, in microseconds.
     pub interval_us: u64,
     pub delay_us: u64,
@@ -347,6 +349,9 @@ impl<P: FeedbackPolicy> Receiver<P> {
                 Rng(sc.seed ^ u64::from(number) << 32).next(),
             ),
         };
+        if let Some(us) = sc.feedback_wait_us {
+            config = config.gather_feedback(Duration::from_micros(us), seed);
+        }
         let sc = Scenario { loss, ..sc.clone() };
         Ok(Self {
             decoder: Decoder::new(config.build()?, feedback),
@@ -566,7 +571,9 @@ fn simulate_with<F: FecRateController, P: FeedbackPolicy + Clone>(
         if dec.next_deadline() != receiver.deadline {
             receiver.deadline = dec.next_deadline();
             if let Some(at) = receiver.deadline {
-                push(&mut events, at.as_micros() as u64, Event::Deadline(number));
+                // Not before it.
+                let at = at.as_nanos().div_ceil(1000) as u64;
+                push(&mut events, at, Event::Deadline(number));
             }
         }
     }
@@ -690,6 +697,7 @@ mod tests {
             second_link: None,
             receivers: 1,
             others_loss: None,
+            feedback_wait_us: None,
             interval_us: 1000,
             delay_us: 20_000,
             jitter_us: 0,
@@ -1157,5 +1165,42 @@ mod tests {
             worse += u32::from(r.undelivered > max_undelivered || p99 > max_p99);
         }
         assert_eq!(worse, 0, "scenarios got worse, see the output above");
+    }
+
+    /// Receivers that wait a little before they report send much less, and hardly
+    /// more symbols come late.
+    #[test]
+    fn waiting_saves_feedback_of_many_receivers() {
+        let run = |burst, feedback_wait_us| {
+            let sc = Scenario {
+                symbols: 4000,
+                window: 128,
+                burst,
+                receivers: 16,
+                feedback_wait_us,
+                rate: Rate::Hybrid(1.25),
+                feedback_every: 32,
+                feedback_busy: Some(32),
+                delay_us: 25_000,
+                unordered: true,
+                repair_at_once: true,
+                ..scenario()
+            };
+            let r = simulate_many(&sc, MatrixStrategy::Vandermonde, 5).unwrap();
+            let feedback = r.feedback_sent as f64 / r.source_sent as f64;
+            (feedback, r.unusable(100_000), r.overhead())
+        };
+        let run = &run;
+        for (burst, late) in [(independent_burst(0.1), 0.0005), (5.0, 0.005)] {
+            let [without, with] = std::thread::scope(|scope| {
+                [None, Some(10_000)]
+                    .map(|wait| scope.spawn(move || run(burst, wait)))
+                    .map(|run| run.join().unwrap())
+            });
+            println!("feedback, late and overhead: {without:?}, waiting: {with:?}");
+            assert!(with.0 < without.0 * 0.6);
+            assert!(with.1 < late);
+            assert!(with.2 < without.2 + 0.01);
+        }
     }
 }
