@@ -77,6 +77,13 @@ fn pacing_does_not_flood_a_slow_link() {
 }
 
 #[test]
+fn several_receivers() {
+    let out = build_and_run("tests/receivers.c");
+    assert!(out.ends_with("ok\n"), "{out}");
+    println!("{out}");
+}
+
+#[test]
 fn header_is_valid_cpp() {
     let header = Path::new(env!("CARGO_MANIFEST_DIR")).join("include/delp.h");
     run(Command::new("c++")

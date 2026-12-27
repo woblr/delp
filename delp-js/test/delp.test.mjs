@@ -363,6 +363,75 @@ test("trimmed packets are as long as their messages", () => {
   assert.deepEqual(full.map((size, i) => size - trimmed[i]), [997, 298, 958, 298]);
 });
 
+test("several receivers", () => {
+  const { Encoder, Decoder } = simd;
+  // Each packet reaches only some of the receivers, and one of them comes later.
+  // Numbers that a signed integer cannot hold.
+  const ids = [1, 2 ** 32 - 1, 2 ** 31];
+  for (const [pacing, feedbackWait] of [[false, 0], [true, 0], [false, 10], [true, 10]]) {
+    const random = generator(8);
+    const encoder = new Encoder({ symbolSize: 100, pacing });
+    encoder.expectReceivers(2);
+    const receivers = ids.map((id, i) => ({
+      id,
+      decoder: new Decoder({ symbolSize: 100, feedbackWait, joinLate: i === 2 }),
+      joins: i === 2 ? 500 : 0,
+      got: [],
+    }));
+    const back = [];
+    let [now, next] = [1000, 0];
+    for (; next < 1000 || encoder.unacknowledged > 0; now++) {
+      assert(now < 60_000, "stuck");
+      if (next < 1000) {
+        try {
+          encoder.sendMessage(Uint8Array.of(next >> 8, next));
+          next++;
+        } catch (error) {
+          if (error.code !== "WINDOW_FULL") throw error;
+        }
+      } else if (now % 20 === 0) {
+        encoder.repair();
+      }
+      while (back[0]?.at <= now) {
+        const { packet, id } = back.shift();
+        encoder.feedback(packet, now, id);
+      }
+      const packets = [...drain(() => encoder.pollPacket(now))];
+      for (const { id, decoder, got } of receivers.filter((r) => next > r.joins)) {
+        for (const packet of packets) {
+          if (random() >= 0.1) decoder.receive(packet, now);
+        }
+        if (decoder.nextTimeout() !== null && decoder.nextTimeout() <= now) {
+          decoder.timeout(now);
+        }
+        for (const packet of drain(() => decoder.pollFeedback())) {
+          back.push({ at: now + 20, packet, id });
+        }
+        got.push(...[...drain(() => decoder.pollMessage())].map(([a, b]) => a * 256 + b));
+      }
+    }
+    for (const { id, decoder, joins, got } of receivers) {
+      // Everything, from the first one that arrived on.  With pacing, up to a window
+      // of earlier ones was still waiting to be sent.
+      const first = got[0];
+      const earliest = pacing ? joins - 128 : joins;
+      assert(joins ? first >= earliest && first < joins + 20 : first === 0, `${first}`);
+      assert.deepEqual(got, Array.from({ length: 1000 - first }, (_, i) => first + i));
+      assert.equal(encoder.unacknowledgedBy(id), 0);
+      decoder.free();
+    }
+
+    // One leaves.
+    encoder.sendMessage(new Uint8Array(1));
+    assert.equal(encoder.unacknowledgedBy(ids[1]), 1);
+    assert.equal(encoder.removeReceiver(5), false);
+    assert.equal(encoder.removeReceiver(ids[1]), true);
+    assert.equal(encoder.removeReceiver(ids[1]), false);
+    assert.equal(encoder.unacknowledged, 1);
+    encoder.free();
+  }
+});
+
 test("wrong arguments", () => {
   const { Encoder, Decoder } = simd;
   assert.throws(() => new Encoder({ symbolSize: 0 }), code("INVALID_ARGUMENT"));
@@ -379,6 +448,7 @@ test("wrong arguments", () => {
     assert.throws(() => new Encoder(options), RangeError);
   }
   assert.throws(() => new Decoder({ maxWait: -1 }), RangeError);
+  assert.throws(() => new Decoder({ feedbackWait: -1 }), RangeError);
 
   const large = new Encoder({ symbolSize: 16_386 });
   assert.throws(() => large.sendMessage(new Uint8Array(1)), code("SIZE"));
@@ -388,6 +458,9 @@ test("wrong arguments", () => {
   assert.throws(() => encoder.sendMessage(new Uint8Array(33)), code("SIZE"));
   assert.throws(() => encoder.sendMessage("text"), TypeError);
   assert.throws(() => encoder.feedback(new Uint8Array(50), 0), code("PACKET"));
+  assert.throws(() => encoder.feedback(new Uint8Array(50), 0, -1), RangeError);
+  assert.throws(() => encoder.expectReceivers(1.5), RangeError);
+  assert.throws(() => encoder.removeReceiver(), RangeError);
   assert.throws(() => encoder.pollPacket(), RangeError);
   assert.throws(() => encoder.pollPacket(NaN), RangeError);
   const decoder = new Decoder({ symbolSize: 10 });

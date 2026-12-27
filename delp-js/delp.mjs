@@ -78,7 +78,7 @@ export async function load(source) {
 
   // For a configuration, or for results: a pointer or a time at OUT, a length at
   // OUT + 8 and an ID at OUT + 12.
-  const OUT = alloc(56);
+  const OUT = alloc(80);
   // For the address of a new encoder or decoder.
   const NEW = alloc(4);
   // For data passed in.
@@ -177,6 +177,13 @@ export async function load(source) {
     }
     int(48, "maxMessageLength");
     flag(52, "unordered");
+    flag(56, "joinLate");
+    if (options.feedbackWait !== undefined) {
+      config.setBigUint64(OUT + 64, micros("feedbackWait", options.feedbackWait), true);
+      // Has to be different for each receiver.
+      config.setUint32(OUT + 72, Math.random() * 2 ** 32, true);
+      config.setUint32(OUT + 76, Math.random() * 2 ** 32, true);
+    }
     check(construct(OUT, NEW));
     return view().getUint32(NEW, true);
   }
@@ -236,9 +243,24 @@ export async function load(source) {
       return wasm.delp_encoder_next_send(this.#handle.at, OUT) ? time() : null;
     }
 
-    feedback(packet, now) {
+    feedback(packet, now, receiver = 0) {
       const time = micros("now", now);
-      check(wasm.delp_encoder_feedback(this.#handle.at, ...give(packet), time));
+      const from = BigInt(integer("receiver", receiver));
+      check(wasm.delp_encoder_feedback_from(this.#handle.at, from, ...give(packet), time));
+    }
+
+    expectReceivers(count) {
+      check(wasm.delp_encoder_expect_receivers(this.#handle.at, integer("count", count)));
+    }
+
+    removeReceiver(receiver) {
+      const from = BigInt(integer("receiver", receiver));
+      return wasm.delp_encoder_remove_receiver(this.#handle.at, from) === 1;
+    }
+
+    unacknowledgedBy(receiver) {
+      const from = BigInt(integer("receiver", receiver));
+      return wasm.delp_encoder_unacknowledged_by(this.#handle.at, from) >>> 0;
     }
 
     get unacknowledged() {

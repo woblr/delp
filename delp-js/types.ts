@@ -8,7 +8,7 @@ export async function use(channel: { send(data: Uint8Array): void }): Promise<vo
   const delp: Delp = await load(fetch("delp.wasm"));
   await load(new Uint8Array(0));
   const sending: EncoderOptions = { symbolSize: 1200, fec: [1, 4], strategy: "cauchy", pacing: true, trim: true };
-  const receiving: DecoderOptions = { symbolSize: 1200, fieldBits: 8, maxWait: 100, unordered: true };
+  const receiving: DecoderOptions = { symbolSize: 1200, fieldBits: 8, maxWait: 100, unordered: true, joinLate: true, feedbackWait: 10 };
   const encoder: Encoder = new delp.Encoder(sending);
   const decoder: Decoder = new delp.Decoder(receiving);
   try {
@@ -23,6 +23,10 @@ export async function use(channel: { send(data: Uint8Array): void }): Promise<vo
     channel.send(packet);
     decoder.receive(packet, performance.now());
   }
+  encoder.expectReceivers(2);
+  encoder.feedback(new Uint8Array(9), performance.now(), 1);
+  const left: boolean = encoder.removeReceiver(1);
+  console.log(left, encoder.unacknowledgedBy(0));
   const times: (number | null)[] = [encoder.nextSend(), decoder.nextTimeout()];
   const id: number | undefined = decoder.pollSymbol()?.id;
   const rest: number = encoder.unacknowledged + encoder.lossRate + decoder.symbolsLost;

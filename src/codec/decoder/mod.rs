@@ -498,9 +498,10 @@ impl<P: FeedbackPolicy> Decoder<P> {
         }
     }
 
-    /// [`Self::feedback`] that is about to be sent, so that nothing put off has to
-    /// follow it.
-    pub(crate) fn report(&mut self) -> Vec<u8> {
+    /// [`Self::feedback`] that is about to be sent.  What was put off because of
+    /// [`gather_feedback`](crate::config::DecoderConfigBuilder::gather_feedback) does not
+    /// have to follow it then.
+    pub fn report(&mut self) -> Vec<u8> {
         if let Some(gather) = &mut self.gather {
             gather.on_report();
         }
