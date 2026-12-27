@@ -165,6 +165,7 @@ impl<F: FecRateController> Sender<F> {
             .checked_sub(self.started.elapsed())
             .filter(|wait| wait.as_millis() >= 1)
         {
+            self.pacer.on_wait();
             sleep(wait).await;
             self.drain_feedback();
         }

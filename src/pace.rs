@@ -49,6 +49,15 @@ const MIN_INTERVAL: Duration = Duration::from_millis(5);
 const RTT_SAMPLES: usize = 8;
 /// How far a late timer may lag behind the pacing schedule and catch up.
 const CATCH_UP: Duration = Duration::from_millis(2);
+/// The same while a packet was waiting, and at most half a round trip.  On a
+/// busy machine timers are late by that much again and again.  More would drop
+/// more packets from short queues.
+const LATE_CATCH_UP: Duration = Duration::from_millis(20);
+/// How long after a late timer to doubt that a low rate is due to the link.
+const LATE_LIFETIME: Duration = Duration::from_secs(1);
+/// A rate below this fraction of the estimate is less than the sender should
+/// have reached even with [`QUEUE_GAIN`].
+const HELD_DOWN: f64 = 0.7;
 /// Packets that a sender which had little to send may send at once.  The
 /// bandwidth measured is then no more than what it used, and without this a
 /// repair packet would wait as long as the next data takes to come.  Not for a
@@ -94,7 +103,8 @@ enum Phase {
 /// with their own I/O.  To use a `Pacer` directly, send when
 /// [`next_send`](Self::next_send) has passed and fewer than
 /// [`max_in_flight`](Self::max_in_flight) packets are on their way, and report
-/// every packet sent and every feedback packet received.
+/// every packet sent, every one that has to wait and every feedback packet
+/// received.
 pub struct Pacer {
     /// How long the receiver may hold back a report.
     report_delay: Duration,
@@ -121,6 +131,10 @@ pub struct Pacer {
     next_send: Duration,
     /// When the sender last had nothing to send although it might have.
     idle_at: Option<Duration>,
+    /// Whether a packet waits for `next_send`.
+    waiting: bool,
+    /// When such a packet was last sent far too late.
+    late_at: Option<Duration>,
     /// Packets sent, and those of them that are no longer in flight.
     sent: u64,
     settled: u64,
@@ -150,6 +164,8 @@ impl Pacer {
             smoothed_rtt: None,
             next_send: now,
             idle_at: None,
+            waiting: false,
+            late_at: None,
             sent: 0,
             settled: 0,
         }
@@ -210,8 +226,15 @@ impl Pacer {
     pub fn on_send(&mut self, now: Duration) {
         self.forfeit_burst(now);
         self.sent += 1;
-        if now > self.next_send + CATCH_UP {
-            self.idle_at = Some(now);
+        let waited = core::mem::take(&mut self.waiting);
+        let mut catching_up = self.was_late(now, CATCH_UP);
+        if now > self.next_send + CATCH_UP && !catching_up {
+            if waited {
+                self.late_at = Some(now);
+                catching_up = true;
+            } else {
+                self.idle_at = Some(now);
+            }
         }
         let (Some(mut rate), Some(rtt)) = (self.rate(), self.smoothed_rtt) else {
             return;
@@ -223,8 +246,25 @@ impl Pacer {
             rate = rate.max(IDLE_PER_ROUND_TRIP / rtt.as_secs_f64().max(1e-3));
         }
         let gap = Duration::from_secs_f64((1.0 / rate).min(0.1));
-        let earliest = now.saturating_sub(CATCH_UP.max(gap * BURST));
+        let mut catch_up = CATCH_UP.max(gap * BURST);
+        if catching_up {
+            catch_up = catch_up.max(LATE_CATCH_UP.min(rtt / 2));
+        }
+        let earliest = now.saturating_sub(catch_up);
         self.next_send = self.next_send.max(earliest) + gap;
+    }
+
+    /// The next packet is ready, but has to wait for [`next_send`](Self::next_send).
+    ///
+    /// If it is sent much later than that, the timer was late and not the data:
+    /// the sender may then catch up, and does not take the link for slower.
+    pub fn on_wait(&mut self) {
+        self.waiting = true;
+    }
+
+    /// Whether a timer was late within the last `time`.
+    fn was_late(&self, now: Duration, time: Duration) -> bool {
+        self.late_at.is_some_and(|at| now.saturating_sub(at) < time)
     }
 
     /// Called before the amount in flight changes: if it was at its limit, the
@@ -427,7 +467,14 @@ impl Pacer {
         };
         let rate = count / now.saturating_sub(since).as_secs_f64();
         // What was sent before the queue showed says little about the link now.
-        while queueing && self.rates.front().is_some_and(|&(.., full)| !full) {
+        // Nor does a low rate if the sender was too late to send more.
+        let held_down = self.was_late(now, LATE_LIFETIME)
+            && loss < EXCESS_LOSS
+            && self
+                .rates
+                .front()
+                .is_some_and(|&(_, best, _)| rate < best * HELD_DOWN);
+        while queueing && !held_down && self.rates.front().is_some_and(|&(.., full)| !full) {
             self.rates.pop_front();
         }
         while self.rates.back().is_some_and(|&(_, r, _)| r <= rate) {
@@ -437,6 +484,7 @@ impl Pacer {
         // A lower rate only shows that the link is slower if it is also full.
         // Otherwise the sender had less to send.
         while queueing
+            && !held_down
             && self.rates.len() > 1
             && now.saturating_sub(self.rates[0].0) > interval * 10
         {
@@ -599,8 +647,13 @@ impl PacedPath {
             self.settled = self.sent;
             self.stalls += 1;
         }
-        let at = self.pacer.as_ref()?.next_send();
-        (at > now && at >= now + min_pause).then_some(at)
+        let pacer = self.pacer.as_mut()?;
+        let at = pacer.next_send();
+        if at <= now || at < now + min_pause {
+            return None;
+        }
+        pacer.on_wait();
+        Some(at)
     }
 }
 
@@ -741,6 +794,9 @@ mod tests {
         received: u32,
         delivered: u32,
         last_send: Duration,
+        stalled_until: Duration,
+        /// (time the sender hears of it, sent at, number, lost)
+        events: VecDeque<(Duration, Duration, u64, bool)>,
     }
 
     struct Share {
@@ -753,6 +809,24 @@ mod tests {
     /// Flows that share one queue, in virtual time.  `kinds` has a kind and a
     /// start in seconds for each.  Measured over the last two thirds.
     fn share(rate: f64, rtt_ms: u64, queue: f64, secs: u64, kinds: &[(char, u64)]) -> Share {
+        share_busy(rate, rtt_ms, queue, secs, kinds, (0.0, Duration::ZERO))
+    }
+
+    /// The same on a busy machine: this many times per second, and for up to
+    /// this long, a paced flow does nothing.
+    fn share_busy(
+        rate: f64,
+        rtt_ms: u64,
+        queue: f64,
+        secs: u64,
+        kinds: &[(char, u64)],
+        stall: (f64, Duration),
+    ) -> Share {
+        let mut rng = 1u32;
+        let mut random = || {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            f64::from(rng >> 8) / f64::from(1u32 << 24)
+        };
         let t0 = Duration::ZERO;
         let rtt = Duration::from_millis(rtt_ms);
         let mut flows: Vec<State> = kinds
@@ -777,11 +851,11 @@ mod tests {
                     received: 0,
                     delivered: 0,
                     last_send: start,
+                    stalled_until: start,
+                    events: VecDeque::new(),
                 }
             })
             .collect();
-        // (time the sender hears of it, sent at, flow, number, lost)
-        let mut events: VecDeque<(Duration, Duration, usize, u64, bool)> = VecDeque::new();
         let mut free_at = t0;
         let (mut offered, mut dropped, mut waited) = (0u32, 0u32, 0.0);
         let from = t0 + Duration::from_secs(secs) / 3;
@@ -789,48 +863,54 @@ mod tests {
         let mut now = t0;
         while now < end {
             now += Duration::from_micros(100);
-            while events.front().is_some_and(|e| e.0 <= now) {
-                let (_, sent_at, i, nr, lost) = events.pop_front().unwrap();
-                let f = &mut flows[i];
-                let took = now - sent_at;
-                f.received += u32::from(!lost);
-                f.delivered += u32::from(!lost && now >= from);
-                match &mut f.flow {
-                    Flow::Paced(p) => {
-                        if !lost && f.received % 4 == 0 {
-                            f.settled = nr;
-                            p.on_feedback(now, f.received, Some(took), nr, f.sent);
-                        }
-                    }
-                    Flow::Tcp {
-                        cubic,
-                        cwnd,
-                        slow_start,
-                        max,
-                        reduced_at,
-                        recover,
-                    } => {
-                        f.settled = nr;
-                        if lost {
-                            if nr > *recover {
-                                *recover = f.sent;
-                                *slow_start = false;
-                                *max = *cwnd;
-                                *cwnd = (*cwnd * if *cubic { 0.7 } else { 0.5 }).max(2.0);
-                                *reduced_at = now;
+            for f in &mut flows {
+                if stall.0 > 0.0 && random() < stall.0 / 10_000.0 {
+                    f.stalled_until = now + stall.1.mul_f64(random());
+                }
+            }
+            for f in &mut flows {
+                while f.stalled_until <= now && f.events.front().is_some_and(|e| e.0 <= now) {
+                    let (_, sent_at, nr, lost) = f.events.pop_front().unwrap();
+                    let took = now - sent_at;
+                    f.received += u32::from(!lost);
+                    f.delivered += u32::from(!lost && now >= from);
+                    match &mut f.flow {
+                        Flow::Paced(p) => {
+                            if !lost && f.received % 4 == 0 {
+                                f.settled = nr;
+                                p.on_feedback(now, f.received, Some(took), nr, f.sent);
                             }
-                        } else if *slow_start {
-                            *cwnd += 1.0;
-                        } else if *cubic {
-                            let t = (now - *reduced_at).as_secs_f64();
-                            let k = (*max * 0.3 / 0.4).cbrt();
-                            let target = 0.4 * (t + took.as_secs_f64() - k).powi(3) + *max;
-                            // No slower than Reno would be.
-                            let reno = *max * 0.7 + 0.53 * t / took.as_secs_f64();
-                            let target = target.max(reno).min(*cwnd * 1.5);
-                            *cwnd += ((target - *cwnd) / *cwnd).max(0.01 / *cwnd);
-                        } else {
-                            *cwnd += 1.0 / *cwnd;
+                        }
+                        Flow::Tcp {
+                            cubic,
+                            cwnd,
+                            slow_start,
+                            max,
+                            reduced_at,
+                            recover,
+                        } => {
+                            f.settled = nr;
+                            if lost {
+                                if nr > *recover {
+                                    *recover = f.sent;
+                                    *slow_start = false;
+                                    *max = *cwnd;
+                                    *cwnd = (*cwnd * if *cubic { 0.7 } else { 0.5 }).max(2.0);
+                                    *reduced_at = now;
+                                }
+                            } else if *slow_start {
+                                *cwnd += 1.0;
+                            } else if *cubic {
+                                let t = (now - *reduced_at).as_secs_f64();
+                                let k = (*max * 0.3 / 0.4).cbrt();
+                                let target = 0.4 * (t + took.as_secs_f64() - k).powi(3) + *max;
+                                // No slower than Reno would be.
+                                let reno = *max * 0.7 + 0.53 * t / took.as_secs_f64();
+                                let target = target.max(reno).min(*cwnd * 1.5);
+                                *cwnd += ((target - *cwnd) / *cwnd).max(0.01 / *cwnd);
+                            } else {
+                                *cwnd += 1.0 / *cwnd;
+                            }
                         }
                     }
                 }
@@ -839,7 +919,7 @@ mod tests {
             for turn in 0..flows.len() {
                 let i = (turn + (now - t0).as_micros() as usize / 100) % flows.len();
                 let f = &mut flows[i];
-                if now < f.start {
+                if now < f.start || now < f.stalled_until {
                     continue;
                 }
                 loop {
@@ -856,6 +936,7 @@ mod tests {
                                 f.settled = f.sent;
                             }
                             if p.next_send() > now {
+                                p.on_wait();
                                 break;
                             }
                             p.on_send(now);
@@ -878,7 +959,7 @@ mod tests {
                     if !lost {
                         free_at = free_at.max(now) + Duration::from_secs_f64(1.0 / rate);
                     }
-                    events.push_back((free_at + rtt, now, i, f.sent, lost));
+                    f.events.push_back((free_at + rtt, now, f.sent, lost));
                 }
             }
         }
@@ -964,5 +1045,185 @@ mod tests {
                 assert!(r.dropped < 0.05, "{case}");
             }
         }
+    }
+
+    /// Two programs on a busy machine, in virtual time: whenever one of them has
+    /// something to do, it gets to it late.  `stall` is the chance of that and
+    /// the longest it takes, until `busy_until`.  Returns the fraction of the link
+    /// used per half second, and the fraction dropped by the queue.
+    fn busy(
+        (rate, rtt_ms, queue): (f64, u64, f64),
+        stall: (f64, Duration),
+        busy_until: Duration,
+        seed: u32,
+    ) -> (Vec<f64>, f64) {
+        let one_way = Duration::from_millis(rtt_ms) / 2;
+        let mut rng = seed;
+        let mut random = || {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            f64::from(rng >> 8) / f64::from(1u32 << 24)
+        };
+        let mut wake = |at: Duration| {
+            if at < busy_until && random() < stall.0 {
+                at + stall.1.mul_f64(random())
+            } else {
+                at
+            }
+        };
+        let mut pacer = Pacer::new(Duration::ZERO, REPORT_DELAY);
+        // (arrives, sent at, number) and (arrives, sent at, number, received)
+        let mut data: VecDeque<(Duration, Duration, u64)> = VecDeque::new();
+        let mut reports: VecDeque<(Duration, Duration, u64, u32)> = VecDeque::new();
+        let (mut sender_runs, mut receiver_runs) = (None, None);
+        let (mut sent, mut settled, mut received, mut dropped) = (0u64, 0u64, 0u32, 0u32);
+        let mut free_at = Duration::ZERO;
+        let mut used = Vec::new();
+        let mut now = Duration::ZERO;
+        while now < Duration::from_secs(8) {
+            now += Duration::from_micros(100);
+            if now.as_micros() % 500_000 == 0 {
+                used.push(-f64::from(received));
+            }
+            if receiver_runs.is_none() && data.front().is_some_and(|p| p.0 <= now) {
+                receiver_runs = Some(wake(now));
+            }
+            if receiver_runs.is_some_and(|at| at <= now) {
+                receiver_runs = None;
+                while data.front().is_some_and(|p| p.0 <= now) {
+                    let (_, at, nr) = data.pop_front().unwrap();
+                    received += 1;
+                    if received % 4 == 0 {
+                        reports.push_back((now + one_way, at, nr, received));
+                    }
+                }
+            }
+            let open = ((sent - settled) as f64) < pacer.max_in_flight();
+            let due = open && pacer.next_send() <= now;
+            if sender_runs.is_none() && (due || reports.front().is_some_and(|r| r.0 <= now)) {
+                sender_runs = Some(wake(now));
+            }
+            if sender_runs.is_none_or(|at| at > now) {
+                continue;
+            }
+            sender_runs = None;
+            while reports.front().is_some_and(|r| r.0 <= now) {
+                let (_, at, nr, received) = reports.pop_front().unwrap();
+                settled = nr;
+                pacer.on_feedback(now, received, Some(now - at), nr, sent);
+            }
+            while ((sent - settled) as f64) < pacer.max_in_flight() {
+                if pacer.next_send() > now {
+                    pacer.on_wait();
+                    break;
+                }
+                pacer.on_send(now);
+                sent += 1;
+                if free_at.saturating_sub(now).as_secs_f64() * rate >= queue {
+                    dropped += 1;
+                    continue;
+                }
+                free_at = free_at.max(now) + Duration::from_secs_f64(1.0 / rate);
+                data.push_back((free_at + one_way, now, sent));
+            }
+        }
+        let mut before = 0.0;
+        for u in &mut used {
+            let total = -*u;
+            *u = (total - before) / (rate / 2.0);
+            before = total;
+        }
+        (used, f64::from(dropped) / sent as f64)
+    }
+
+    /// Each case is the mean of several runs, with the fractions of the link
+    /// used while the machine is busy and in the two seconds after that.
+    #[test]
+    fn late_timers_do_not_keep_the_sender_slow() {
+        for link in LINKS {
+            for (chance, ms) in [(0.1, 20), (0.5, 10), (0.5, 20)] {
+                let (mut during, mut after, mut dropped) = (0.0, 0.0, 0.0);
+                for seed in 1..=20 {
+                    let stall = (chance, Duration::from_millis(ms));
+                    let (used, lost) = busy(link, stall, Duration::from_secs(4), seed * 7919);
+                    during += used[2..8].iter().sum::<f64>() / 6.0 / 20.0;
+                    after += used[8..12].iter().sum::<f64>() / 4.0 / 20.0;
+                    dropped += lost / 20.0;
+                }
+                let case = format!(
+                    "{link:?} {chance} {ms}ms: busy {during:.2} after {after:.2} dropped {dropped:.3}"
+                );
+                println!("{case}");
+                assert!(during > 0.35, "{case}");
+                assert!(after > 0.7, "{case}");
+                assert!(dropped < 0.1, "{case}");
+            }
+        }
+    }
+
+    /// Catching up must not make them flood the link together.
+    #[test]
+    fn late_timers_do_not_flood_a_shared_link() {
+        for (rate, rtt, queue) in LINKS {
+            for n in [2, 4] {
+                let flows: Vec<_> = (0..n).map(|i| ('p', i)).collect();
+                let stall = (5.0, Duration::from_millis(20));
+                let r = share_busy(rate, rtt, queue, 40, &flows, stall);
+                let case = format!(
+                    "{rate}/s {rtt}ms q={queue}: {:.2?} dropped {:.3}",
+                    r.used, r.dropped
+                );
+                println!("{case}");
+                assert!(r.used.iter().sum::<f64>() > 0.8, "{case}");
+                assert!(r.dropped < 0.1, "{case}");
+            }
+        }
+    }
+
+    /// Only a packet that had to wait makes up for lost time, not one that came
+    /// late.
+    #[test]
+    fn a_pause_for_lack_of_data_is_not_a_late_timer() {
+        let ms = Duration::from_millis;
+        let burst = |wait_again: bool| {
+            let mut pacer = Pacer::new(Duration::ZERO, REPORT_DELAY);
+            pacer.on_send(Duration::ZERO);
+            pacer.on_feedback(ms(50), 1, Some(ms(50)), 1, 1);
+            pacer.on_feedback(ms(100), 100, Some(ms(50)), 100, 100);
+            // Waits, and is sent in time.
+            pacer.on_wait();
+            pacer.on_send(pacer.next_send().max(ms(100)));
+            if wait_again {
+                pacer.on_wait();
+            }
+            let now = pacer.next_send() + ms(500);
+            let mut sent = 0;
+            while pacer.next_send() <= now {
+                pacer.on_send(now);
+                sent += 1;
+            }
+            sent
+        };
+        let (idle, late) = (burst(false), burst(true));
+        println!("{idle} at once after a pause, {late} after a late timer");
+        assert!(late >= 3 * idle, "{idle} {late}");
+    }
+
+    /// The senders of the async transport and the C interface only ask this.
+    #[test]
+    fn a_paced_path_notices_late_timers() {
+        let ms = Duration::from_millis;
+        let mut path = PacedPath::new(Duration::ZERO);
+        path.pacer.as_mut().unwrap().next_send = ms(10);
+        assert!(!path.may_send(ms(5)));
+        path.on_send(None, ms(30));
+        assert_eq!(path.pacer.as_ref().unwrap().late_at, Some(ms(30)));
+        // Nothing waited for this one.
+        assert!(path.may_send(ms(500)));
+        path.on_send(None, ms(500));
+        let pacer = path.pacer.as_ref().unwrap();
+        assert_eq!(
+            (pacer.late_at, pacer.idle_at),
+            (Some(ms(30)), Some(ms(500)))
+        );
     }
 }
