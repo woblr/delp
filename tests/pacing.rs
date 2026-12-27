@@ -10,7 +10,7 @@ use bytes::Bytes;
 use delp::codec::decoder::Decoder;
 use delp::config::{BackpressureMode, DecoderConfig, EncoderConfig};
 use delp::policy::defaults::{HybridFecRate, LossAwareFeedbackPolicy};
-use delp::policy::{AnyAckPolicy, NoCongestionControl};
+use delp::policy::{AllAckPolicy, AnyAckPolicy, NoCongestionControl, WindowPolicy};
 use delp::transport::{FecReceiver, FecSender, SinkSender};
 use delp::Encoder;
 use futures_util::SinkExt;
@@ -91,17 +91,20 @@ fn encoder(
     window: usize,
     backpressure: BackpressureMode,
 ) -> Encoder<AnyAckPolicy, NoCongestionControl, HybridFecRate> {
+    encoder_with(AnyAckPolicy, window, backpressure)
+}
+
+fn encoder_with<W: WindowPolicy>(
+    policy: W,
+    window: usize,
+    backpressure: BackpressureMode,
+) -> Encoder<W, NoCongestionControl, HybridFecRate> {
     let cfg = EncoderConfig::builder(SYM)
         .window_capacity(window)
         .backpressure(backpressure)
         .build()
         .unwrap();
-    Encoder::new(
-        cfg,
-        AnyAckPolicy,
-        NoCongestionControl,
-        HybridFecRate::default(),
-    )
+    Encoder::new(cfg, policy, NoCongestionControl, HybridFecRate::default())
 }
 
 fn receiver(socket: Arc<UdpSocket>, peer: SocketAddr) -> FecReceiver<LossAwareFeedbackPolicy> {
@@ -255,4 +258,99 @@ async fn late_timers_do_not_make_the_sender_slow() {
     println!("{:?}, {dropped} of {offered} dropped", r.elapsed);
     assert!(r.elapsed < Duration::from_secs(6), "{:?}", r.elapsed);
     assert!(dropped * 10 < offered, "{dropped} of {offered} dropped");
+}
+
+/// Stands in for a multicast group: what comes to its address takes all of these links,
+/// each to a receiver of its own that goes on answering.
+async fn group(links: &[Link], sender: SocketAddr) -> (SocketAddr, Vec<Arc<Traffic>>) {
+    let (mut addrs, mut traffic) = (Vec::new(), Vec::new());
+    for &link in links {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let (addr, stats) = emulate(link, sender, socket.local_addr().unwrap());
+        let mut rx = receiver(socket, addr);
+        tokio::spawn(async move { while rx.recv_source().await.is_ok() {} });
+        addrs.push(addr);
+        traffic.push(stats);
+    }
+    let socket = StdSocket::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0; 2048];
+        while let Ok((n, _)) = socket.recv_from(&mut buf) {
+            for addr in &addrs {
+                let _ = socket.send_to(&buf[..n], addr);
+            }
+        }
+    });
+    (addr, traffic)
+}
+
+/// The reports of the fast receiver must not pass for those of the slow one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_is_paced_to_its_slowest_receiver() {
+    let slow = Link {
+        rate: 1200.0,
+        queue: 64.0,
+        delay: Duration::from_millis(25),
+        loss: 0.0,
+    };
+    let fast = Link {
+        rate: 20_000.0,
+        queue: 1000.0,
+        delay: Duration::from_millis(5),
+        loss: 0.0,
+    };
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let (addr, traffic) = group(&[fast, slow], socket.local_addr().unwrap()).await;
+    let mut encoder = encoder_with(AllAckPolicy, 1024, BackpressureMode::Reject);
+    encoder.expect_receivers(2);
+    let mut sink = SinkSender::new(encoder, socket, addr)
+        .pacing(true)
+        .close_timeout(Duration::from_secs(10));
+    let start = Instant::now();
+    let sending = async {
+        for i in 0..1800 {
+            sink.send(payload(i)).await.unwrap();
+        }
+        sink.close().await.unwrap();
+    };
+    let done = timeout(Duration::from_secs(20), sending).await;
+    let offered = traffic[1].offered.load(Ordering::Relaxed);
+    let dropped = traffic[1].dropped.load(Ordering::Relaxed);
+    println!("{:?}, {dropped} of {offered} dropped", start.elapsed());
+    done.expect("not done in time");
+    assert_eq!(sink.inner().encoder().window_size(), 0);
+    assert!(dropped * 10 < offered, "{dropped} of {offered} dropped");
+}
+
+/// What is still on its way to a receiver far away is not missing there.
+#[tokio::test(flavor = "multi_thread")]
+async fn flush_knows_who_is_far_away() {
+    const SYMBOLS: u32 = 200;
+    let far = Link {
+        rate: 20_000.0,
+        queue: 1000.0,
+        delay: Duration::from_millis(100),
+        loss: 0.0,
+    };
+    let near = Link {
+        delay: Duration::from_millis(2),
+        ..far
+    };
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let (addr, traffic) = group(&[near, far], socket.local_addr().unwrap()).await;
+    let mut encoder = encoder_with(AllAckPolicy, 1024, BackpressureMode::Reject);
+    encoder.expect_receivers(2);
+    let mut tx = FecSender::new(encoder, socket, addr);
+    for i in 0..SYMBOLS {
+        tx.send_source(payload(i)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        tx.recv_feedback().await.unwrap();
+    }
+    let sent = |t: &Traffic| t.offered.load(Ordering::Relaxed);
+    let before = sent(&traffic[1]);
+    assert!(tx.flush(Duration::from_secs(10)).await.unwrap());
+    let repair = sent(&traffic[1]) - before;
+    println!("{repair} repair packets");
+    assert!(repair < 30, "{repair}");
 }

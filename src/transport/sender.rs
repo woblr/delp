@@ -18,7 +18,7 @@
 //! is lost like one that the link drops, and sending goes on.  Only if no packet was
 //! ever sent it is an error, as the address is probably wrong then.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::{poll_fn, Future};
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -35,7 +35,7 @@ use crate::codec::encoder::{Encoder, EncoderOutput};
 use crate::config::BackpressureMode;
 use crate::links::{Spread, TwoLinks, Via};
 use crate::message;
-use crate::pace::{PacedPath, FEEDBACK_DELAY, INITIAL_WAIT, MAX_WAIT};
+use crate::pace::{PacedGroup, FEEDBACK_DELAY, INITIAL_WAIT, MAX_TIMED, MAX_WAIT};
 use crate::policy::defaults::HybridFecRate;
 use crate::policy::{
     CongestionControl, FecRateController, ReceiverId, SourceSymbolId, WindowPolicy,
@@ -82,11 +82,11 @@ where
     share: bool,
 }
 
-/// What [`FecSender::flush`] needs to know about the way to the receiver.
+/// What [`FecSender::flush`] needs to know about the way to the receivers.
 struct Path {
     /// The time that all others here are relative to.
     epoch: Instant,
-    packets: PacedPath,
+    packets: PacedGroup,
     /// When the latest coded packets were sent.
     coded_at: VecDeque<Duration>,
     bytes_sent: u64,
@@ -100,7 +100,7 @@ impl Path {
     fn new(channel: &Channel) -> Self {
         Self {
             epoch: Instant::now(),
-            packets: PacedPath::unpaced(Duration::ZERO),
+            packets: PacedGroup::unpaced(Duration::ZERO),
             coded_at: VecDeque::new(),
             bytes_sent: 0,
             contact: channel.contact.clone(),
@@ -117,20 +117,21 @@ impl Path {
         self.packets.on_send(source, now);
         if source.is_none() {
             self.contact.on_ask();
-            if self.coded_at.len() >= PacedPath::MAX_TIMED {
+            if self.coded_at.len() >= MAX_TIMED {
                 self.coded_at.pop_front();
             }
             self.coded_at.push_back(now);
         }
     }
 
-    /// `window` symbols are not acknowledged after this feedback.
-    fn on_feedback(&mut self, fp: &FeedbackPacket, window: usize) {
-        self.packets.on_feedback(fp, window, self.epoch.elapsed());
+    /// `missing` symbols are not acknowledged by this receiver after this feedback.
+    fn on_feedback(&mut self, from: ReceiverId, fp: &FeedbackPacket, missing: usize) {
+        let now = self.epoch.elapsed();
+        self.packets.on_feedback(from, fp, missing, now);
     }
 
     fn last_send(&self) -> Instant {
-        self.epoch + self.packets.last_send
+        self.epoch + self.packets.last_send()
     }
 
     /// When to send the next packet, if not now.
@@ -142,28 +143,25 @@ impl Path {
 
     /// Coded packets that a receiver still needs, as of `report`, which has just
     /// arrived, beyond those on their way.
-    fn needed(&mut self, report: &Report) -> usize {
+    fn needed(&self, report: &Report) -> usize {
         // What was sent since then cannot be reflected in the feedback.
         let Some(seen) = self
             .packets
-            .min_rtt
+            .min_rtt_to(report.from)
             .and_then(|rtt| self.epoch.elapsed().checked_sub(rtt))
         else {
             return 0;
         };
-        while self.coded_at.front().is_some_and(|&at| at <= seen) {
-            self.coded_at.pop_front();
-        }
-        let timed = self.packets.sent_at.iter();
-        let sources = timed.filter(|&&(_, at, _)| at > seen).count();
+        let coded = self.coded_at.iter().rev().take_while(|&&at| at > seen);
+        let sources = self.packets.sources_since(report.from, seen);
         let missing = report.missing.saturating_sub(sources + report.unused);
-        HybridFecRate::repair_size(missing, report.loss).saturating_sub(self.coded_at.len())
+        HybridFecRate::repair_size(missing, report.loss).saturating_sub(coded.count())
     }
 
     /// How long an answer takes to arrive.
     fn answer_time(&self) -> Duration {
         self.packets
-            .min_rtt
+            .longest_rtt()
             .map_or(INITIAL_WAIT, |rtt| rtt * 3 / 2 + 2 * FEEDBACK_DELAY)
     }
 }
@@ -214,7 +212,7 @@ impl Flush {
             patient_until: now + path.answer_time(),
             // Fixed now, while symbols that arrive directly still time the
             // path.  What a flush repairs only looks like a long round trip.
-            interval: PROBE_INTERVAL.max(path.packets.min_rtt.unwrap_or_default() / 4),
+            interval: PROBE_INTERVAL.max(path.packets.longest_rtt().unwrap_or_default() / 4),
             last_heard: now,
             timer: Box::pin(sleep_until(now)),
         }
@@ -288,6 +286,12 @@ where
     /// then wait as long as necessary and process feedback meanwhile, so there
     /// is no need to call [`recv_feedback`](Self::recv_feedback) between them.
     /// This works on top of the encoder's [`CongestionControl`] policy.
+    ///
+    /// If several receivers get the packets, the slowest one sets the pace.  Tell the
+    /// encoder how many there are
+    /// ([`Encoder::expect_receivers`]), or the rate may
+    /// rise too far before the last one has been heard from.  See
+    /// [`PacedGroup`].
     ///
     /// The receiver has to report the number of packets it received, as
     /// [`FecReceiver`](super::FecReceiver) does.
@@ -478,13 +482,14 @@ where
     }
 
     fn poll_pause(&mut self, cx: &mut Context<'_>) -> Poll<TransportResult<()>> {
-        if self.path.packets.pacer.is_none() {
+        if !self.path.packets.is_pacing() {
             return Poll::Ready(Ok(()));
         }
         loop {
             while let Poll::Ready(res) = self.poll_feedback(cx) {
                 res?;
             }
+            follow_encoder(&self.encoder, &mut self.path);
             let Some(at) = self.path.paced_until() else {
                 return Poll::Ready(Ok(()));
             };
@@ -601,6 +606,7 @@ where
                 return Poll::Ready(Ok(false));
             }
 
+            follow_encoder(&self.encoder, &mut self.path);
             let paced_until = self.path.paced_until();
             let permitted = paced_until.is_none() && self.encoder.can_send();
             if flush.packet.is_none() && flush.owes() && permitted {
@@ -978,16 +984,41 @@ where
 {
     let fp = FeedbackPacket::parse(raw).ok()?;
     encoder.handle_feedback(from, &fp);
-    path.on_feedback(&fp, encoder.window_size());
-    let min_rtt = path.packets.min_rtt;
+    let missing = encoder.unacknowledged_by(from);
+    path.on_feedback(from, &fp, missing);
+    // Not before that: the last receiver that was expected is no late one.
+    follow_encoder(encoder, path);
+    let min_rtt = path.packets.shortest_rtt();
     path.monitor.on_feedback(encoder.loss_rate(), min_rtt);
     links.on_feedback(&fp, path.epoch.elapsed());
     Some(Report {
         from,
-        missing: encoder.unacknowledged_by(from),
+        missing,
         unused: fp.nb_not_used_coded as usize,
         loss: FeedbackPacket::decode_plr(fp.plr_raw),
     })
+}
+
+/// Wait for the receivers that the encoder waits for, and not for any that it does not
+/// count any more.
+fn follow_encoder<W, C, F>(encoder: &Encoder<W, C, F>, path: &mut Path)
+where
+    W: WindowPolicy,
+    C: CongestionControl,
+    F: FecRateController,
+{
+    path.packets.expect_receivers(encoder.expected_receivers());
+    // Both are in ascending order.
+    if path.packets.receiver_ids().eq(encoder.receiver_ids()) {
+        return;
+    }
+    let known: BTreeSet<_> = encoder.receiver_ids().collect();
+    let ids: Vec<_> = path.packets.receiver_ids().collect();
+    for id in ids {
+        if !known.contains(&id) {
+            path.packets.remove_receiver(id);
+        }
+    }
 }
 
 /// Who sent feedback from `src`.  With a key, only the one receiver of the session

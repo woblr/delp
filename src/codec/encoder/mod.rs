@@ -522,6 +522,12 @@ where
         self.remove_acknowledged();
     }
 
+    /// How many receivers [`Self::expect_receivers`] is still waiting for, including those
+    /// that have reported.  0 once that many have.
+    pub fn expected_receivers(&self) -> usize {
+        self.expected
+    }
+
     /// Symbols in the window that this receiver has not acknowledged.
     pub fn unacknowledged_by(&self, receiver_id: ReceiverId) -> usize {
         let symbols = self.window.symbols().iter();
