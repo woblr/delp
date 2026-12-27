@@ -3,6 +3,7 @@
 use alloc::collections::BTreeMap;
 use core::time::Duration;
 
+use super::times::{self, RANGES};
 use crate::policy::SourceSymbolId;
 
 /// Estimates the channel loss rate from gaps in the source ID sequence.
@@ -132,34 +133,20 @@ impl LossTracker {
 
 /// How late symbols came, counted in ranges of time.
 #[derive(Debug)]
-struct Lateness([u16; Self::RANGES]);
+struct Lateness([u16; RANGES]);
 
 impl Default for Lateness {
     fn default() -> Self {
-        Self([0; Self::RANGES])
+        Self([0; RANGES])
     }
 }
 
 impl Lateness {
-    /// Four for each power of two, in microseconds, up to 4 s.
-    const RANGES: usize = 88;
-
     fn add(&mut self, by: Duration) {
-        let us = by.as_micros().min(u128::from(u32::MAX)) as u32;
-        // Nothing to wait for.
-        if us == 0 {
-            return;
+        // Otherwise there is nothing to wait for.
+        if let Some(range) = times::range(by) {
+            self.0[range] = self.0[range].saturating_add(1);
         }
-        let log = us.ilog2() as usize;
-        let quarter = ((u64::from(us) << 2) >> log) as usize & 3;
-        let range = (4 * log + quarter).min(Self::RANGES - 1);
-        self.0[range] = self.0[range].saturating_add(1);
-    }
-
-    /// The end of a range.
-    fn end(range: usize) -> Duration {
-        let us = ((5 + range as u64 % 4) << (range / 4)).div_ceil(4);
-        Duration::from_micros(us)
     }
 
     /// The shortest time that at most `count` symbols exceeded.
@@ -168,7 +155,7 @@ impl Lateness {
         for (range, &n) in self.0.iter().enumerate().rev() {
             later += u64::from(n);
             if later > count {
-                return Self::end(range);
+                return times::end(range);
             }
         }
         Duration::ZERO

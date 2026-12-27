@@ -51,7 +51,8 @@ fn shows_that_losses_are_repaired() {
             && number(sent, "loses", true) > 5.0
             && number(sent, "trip", true) >= 20.0
             && number(received, "received", true) > recovered
-            && recovered > 0.0;
+            && recovered > 0.0
+            && number(received, "within", true) >= 0.0;
         if good {
             return;
         }

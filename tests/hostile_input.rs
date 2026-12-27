@@ -249,6 +249,7 @@ proptest! {
         prop_assert_eq!(stats, ordered.stats());
         prop_assert_eq!(stats.received, by_themselves);
         prop_assert_eq!(stats.received + stats.recovered, delivered.len() as u64);
+        prop_assert_eq!(stats.recovery_times.count(), stats.recovered);
         prop_assert_eq!(stats.lost, gaps.len() as u64);
         prop_assert_eq!(stats.source_packets + stats.coded_packets, arrivals.len() as u64);
     }

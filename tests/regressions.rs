@@ -559,6 +559,9 @@ fn recovery_time_is_that_without_the_symbol() {
     let stats = at(45, &c);
     assert_eq!((stats.received, stats.recovered, stats.lost), (3, 1, 0));
     assert_eq!(stats.recovery_time, ms(35));
+    let before = stats.recovery_times;
+    let longest = before.quantile(1.0).unwrap();
+    assert!((ms(35)..ms(44)).contains(&longest), "{longest:?}");
 
     // Too late to count as received.
     let stats = at(50, &s[1]);
@@ -569,4 +572,7 @@ fn recovery_time_is_that_without_the_symbol() {
     let stats = at(60, &c);
     assert_eq!((stats.recovered, stats.coded_packets), (2, 2));
     assert_eq!(stats.recovery_time, ms(35));
+    let times = stats.recovery_times;
+    assert_eq!((times.count(), times.within(ms(0))), (2, 1));
+    assert_eq!(times.since(&before).quantile(1.0), Some(ms(0)));
 }

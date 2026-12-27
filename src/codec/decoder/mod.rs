@@ -1,6 +1,7 @@
 pub mod buffer;
 mod loss;
 pub mod matrix;
+mod times;
 
 use alloc::{
     borrow::Cow,
@@ -25,6 +26,7 @@ use crate::wire::{
 use buffer::SymbolBuffer;
 use loss::LossTracker;
 use matrix::DecodingMatrix;
+pub use times::RecoveryTimes;
 
 // ── Decoder events ────────────────────────────────────────────────────────
 
@@ -71,6 +73,8 @@ pub struct DecoderStats {
     /// first symbol after each of them to its recovery.  More than two seconds may
     /// count as two.  Zero if the decoder is not told the time.
     pub recovery_time: Duration,
+    /// The same for each of them, to tell how long the worst ones took.
+    pub recovery_times: RecoveryTimes,
     /// Valid source packets.  Those beyond `received` were repetitions, or came when
     /// the symbol had been recovered or given up on.
     pub source_packets: u64,
@@ -309,7 +313,9 @@ impl<P: FeedbackPolicy> Decoder<P> {
             debug!(id, "recovered source symbol");
             if self.store(id, data) {
                 self.stats.recovered += 1;
-                self.stats.recovery_time += self.loss.missing_for(id, self.now);
+                let missing = self.loss.missing_for(id, self.now);
+                self.stats.recovery_time += missing;
+                self.stats.recovery_times.add(missing);
             }
         }
     }

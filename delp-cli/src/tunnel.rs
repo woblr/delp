@@ -601,6 +601,11 @@ fn summary(before: &SessionStats, now: &SessionStats, period: Duration) -> Strin
         let time = now.received.recovery_time - before.received.recovery_time;
         let ms = time.as_secs_f64() * 1000.0 / recovered as f64;
         line += &format!(" after {ms:.0} ms");
+        let times = &now.received.recovery_times;
+        let times = times.since(&before.received.recovery_times);
+        if let Some(most) = times.quantile(0.99) {
+            line += &format!(" (99 % within {:.0} ms)", most.as_secs_f64() * 1000.0);
+        }
     }
     line + &format!(", {lost} lost")
 }

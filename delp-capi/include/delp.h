@@ -205,6 +205,36 @@ int delp_decoder_poll_symbol(delp_decoder *decoder, uint32_t *id, const uint8_t 
 /* Symbols given up on so far. */
 uint64_t delp_decoder_symbols_lost(const delp_decoder *decoder);
 
+/* What a decoder has received so far and made of it.  Subtract earlier numbers to
+ * get those of a period. */
+typedef struct delp_stats {
+    /* Symbols that arrived by themselves. */
+    uint64_t received;
+    /* Symbols obtained from repair packets, as they were lost on the way or late. */
+    uint64_t recovered;
+    /* Symbols given up on, as delp_decoder_symbols_lost() returns them. */
+    uint64_t lost;
+    /* How long the recovered ones were missing, added up: from the arrival of the
+     * first symbol after each of them to its recovery.  More than two seconds may
+     * count as two. */
+    uint64_t recovery_time_us;
+    /* Valid packets with a symbol.  Those beyond `received` were repetitions, or
+     * came when the symbol had been recovered or given up on. */
+    uint64_t source_packets;
+    /* Valid repair packets. */
+    uint64_t coded_packets;
+} delp_stats;
+
+/* Sets everything to 0 if `decoder` is NULL. */
+void delp_decoder_stats(const delp_decoder *decoder, delp_stats *stats);
+/* The time within which this fraction of the recovered symbols was there, such as
+ * 0.99; up to a quarter too long.  Returns 1, or 0 if there are none. */
+int delp_decoder_recovery_quantile(const delp_decoder *decoder, double fraction,
+                                   uint64_t *time_us);
+/* How many symbols were recovered within a time.  Some that took more than four
+ * fifths of it may be left out. */
+uint64_t delp_decoder_recovered_within(const delp_decoder *decoder, uint64_t limit_us);
+
 #ifdef __cplusplus
 }
 #endif

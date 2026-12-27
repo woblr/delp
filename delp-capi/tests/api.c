@@ -69,6 +69,13 @@ static void null_pointers(const delp_config *config) {
     CHECK(delp_decoder_poll_message(NULL, &data, &len) == 0);
     CHECK(delp_decoder_poll_symbol(NULL, NULL, &data, &len) == 0);
     CHECK(delp_decoder_symbols_lost(NULL) == 0);
+    delp_stats stats = {1, 1, 1, 1, 1, 1};
+    delp_decoder_stats(NULL, &stats);
+    CHECK(stats.received == 0 && stats.coded_packets == 0);
+    delp_decoder_stats(d, NULL);
+    CHECK(delp_decoder_recovery_quantile(NULL, 0.5, NULL) == 0);
+    CHECK(delp_decoder_recovery_quantile(d, 0.5, NULL) == 0);
+    CHECK(delp_decoder_recovered_within(NULL, 1) == 0);
 
     /* Results that nobody wants. */
     CHECK(delp_encoder_send_message(e, NULL, 0) == DELP_OK);
@@ -187,6 +194,17 @@ static void lose_one(delp_config c, uint64_t max_wait_us, int repair) {
         next = 4;
     }
     CHECK(delp_decoder_symbols_lost(d) == (repair ? 0u : 1u));
+    /* Symbol 3 was missing from the arrival of symbol 4 on, for 6 ms. */
+    delp_stats stats;
+    delp_decoder_stats(d, &stats);
+    CHECK(stats.received == 9 && stats.source_packets == 10);
+    CHECK(stats.recovered == (repair ? 1u : 0u) && stats.coded_packets == stats.recovered);
+    CHECK(stats.lost == 1 - stats.recovered);
+    CHECK(stats.recovery_time_us == 6000 * stats.recovered);
+    CHECK(delp_decoder_recovery_quantile(d, 0.99, &at) == repair);
+    if (repair) CHECK(at >= 6000 && at <= 7500);
+    CHECK(delp_decoder_recovered_within(d, 5999) == 0);
+    CHECK(delp_decoder_recovered_within(d, 7500) == stats.recovered);
     while (delp_decoder_poll_symbol(d, &id, &data, &len)) {
         CHECK(id == next && len == sizeof symbol && data[0] == next && data[49] == next);
         next++;

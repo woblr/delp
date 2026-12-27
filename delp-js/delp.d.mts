@@ -128,6 +128,26 @@ export interface Encoder {
   free(): void;
 }
 
+/** What a decoder has received so far and made of it.  Subtract earlier numbers to
+ * get those of a period. */
+export interface DecoderStats {
+  /** Symbols that arrived by themselves. */
+  received: number;
+  /** Symbols obtained from repair packets, as they were lost on the way or late. */
+  recovered: number;
+  /** Symbols given up on. */
+  lost: number;
+  /** For how many milliseconds the recovered ones were missing, added up: from the
+   * arrival of the first symbol after each of them to its recovery.  More than two
+   * seconds may count as two. */
+  recoveryTime: number;
+  /** Valid packets with a symbol.  Those beyond `received` were repetitions, or came
+   * when the symbol had been recovered or given up on. */
+  sourcePackets: number;
+  /** Valid repair packets. */
+  codedPackets: number;
+}
+
 export interface Decoder {
   /** Process a packet from the sender. */
   receive(packet: ArrayBuffer | ArrayBufferView, now: number): void;
@@ -147,6 +167,13 @@ export interface Decoder {
   pollSymbol(): { id: number; data: Uint8Array } | null;
   /** Symbols given up on so far. */
   readonly symbolsLost: number;
+  stats(): DecoderStats;
+  /** The time in milliseconds within which this fraction of the recovered symbols was
+   * there, such as 0.99; up to a quarter too long.  Null if there are none. */
+  recoveryQuantile(fraction: number): number | null;
+  /** How many symbols were recovered within `limit` milliseconds.  Some that took more
+   * than four fifths of it may be left out. */
+  recoveredWithin(limit: number): number;
   /** Release the memory.  Not done by the garbage collector. */
   free(): void;
 }
