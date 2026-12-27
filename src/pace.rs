@@ -13,15 +13,16 @@
 //!
 //! [`Pacer`] does the measuring.  [`PacedPath`] feeds it: it knows which packets
 //! are on their way and draws the conclusions from each feedback packet.
+//! [`PacedGroup`] does so for several receivers of the same packets.
 //!
 //! Neither reads a clock.  They are told the time as that since any fixed
 //! moment, like [`Decoder::set_time`](crate::Decoder::set_time).  A time earlier
 //! than one before does no harm, but measures nothing.
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use core::time::Duration;
 
-use crate::policy::SourceSymbolId;
+use crate::policy::{ReceiverId, SourceSymbolId};
 use crate::wire::feedback::FeedbackPacket;
 
 /// How fast to probe for bandwidth at the start.
@@ -105,6 +106,7 @@ enum Phase {
 /// [`max_in_flight`](Self::max_in_flight) packets are on their way, and report
 /// every packet sent, every one that has to wait and every feedback packet
 /// received.
+#[derive(Clone)]
 pub struct Pacer {
     /// How long the receiver may hold back a report.
     report_delay: Duration,
@@ -138,6 +140,11 @@ pub struct Pacer {
     /// Packets sent, and those of them that are no longer in flight.
     sent: u64,
     settled: u64,
+    /// Whether another receiver of a group held up the sender in this round trip, while
+    /// this one would have taken more.
+    held_up: bool,
+    /// Whether the latest measurement showed more than the link takes.
+    full: bool,
 }
 
 impl Pacer {
@@ -168,7 +175,17 @@ impl Pacer {
             late_at: None,
             sent: 0,
             settled: 0,
+            held_up: false,
+            full: false,
         }
+    }
+
+    /// For a receiver that others were there before.  What was sent until now says
+    /// nothing about how much gets through to it.
+    fn joining(now: Duration, report_delay: Duration) -> Self {
+        let mut pacer = Self::new(now, report_delay);
+        pacer.progress.clear();
+        pacer
     }
 
     /// Shortest round trip lately.
@@ -197,24 +214,24 @@ impl Pacer {
             .map_or(MIN_IN_FLIGHT, |c| 2.0 * c + MIN_IN_FLIGHT)
     }
 
-    fn gain(&self) -> f64 {
+    fn gain(&self, common_step: Option<usize>) -> f64 {
         match self.phase {
             Phase::Startup { .. } => STARTUP_GAIN,
             Phase::Drain => 1.0 / STARTUP_GAIN,
             Phase::Cruise { .. } if self.queueing => QUEUE_GAIN,
-            Phase::Cruise { step } => CYCLE[step],
+            Phase::Cruise { step } => CYCLE[common_step.unwrap_or(step)],
             Phase::Probe { .. } => 0.5,
         }
     }
 
     /// Packets per second to send now.
-    fn rate(&self) -> Option<f64> {
+    fn rate(&self, common_step: Option<usize>) -> Option<f64> {
         let base = match self.phase {
             Phase::Probe { delivery, .. } => delivery,
             _ => self.bandwidth()?,
         };
         let least = MIN_PER_ROUND_TRIP / self.smoothed_rtt?.as_secs_f64().max(1e-3);
-        Some((base * self.gain()).max(least))
+        Some((base * self.gain(common_step)).max(least))
     }
 
     /// When the next packet may be sent.
@@ -224,6 +241,11 @@ impl Pacer {
 
     /// A packet is being sent.
     pub fn on_send(&mut self, now: Duration) {
+        self.on_send_in_step(now, None);
+    }
+
+    /// The same, with the step of [`CYCLE`] that all receivers of a group are in.
+    fn on_send_in_step(&mut self, now: Duration, common_step: Option<usize>) {
         self.forfeit_burst(now);
         self.sent += 1;
         let waited = core::mem::take(&mut self.waiting);
@@ -236,7 +258,7 @@ impl Pacer {
                 self.idle_at = Some(now);
             }
         }
-        let (Some(mut rate), Some(rtt)) = (self.rate(), self.smoothed_rtt) else {
+        let (Some(mut rate), Some(rtt)) = (self.rate(common_step), self.smoothed_rtt) else {
             return;
         };
         if self
@@ -337,6 +359,9 @@ impl Pacer {
                         best: bandwidth,
                         stalled: 0,
                     }
+                } else if core::mem::take(&mut self.held_up) && !self.full {
+                    // That it did not grow says nothing about this link.
+                    Phase::Startup { best, stalled }
                 } else if stalled < 2 {
                     Phase::Startup {
                         best,
@@ -449,6 +474,7 @@ impl Pacer {
         }
         let ratio = f64::from(delivered) / ((due - due_before) as f64).max(1.0);
         let loss = (1.0 - ratio).clamp(0.0, 0.9);
+        self.full = queueing || loss > EXCESS_LOSS;
         self.delivery = f64::from(delivered) / now.saturating_sub(since).as_secs_f64();
         let cruising = matches!(self.phase, Phase::Cruise { .. });
         if cruising {
@@ -506,90 +532,93 @@ pub(crate) const MAX_WAIT: Duration = Duration::from_secs(1);
 /// account hides queues that are shorter.
 const REPORT_DELAY: Duration = Duration::from_millis(5);
 
-/// Paces the packets of an [`Encoder`](crate::Encoder) to one receiver, for
-/// applications with their own I/O.
-///
-/// Before sending a packet, wait until [`may_send`](Self::may_send) agrees,
-/// which it does at [`next_send`](Self::next_send) at the latest.  Report each
-/// packet with [`on_send`](Self::on_send), and each feedback packet with
-/// [`on_feedback`](Self::on_feedback).
-///
-/// The feedback has to carry the number of packets received, as that of
-/// [`Decoder`](crate::Decoder) does.
-pub struct PacedPath {
-    /// Source symbols not acknowledged yet, when they were sent, and how many
-    /// packets had been sent by then.
-    pub(crate) sent_at: VecDeque<(SourceSymbolId, Duration, u64)>,
+/// The packets that were sent.
+struct Sent {
+    /// The latest source symbols, when they were sent, and how many packets had been
+    /// sent by then.
+    sources: VecDeque<(SourceSymbolId, Duration, u64)>,
+    /// When the latest packet was sent.
+    last: Duration,
+    /// Packets sent.
+    count: u64,
+}
+
+impl Sent {
+    fn new(now: Duration) -> Self {
+        Self {
+            sources: VecDeque::new(),
+            last: now,
+            count: 0,
+        }
+    }
+
+    fn on_send(&mut self, source: Option<SourceSymbolId>, now: Duration) {
+        self.last = now;
+        self.count += 1;
+        if let Some(id) = source {
+            if self.sources.len() >= MAX_TIMED {
+                self.sources.pop_front();
+            }
+            self.sources.push_back((id, now, self.count));
+        }
+    }
+
+    fn find(&self, id: SourceSymbolId) -> Option<(Duration, u64)> {
+        let index = self.sources.binary_search_by_key(&id, |&(id, ..)| id);
+        let (_, at, nr) = self.sources[index.ok()?];
+        Some((at, nr))
+    }
+}
+
+/// Packets timed at most.
+pub(crate) const MAX_TIMED: usize = 2048;
+
+/// How the packets get to one receiver.
+#[derive(Clone)]
+struct Receiver {
+    /// Symbols before this one were acknowledged or overtaken by one that was.
+    next: SourceSymbolId,
     /// Shortest time from sending a symbol to its acknowledgment.  Not an
     /// average: a symbol that was lost and recovered later takes far longer.
-    pub(crate) min_rtt: Option<Duration>,
-    /// When the latest packet was sent.
-    pub(crate) last_send: Duration,
-    /// Packets sent.
-    sent: u64,
+    min_rtt: Option<Duration>,
     /// How many packets had been sent when the newest one that the receiver
     /// reacted to was.  All later ones may be in flight.
     settled: u64,
     /// Times in a row that no feedback came while too much was in flight.
     stalls: u32,
+    /// Whether others were there before.
+    late: bool,
     /// Without one, this only keeps track of the packets.
-    pub(crate) pacer: Option<Pacer>,
+    pacer: Option<Pacer>,
 }
 
-impl PacedPath {
-    /// Symbols timed at most.  Without feedback nothing else removes them.
-    pub(crate) const MAX_TIMED: usize = 2048;
-
-    pub fn new(now: Duration) -> Self {
-        let mut path = Self::unpaced(now);
-        path.set_pacing(true, now);
-        path
-    }
-
-    /// Permits everything at any time.
-    pub(crate) fn unpaced(now: Duration) -> Self {
+impl Receiver {
+    fn new(pacer: Option<Pacer>) -> Self {
         Self {
-            sent_at: VecDeque::new(),
+            next: 0,
             min_rtt: None,
-            last_send: now,
-            sent: 0,
             settled: 0,
             stalls: 0,
-            pacer: None,
+            late: false,
+            pacer,
         }
     }
 
-    pub(crate) fn set_pacing(&mut self, on: bool, now: Duration) {
-        self.pacer = on.then(|| Pacer::new(now, REPORT_DELAY));
-    }
-
-    /// A packet is being sent: this source symbol, or a coded packet.
-    pub fn on_send(&mut self, source: Option<SourceSymbolId>, now: Duration) {
-        self.last_send = now;
-        self.sent += 1;
-        if let Some(pacer) = &mut self.pacer {
-            pacer.on_send(now);
-        }
-        if let Some(id) = source {
-            if self.sent_at.len() >= Self::MAX_TIMED {
-                self.sent_at.pop_front();
-            }
-            self.sent_at.push_back((id, now, self.sent));
-        }
-    }
-
-    /// Call this after the encoder has processed the feedback.  `window` is the
-    /// number of symbols that are still not acknowledged
-    /// ([`Encoder::window_size`](crate::Encoder::window_size)).
-    pub fn on_feedback(&mut self, feedback: &FeedbackPacket, window: usize, now: Duration) {
+    fn on_feedback(
+        &mut self,
+        sent: &Sent,
+        feedback: &FeedbackPacket,
+        missing: usize,
+        now: Duration,
+    ) {
         self.stalls = 0;
         // The newest symbol received is the one that was in flight last.
         let mut rtt = None;
         let high = feedback.acked_ids().last();
         if let Some(high) = high.or(feedback.first_src_id.checked_sub(1)) {
-            while let Some(&(id, at, nr)) = self.sent_at.front().filter(|&&(id, ..)| id <= high) {
-                self.sent_at.pop_front();
-                if id == high {
+            if high >= self.next {
+                self.next = high.saturating_add(1);
+                if let Some((at, nr)) = sent.find(high) {
                     rtt = Some(now.saturating_sub(at));
                     self.settled = self.settled.max(nr);
                 }
@@ -602,33 +631,293 @@ impl PacedPath {
             return;
         };
         // With everything acknowledged, nothing in flight matters any more.
-        if window == 0 {
-            self.settled = self.sent;
+        if missing == 0 {
+            self.settled = sent.count;
         }
         if let Ok(delivered) = feedback.cci.as_slice().try_into() {
             let delivered = u32::from_be_bytes(delivered);
-            pacer.on_feedback(now, delivered, rtt, self.settled, self.sent);
+            pacer.on_feedback(now, delivered, rtt, self.settled, sent.count);
         }
     }
 
     /// If too much is in flight, when to go on without having heard from the
     /// receiver.  It may report late, and its report may get lost.
-    fn blocked_until(&self) -> Option<Duration> {
+    fn blocked_until(&self, sent: &Sent) -> Option<Duration> {
         let pacer = self.pacer.as_ref()?;
-        if ((self.sent - self.settled) as f64) < pacer.max_in_flight() {
+        if ((sent.count - self.settled) as f64) < pacer.max_in_flight() {
             return None;
         }
         let wait = pacer
             .smoothed_rtt()
             .map_or(INITIAL_WAIT, |rtt| rtt * 2 + 2 * FEEDBACK_DELAY);
-        Some(self.last_send + (wait * (1 << self.stalls.min(4))).min(MAX_WAIT))
+        Some(sent.last + (wait * (1 << self.stalls.min(4))).min(MAX_WAIT))
+    }
+
+    fn next_send(&self, sent: &Sent) -> Duration {
+        let paced = self.pacer.as_ref().map_or(sent.last, Pacer::next_send);
+        self.blocked_until(sent).map_or(paced, |at| at.max(paced))
+    }
+
+    /// When the next packet may be sent, if not now, and whether that is because of
+    /// the rate.
+    fn wait(
+        &mut self,
+        sent: &Sent,
+        now: Duration,
+        min_pause: Duration,
+    ) -> Option<(Duration, bool)> {
+        if let Some(at) = self.blocked_until(sent) {
+            if at > now {
+                return Some((at, false));
+            }
+            // Whatever was in flight has arrived or is lost.
+            self.settled = sent.count;
+            self.stalls += 1;
+        }
+        let at = self.pacer.as_ref()?.next_send();
+        if at <= now || at < now + min_pause {
+            return None;
+        }
+        Some((at, true))
+    }
+
+    fn is_measured(&self) -> bool {
+        self.pacer.as_ref().is_some_and(|p| p.bandwidth().is_some())
+    }
+}
+
+/// Paces the packets of an [`Encoder`](crate::Encoder) to one receiver, for
+/// applications with their own I/O.
+///
+/// Before sending a packet, wait until [`may_send`](Self::may_send) agrees,
+/// which it does at [`next_send`](Self::next_send) at the latest.  Report each
+/// packet with [`on_send`](Self::on_send), and each feedback packet with
+/// [`on_feedback`](Self::on_feedback).
+///
+/// The feedback has to carry the number of packets received, as that of
+/// [`Decoder`](crate::Decoder) does.
+///
+/// If several receivers get the same packets, use a [`PacedGroup`].
+pub struct PacedPath {
+    sent: Sent,
+    receiver: Receiver,
+}
+
+impl PacedPath {
+    pub fn new(now: Duration) -> Self {
+        Self {
+            sent: Sent::new(now),
+            receiver: Receiver::new(Some(Pacer::new(now, REPORT_DELAY))),
+        }
+    }
+
+    /// A packet is being sent: this source symbol, or a coded packet.
+    pub fn on_send(&mut self, source: Option<SourceSymbolId>, now: Duration) {
+        self.sent.on_send(source, now);
+        if let Some(pacer) = &mut self.receiver.pacer {
+            pacer.on_send(now);
+        }
+    }
+
+    /// Call this after the encoder has processed the feedback.  `window` is the
+    /// number of symbols that are still not acknowledged
+    /// ([`Encoder::window_size`](crate::Encoder::window_size)).
+    pub fn on_feedback(&mut self, feedback: &FeedbackPacket, window: usize, now: Duration) {
+        self.receiver.on_feedback(&self.sent, feedback, window, now);
     }
 
     /// When the next packet may be sent.  This may be in the past, and feedback
     /// may make it earlier.
     pub fn next_send(&self) -> Duration {
-        let paced = self.pacer.as_ref().map_or(self.last_send, Pacer::next_send);
-        self.blocked_until().map_or(paced, |at| at.max(paced))
+        self.receiver.next_send(&self.sent)
+    }
+
+    /// Whether a packet may be sent now.
+    pub fn may_send(&mut self, now: Duration) -> bool {
+        let wait = self.receiver.wait(&self.sent, now, Duration::ZERO);
+        if let (Some((_, true)), Some(pacer)) = (wait, &mut self.receiver.pacer) {
+            pacer.on_wait();
+        }
+        wait.is_none()
+    }
+}
+
+/// Times in a row that a receiver may fail to answer before a [`PacedGroup`] goes on
+/// without it.
+const MAX_STALLS: u32 = 2;
+
+/// Paces packets that all go to several receivers, as with multicast, for
+/// applications with their own I/O.
+///
+/// Used like a [`PacedPath`], but told which receiver each feedback packet comes from.
+/// It measures the way to each of them by itself, and sends no faster than the slowest
+/// one takes.  So one on a very slow link slows down all others:
+/// leave it out ([`Encoder::remove_receiver`](crate::Encoder::remove_receiver) and
+/// [`remove_receiver`](Self::remove_receiver)) if that is not what you want, and tell
+/// it to stop, as its next feedback brings it back.
+///
+/// Receivers need not be announced.  One that stops answering while others go on
+/// holds up the packets two times, for a few round trips in all, and is then ignored
+/// until it is heard from again.
+pub struct PacedGroup {
+    sent: Sent,
+    /// Stands for those expected at the start that have not been heard from, and for all
+    /// while there are none in `receivers`.
+    unknown: Option<Receiver>,
+    /// See [`Self::expect_receivers`].
+    expected: usize,
+    receivers: BTreeMap<ReceiverId, Receiver>,
+    pacing: bool,
+}
+
+fn all_mut<'a>(
+    unknown: &'a mut Option<Receiver>,
+    receivers: &'a mut BTreeMap<ReceiverId, Receiver>,
+) -> impl Iterator<Item = &'a mut Receiver> {
+    unknown.iter_mut().chain(receivers.values_mut())
+}
+
+impl PacedGroup {
+    pub fn new(now: Duration) -> Self {
+        let mut group = Self::unpaced(now);
+        group.set_pacing(true, now);
+        group
+    }
+
+    /// Permits everything at any time.
+    pub(crate) fn unpaced(now: Duration) -> Self {
+        Self {
+            sent: Sent::new(now),
+            unknown: Some(Receiver::new(None)),
+            expected: 0,
+            receivers: BTreeMap::new(),
+            pacing: false,
+        }
+    }
+
+    pub(crate) fn set_pacing(&mut self, on: bool, now: Duration) {
+        self.pacing = on;
+        for receiver in all_mut(&mut self.unknown, &mut self.receivers) {
+            receiver.pacer = on.then(|| Pacer::joining(now, REPORT_DELAY));
+        }
+        if let Some(receiver) = &mut self.unknown {
+            receiver.pacer = on.then(|| Pacer::new(now, REPORT_DELAY));
+        }
+    }
+
+    /// Send no more than a few packets at first until `count` receivers have been heard
+    /// from, or the others do not seem to come (default: 0, for not waiting).  Call this
+    /// before the first packet, like
+    /// [`Encoder::expect_receivers`](crate::Encoder::expect_receivers).
+    ///
+    /// Without this, the rate rises as soon as the nearest one has answered, and may be too
+    /// high for the link of another by the time that one is heard from.
+    pub fn expect_receivers(&mut self, count: usize) {
+        self.expected = count;
+        self.stop_expecting();
+    }
+
+    fn stop_expecting(&mut self) {
+        if !self.receivers.is_empty() && self.receivers.len() >= self.expected {
+            self.unknown = None;
+        }
+    }
+
+    /// A packet is being sent: this source symbol, or a coded packet.
+    pub fn on_send(&mut self, source: Option<SourceSymbolId>, now: Duration) {
+        self.sent.on_send(source, now);
+        if !self.pacing {
+            return;
+        }
+        let step = self.common_step();
+        for receiver in all_mut(&mut self.unknown, &mut self.receivers) {
+            if let Some(pacer) = &mut receiver.pacer {
+                pacer.on_send_in_step(now, step);
+            }
+        }
+    }
+
+    /// If each receiver probed for more bandwidth when it likes, the others would hold
+    /// it down, and one of them would always be making up for a probe.  So all
+    /// follow the slowest one.
+    fn common_step(&self) -> Option<usize> {
+        if self.receivers.len() < 2 {
+            return None;
+        }
+        let pacers = self.receivers.values().filter(|r| r.stalls < MAX_STALLS);
+        let cruising = pacers.filter_map(|r| {
+            let pacer = r.pacer.as_ref()?;
+            match pacer.phase {
+                Phase::Cruise { step } => Some((pacer.bandwidth()?, step)),
+                _ => None,
+            }
+        });
+        let slowest = cruising.min_by(|(a, _), (b, _)| a.total_cmp(b));
+        slowest.map(|(_, step)| step)
+    }
+
+    /// Call this after the encoder has processed the feedback of the receiver `from`.
+    /// `missing` is the number of symbols that this one has not acknowledged
+    /// ([`Encoder::unacknowledged_by`](crate::Encoder::unacknowledged_by)).
+    pub fn on_feedback(
+        &mut self,
+        from: ReceiverId,
+        feedback: &FeedbackPacket,
+        missing: usize,
+        now: Duration,
+    ) {
+        let (unknown, pacing) = (&self.unknown, self.pacing);
+        let receiver = self.receivers.entry(from).or_insert_with(|| {
+            // Those expected have been there from the start, and so has the first one.
+            unknown.clone().unwrap_or_else(|| Receiver {
+                late: true,
+                ..Receiver::new(pacing.then(|| Pacer::joining(now, REPORT_DELAY)))
+            })
+        });
+        receiver.on_feedback(&self.sent, feedback, missing, now);
+        self.stop_expecting();
+    }
+
+    /// Take a receiver out of account that has left.  Returns `false` if nothing was
+    /// heard from such a receiver.  If it comes back, it is a new one.
+    pub fn remove_receiver(&mut self, receiver: ReceiverId) -> bool {
+        let known = self.receivers.remove(&receiver).is_some();
+        if known && self.receivers.is_empty() {
+            let pacer = Pacer::joining(self.sent.last, REPORT_DELAY);
+            let mut unknown = Receiver::new(self.pacing.then_some(pacer));
+            unknown.settled = self.sent.count;
+            self.unknown = Some(unknown);
+        }
+        known
+    }
+
+    /// Receivers that feedback has come from, except those that were removed.
+    pub fn receiver_ids(&self) -> impl Iterator<Item = ReceiverId> + '_ {
+        self.receivers.keys().copied()
+    }
+
+    /// Whether receivers that do not answer, and late ones too new to know how fast their
+    /// links are, are to be ignored because there are others.
+    fn ignores(&self) -> (bool, bool) {
+        let mut answering = self.receivers.values().filter(|r| r.stalls < MAX_STALLS);
+        let measured = answering.clone().any(Receiver::is_measured);
+        (answering.next().is_some(), measured)
+    }
+
+    fn counts(receiver: &Receiver, ignores: (bool, bool)) -> bool {
+        let (silent, new) = ignores;
+        !(silent && receiver.stalls >= MAX_STALLS
+            || new && receiver.late && !receiver.is_measured())
+    }
+
+    /// When the next packet may be sent.  This may be in the past, and feedback
+    /// may make it earlier.
+    pub fn next_send(&self) -> Duration {
+        let ignores = self.ignores();
+        let receivers = self.unknown.iter().chain(self.receivers.values());
+        let counting = receivers.filter(|r| Self::counts(r, ignores));
+        let times = counting.map(|r| r.next_send(&self.sent));
+        times.max().unwrap_or(self.sent.last)
     }
 
     /// Whether a packet may be sent now.
@@ -639,21 +928,73 @@ impl PacedPath {
     /// When to send the next packet, if not now.  Pacing does not ask for waits
     /// shorter than `min_pause`.
     pub(crate) fn wait(&mut self, now: Duration, min_pause: Duration) -> Option<Duration> {
-        if let Some(at) = self.blocked_until() {
-            if at > now {
-                return Some(at);
-            }
-            // Whatever was in flight has arrived or is lost.
-            self.settled = self.sent;
-            self.stalls += 1;
-        }
-        let pacer = self.pacer.as_mut()?;
-        let at = pacer.next_send();
-        if at <= now || at < now + min_pause {
+        if !self.pacing {
             return None;
         }
-        pacer.on_wait();
+        let ignores = self.ignores();
+        // The latest time, whether it is because of the rate, and whose it is.
+        let mut latest: Option<(Duration, bool, usize)> = None;
+        for (index, receiver) in all_mut(&mut self.unknown, &mut self.receivers).enumerate() {
+            if Self::counts(receiver, ignores) {
+                let wait = receiver.wait(&self.sent, now, min_pause);
+                latest = latest.max(wait.map(|(at, by_rate)| (at, by_rate, index)));
+            }
+        }
+        let (at, by_rate, limiting) = latest?;
+        for (index, receiver) in all_mut(&mut self.unknown, &mut self.receivers).enumerate() {
+            let ready = receiver.next_send(&self.sent) <= now;
+            let Some(pacer) = &mut receiver.pacer else {
+                continue;
+            };
+            if index != limiting {
+                pacer.held_up |= ready;
+                // If another one holds up the packet, that is no late timer.
+                pacer.waiting = false;
+            } else if by_rate {
+                pacer.on_wait();
+            }
+        }
         Some(at)
+    }
+}
+
+/// What only the async transport asks for.
+#[cfg(feature = "async")]
+impl PacedGroup {
+    pub(crate) fn is_pacing(&self) -> bool {
+        self.pacing
+    }
+
+    /// When the latest packet was sent.
+    pub(crate) fn last_send(&self) -> Duration {
+        self.sent.last
+    }
+
+    /// Shortest round trip to this receiver.
+    pub(crate) fn min_rtt_to(&self, receiver: ReceiverId) -> Option<Duration> {
+        self.receivers.get(&receiver)?.min_rtt
+    }
+
+    /// Shortest round trip to any receiver.
+    pub(crate) fn shortest_rtt(&self) -> Option<Duration> {
+        self.receivers.values().filter_map(|r| r.min_rtt).min()
+    }
+
+    /// Shortest round trip to the receiver that is farthest away, of those that answer.
+    pub(crate) fn longest_rtt(&self) -> Option<Duration> {
+        let (silent, _) = self.ignores();
+        let receivers = self.receivers.values();
+        let answering = receivers.filter(|r| !silent || r.stalls < MAX_STALLS);
+        answering.filter_map(|r| r.min_rtt).max()
+    }
+
+    /// Source symbols sent after `time` that this receiver has not reacted to.
+    pub(crate) fn sources_since(&self, receiver: ReceiverId, time: Duration) -> usize {
+        let next = self.receivers.get(&receiver).map_or(0, |r| r.next);
+        let latest = self.sent.sources.iter().rev();
+        latest
+            .take_while(|&&(id, at, _)| id >= next && at > time)
+            .count()
     }
 }
 
@@ -1213,14 +1554,14 @@ mod tests {
     fn a_paced_path_notices_late_timers() {
         let ms = Duration::from_millis;
         let mut path = PacedPath::new(Duration::ZERO);
-        path.pacer.as_mut().unwrap().next_send = ms(10);
+        path.receiver.pacer.as_mut().unwrap().next_send = ms(10);
         assert!(!path.may_send(ms(5)));
         path.on_send(None, ms(30));
-        assert_eq!(path.pacer.as_ref().unwrap().late_at, Some(ms(30)));
+        assert_eq!(path.receiver.pacer.as_ref().unwrap().late_at, Some(ms(30)));
         // Nothing waited for this one.
         assert!(path.may_send(ms(500)));
         path.on_send(None, ms(500));
-        let pacer = path.pacer.as_ref().unwrap();
+        let pacer = path.receiver.pacer.as_ref().unwrap();
         assert_eq!(
             (pacer.late_at, pacer.idle_at),
             (Some(ms(30)), Some(ms(500)))
