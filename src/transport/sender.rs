@@ -144,6 +144,16 @@ impl Path {
         self.packets.on_feedback(from, fp, missing, now);
     }
 
+    /// See [`PacedGroup::admits`].
+    fn admits(&mut self, from: ReceiverId, fp: &FeedbackPacket) -> bool {
+        self.packets.admits(from, fp, self.epoch.elapsed())
+    }
+
+    /// See [`PacedGroup::leave_out_slowest`].
+    fn leave_out_slowest(&mut self) -> Option<ReceiverId> {
+        self.packets.leave_out_slowest(self.epoch.elapsed())
+    }
+
     fn last_send(&self) -> Instant {
         self.epoch + self.packets.last_send()
     }
@@ -313,6 +323,25 @@ where
         let now = self.path.epoch.elapsed();
         self.path.packets.set_pacing(on, now);
         self
+    }
+
+    /// With [`pacing`](Self::pacing) and several receivers, leave out those whose links
+    /// take fewer packets per second than this, repair included, instead of slowing down
+    /// to them (default: 0, for never).
+    ///
+    /// One that is left out loses what its link cannot take, and nothing is repaired for
+    /// it or kept in the window for it.  It counts again once it keeps up.  See
+    /// [`PacedGroup::set_min_rate`] for when that is, and
+    /// [`left_out`](Self::left_out) for how many there are.
+    pub fn min_rate(mut self, packets_per_second: f64) -> Self {
+        self.path.packets.set_min_rate(packets_per_second);
+        self
+    }
+
+    /// How many receivers are left out at the moment because of
+    /// [`min_rate`](Self::min_rate).
+    pub fn left_out(&self) -> usize {
+        self.path.packets.left_out().count()
     }
 
     /// With several receivers, stop waiting for one that has not answered for `limit`
@@ -905,6 +934,12 @@ where
         self
     }
 
+    /// See [`FecSender::min_rate`].
+    pub fn min_rate(mut self, packets_per_second: f64) -> Self {
+        self.inner = self.inner.min_rate(packets_per_second);
+        self
+    }
+
     /// See [`FecSender::forget_silent_after`].
     pub fn forget_silent_after(mut self, limit: Duration) -> Self {
         self.inner = self.inner.forget_silent_after(limit);
@@ -1030,12 +1065,24 @@ where
     F: FecRateController,
 {
     let fp = FeedbackPacket::parse(raw).ok()?;
-    encoder.handle_feedback(from, &fp);
+    let admitted = path.admits(from, &fp);
+    if admitted {
+        encoder.handle_feedback(from, &fp);
+    }
     for gone in path.gone(from) {
         encoder.remove_receiver(gone);
+        path.packets.remove_receiver(gone);
+    }
+    if !admitted {
+        return None;
     }
     let missing = encoder.unacknowledged_by(from);
     path.on_feedback(from, &fp, missing);
+    if let Some(slow) = path.leave_out_slowest() {
+        // It has been heard from, and will not be again for the encoder.
+        encoder.expect_receivers(encoder.expected_receivers().saturating_sub(1));
+        encoder.remove_receiver(slow);
+    }
     // Not before that: the last receiver that was expected is no late one.
     follow_encoder(encoder, path);
     let min_rtt = path.packets.shortest_rtt();

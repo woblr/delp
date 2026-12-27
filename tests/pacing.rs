@@ -323,6 +323,46 @@ async fn a_group_is_paced_to_its_slowest_receiver() {
     assert!(dropped * 10 < offered, "{dropped} of {offered} dropped");
 }
 
+/// The slow one of three receivers is left out, and the others still get everything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_minimum_rate_leaves_out_a_slow_receiver() {
+    const SYMBOLS: u32 = 5000;
+    let usual = Link {
+        rate: 2000.0,
+        queue: 100.0,
+        delay: Duration::from_millis(10),
+        loss: 0.0,
+    };
+    let slow = Link {
+        rate: 200.0,
+        queue: 32.0,
+        ..usual
+    };
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let (addr, _) = group(&[usual, slow, usual], socket.local_addr().unwrap()).await;
+    let mut encoder = encoder_with(AllAckPolicy, 1024, BackpressureMode::Reject);
+    encoder.expect_receivers(3);
+    let mut sink = SinkSender::new(encoder, socket, addr)
+        .pacing(true)
+        .min_rate(500.0)
+        .close_timeout(Duration::from_secs(10));
+    let start = Instant::now();
+    let sending = async {
+        for i in 0..SYMBOLS {
+            sink.send(payload(i)).await.unwrap();
+        }
+        sink.close().await.unwrap();
+    };
+    // The slow one alone would take 25 s.
+    let done = timeout(Duration::from_secs(18), sending).await;
+    println!("{:?}, {done:?}", start.elapsed());
+    done.expect("held up by the slow one");
+    assert_eq!(sink.inner().left_out(), 1);
+    let encoder = sink.inner().encoder();
+    assert_eq!(encoder.receiver_ids().count(), 2);
+    assert_eq!(encoder.window_size(), 0);
+}
+
 /// What is still on its way to a receiver far away is not missing there.
 #[tokio::test(flavor = "multi_thread")]
 async fn flush_knows_who_is_far_away() {
