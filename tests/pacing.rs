@@ -352,5 +352,5 @@ async fn flush_knows_who_is_far_away() {
     assert!(tx.flush(Duration::from_secs(10)).await.unwrap());
     let repair = sent(&traffic[1]) - before;
     println!("{repair} repair packets");
-    assert!(repair < 30, "{repair}");
+    assert!(repair < 12, "{repair}");
 }
