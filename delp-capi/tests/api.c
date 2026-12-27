@@ -1,6 +1,7 @@
 /* Calls every function of the C interface, also in ways it must survive. */
 #include "delp.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,6 +61,7 @@ static void null_pointers(const delp_config *config) {
     CHECK(delp_encoder_feedback_from(e, 1, NULL, 1, 0) == DELP_ERR_INVALID_ARGUMENT);
     CHECK(delp_encoder_expect_receivers(NULL, 1) == DELP_ERR_INVALID_ARGUMENT);
     CHECK(delp_encoder_remove_receiver(NULL, 0) == 0);
+    CHECK(delp_encoder_receiver_state(NULL, 0) == DELP_RECEIVER_UNKNOWN);
     CHECK(delp_encoder_unacknowledged_by(NULL, 0) == 0);
     CHECK(delp_encoder_poll_packet(NULL, 0, &data, &len) == 0);
     CHECK(delp_encoder_next_send(NULL, NULL) == 0);
@@ -109,6 +111,9 @@ static void settings(void) {
     REFUSES(delp_encoder_new, window, 0);
     REFUSES(delp_encoder_new, window, 100000);
     REFUSES(delp_encoder_new, strategy, 2);
+    REFUSES(delp_encoder_new, min_rate, -1);
+    REFUSES(delp_encoder_new, min_rate, HUGE_VAL);
+    REFUSES(delp_encoder_new, min_rate, NAN);
     REFUSES(delp_decoder_new, symbol_size, 0);
     REFUSES(delp_decoder_new, field_bits, 5);
 
@@ -116,6 +121,7 @@ static void settings(void) {
     CHECK(c.symbol_size == 1024 && c.field_bits == 8 && c.window == 128);
     CHECK(c.strategy == DELP_VANDERMONDE && c.evict_oldest == 0);
     CHECK(c.fec_numer == 0 && c.fec_denom == 0 && c.pacing == 0);
+    CHECK(c.min_rate == 0 && c.forget_silent_after_us == 0);
     CHECK(c.max_wait_us == 0 && c.max_message_len == 16 << 20);
     CHECK(c.unordered == 0 && c.trim == 0 && c.join_late == 0);
     CHECK(c.feedback_wait_us == 0 && c.feedback_seed == 0);
@@ -485,6 +491,8 @@ static void several_receivers(delp_config c, int pacing) {
     CHECK(delp_encoder_unacknowledged(e) == 1);
     CHECK(delp_encoder_unacknowledged_by(e, 7) == 0);
     CHECK(delp_encoder_unacknowledged_by(e, UINT64_MAX) == 1);
+    CHECK(delp_encoder_receiver_state(e, 7) == DELP_RECEIVER_COUNTS);
+    CHECK(delp_encoder_receiver_state(e, UINT64_MAX) == DELP_RECEIVER_UNKNOWN);
     pass(e, far, UINT64_MAX, packet, packet_len);
     CHECK(delp_encoder_unacknowledged_by(e, UINT64_MAX) == 0);
     /* The third one does not come. */
@@ -506,6 +514,7 @@ static void several_receivers(delp_config c, int pacing) {
     CHECK(delp_encoder_remove_receiver(e, 8) == 0);
     CHECK(delp_encoder_remove_receiver(e, UINT64_MAX) == 1);
     CHECK(delp_encoder_remove_receiver(e, UINT64_MAX) == 0);
+    CHECK(delp_encoder_receiver_state(e, UINT64_MAX) == DELP_RECEIVER_UNKNOWN);
     CHECK(delp_encoder_unacknowledged(e) == 0);
     delp_encoder_free(e);
     delp_decoder_free(near);

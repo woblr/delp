@@ -40,13 +40,13 @@ use crate::policy::defaults::HybridFecRate;
 use crate::policy::{
     CongestionControl, FecRateController, ReceiverId, SourceSymbolId, WindowPolicy,
 };
+use crate::silence::Silence;
 use crate::wire::feedback::FeedbackPacket;
 
 use super::channel::Channel;
 use super::contact::Contact;
 use super::demux::{self, Link};
 use super::monitor::Monitor;
-use super::silence::Silence;
 use super::{TransportError, TransportResult};
 
 // ── FecSender ────────────────────────────────────────────────────────────

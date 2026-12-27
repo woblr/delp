@@ -34,7 +34,7 @@ pub unsafe extern "C" fn delp_dealloc(data: *mut u8, len: usize) {
 
 // The offsets in `delp.mjs`.
 const _: () = {
-    assert!(size_of::<delp_config>() == 80);
+    assert!(size_of::<delp_config>() == 96);
     assert!(offset_of!(delp_config, symbol_size) == 0);
     assert!(offset_of!(delp_config, field_bits) == 4);
     assert!(offset_of!(delp_config, window) == 8);
@@ -44,12 +44,14 @@ const _: () = {
     assert!(offset_of!(delp_config, fec_denom) == 24);
     assert!(offset_of!(delp_config, pacing) == 28);
     assert!(offset_of!(delp_config, trim) == 32);
-    assert!(offset_of!(delp_config, max_wait_us) == 40);
-    assert!(offset_of!(delp_config, max_message_len) == 48);
-    assert!(offset_of!(delp_config, unordered) == 52);
-    assert!(offset_of!(delp_config, join_late) == 56);
-    assert!(offset_of!(delp_config, feedback_wait_us) == 64);
-    assert!(offset_of!(delp_config, feedback_seed) == 72);
+    assert!(offset_of!(delp_config, min_rate) == 40);
+    assert!(offset_of!(delp_config, forget_silent_after_us) == 48);
+    assert!(offset_of!(delp_config, max_wait_us) == 56);
+    assert!(offset_of!(delp_config, max_message_len) == 64);
+    assert!(offset_of!(delp_config, unordered) == 68);
+    assert!(offset_of!(delp_config, join_late) == 72);
+    assert!(offset_of!(delp_config, feedback_wait_us) == 80);
+    assert!(offset_of!(delp_config, feedback_seed) == 88);
     assert!(size_of::<delp_message>() == 8);
     assert!(offset_of!(delp_message, data) == 0);
     assert!(offset_of!(delp_message, len) == 4);

@@ -432,6 +432,92 @@ test("several receivers", () => {
   }
 });
 
+/** 6000 symbols as fast as possible to three receivers with a 25 ms one-way delay.  The
+ * link of the first one takes `rate` packets per ms with a queue of 64, and it is gone
+ * from `leaves` symbols on.  Returns how long it takes, how much of it arrives where, and
+ * what the encoder makes of the first receiver at the end. */
+function toThree(options, { rate = Infinity, leaves = Infinity }) {
+  const { Encoder, Decoder } = simd;
+  const count = 6000;
+  const encoder = new Encoder({ symbolSize: 100, ...options });
+  encoder.expectReceivers(3);
+  const receivers = [0, 1, 2].map((id) => ({
+    id,
+    decoder: new Decoder({ symbolSize: 100, unordered: true }),
+    there: [],
+    back: [],
+    got: 0,
+  }));
+  const start = 1000;
+  let [now, sent, freeAt, repairAt] = [start, 0, start, start];
+  for (; (sent < count || encoder.unacknowledged > 0) && now < 21_000; now += 0.5) {
+    for (const { id, back } of receivers) {
+      while (back[0]?.at <= now) encoder.feedback(back.shift().packet, now, id);
+    }
+    try {
+      for (; sent < count; sent++) {
+        encoder.sendSymbol(new Uint8Array(100));
+        repairAt = now + 20;
+      }
+    } catch (error) {
+      if (error.code !== "WINDOW_FULL") throw error;
+    }
+    if (now >= repairAt) {
+      encoder.repair();
+      repairAt = now + 20;
+    }
+    for (const packet of drain(() => encoder.pollPacket(now))) {
+      for (const { id, there } of receivers) {
+        let at = now + 25;
+        if (id === 0) {
+          freeAt = Math.max(freeAt, now);
+          if (sent >= leaves || (freeAt - now) * rate >= 64) continue;
+          freeAt += 1 / rate;
+          at = freeAt + 25;
+        }
+        there.push({ at, packet });
+      }
+    }
+    for (const receiver of receivers) {
+      const { id, decoder, there, back } = receiver;
+      while (there[0]?.at <= now) decoder.receive(there.shift().packet, now);
+      if (decoder.nextTimeout() !== null && decoder.nextTimeout() <= now) decoder.timeout(now);
+      for (const packet of drain(() => decoder.pollFeedback())) {
+        if (id !== 0 || sent < leaves) back.push({ at: now + 25, packet });
+      }
+      receiver.got += [...drain(() => decoder.pollSymbol())].length;
+    }
+  }
+  const result = {
+    took: now - start,
+    got: receivers.map(({ got }) => got),
+    state: encoder.receiverState(0),
+  };
+  encoder.free();
+  receivers.forEach(({ decoder }) => decoder.free());
+  return result;
+}
+
+test("a slow receiver does not hold up the others", () => {
+  const all = toThree({ pacing: true }, { rate: 0.5 });
+  assert.deepEqual([all.got, all.state], [[6000, 6000, 6000], "counts"]);
+  assert(all.took > 11_000, `${all.took}`);
+  const fast = toThree({ pacing: true, minRate: 1000 }, { rate: 0.5 });
+  assert.deepEqual([fast.got.slice(1), fast.state], [[6000, 6000], "left-out"]);
+  assert(fast.got[0] < 6000 && fast.took < 0.7 * all.took, `${fast.got[0]}, ${fast.took}`);
+});
+
+test("a receiver that has left does not hold up the others", () => {
+  for (const pacing of [false, true]) {
+    const stuck = toThree({ pacing }, { leaves: 1000 });
+    assert(stuck.took === 20_000 && stuck.got[1] < 2000, `${stuck.took}, ${stuck.got}`);
+    assert.equal(stuck.state, "counts");
+    const goesOn = toThree({ pacing, forgetSilentAfter: 500 }, { leaves: 1000 });
+    assert.deepEqual([goesOn.got.slice(1), goesOn.state], [[6000, 6000], "unknown"]);
+    assert(goesOn.took < 5000, `${goesOn.took}`);
+  }
+});
+
 test("wrong arguments", () => {
   const { Encoder, Decoder } = simd;
   assert.throws(() => new Encoder({ symbolSize: 0 }), code("INVALID_ARGUMENT"));
@@ -444,6 +530,9 @@ test("wrong arguments", () => {
     { window: 2 ** 32 },
     { strategy: "toString" },
     { fec: [1, 0] },
+    { minRate: -1 },
+    { minRate: Infinity },
+    { forgetSilentAfter: NaN },
   ]) {
     assert.throws(() => new Encoder(options), RangeError);
   }
@@ -461,6 +550,7 @@ test("wrong arguments", () => {
   assert.throws(() => encoder.feedback(new Uint8Array(50), 0, -1), RangeError);
   assert.throws(() => encoder.expectReceivers(1.5), RangeError);
   assert.throws(() => encoder.removeReceiver(), RangeError);
+  assert.throws(() => encoder.receiverState(-1), RangeError);
   assert.throws(() => encoder.pollPacket(), RangeError);
   assert.throws(() => encoder.pollPacket(NaN), RangeError);
   const decoder = new Decoder({ symbolSize: 10 });

@@ -40,6 +40,10 @@ struct scenario {
     int joins, join_late;
     /* If it is gone, tell the encoder after so many microseconds. */
     uint64_t remove_after;
+    /* Or let it notice by itself, after so many. */
+    uint64_t forget_after;
+    /* Leave out the first receiver if its link takes fewer packets per second. */
+    double min_rate;
 };
 
 struct result {
@@ -48,6 +52,9 @@ struct result {
     double feedback;      /* packets of all receivers per symbol */
     double missing, late; /* fraction of symbols, those missing are late too */
     double dropped;       /* by the first receiver's queue, fraction of packets */
+    double first_missing; /* fraction of symbols that the first receiver did not get */
+    double gap;           /* longest time in which no symbol was accepted, seconds */
+    int first_state;      /* what the encoder made of the first receiver at the end */
 };
 
 struct link {
@@ -87,7 +94,9 @@ static struct result run(struct scenario s, uint32_t seed) {
     delp_encoder *encoder;
     delp_config config;
     uint64_t now, at, busy_until = START, repair_at = START, gone_at = 0, end = 0;
+    uint64_t accepted_at = START, gap = 0;
     unsigned submitted = 0, sent = 0, reports = 0, dropped = 0, missing = 0, late = 0;
+    unsigned first_missing = 0;
     struct result r;
     const uint8_t *data;
     size_t len;
@@ -103,6 +112,8 @@ static struct result run(struct scenario s, uint32_t seed) {
     config.unordered = 1;
     config.feedback_wait_us = s.feedback_wait_us;
     config.pacing = s.first_rate != 0;
+    config.min_rate = s.min_rate;
+    config.forget_silent_after_us = s.forget_after;
     CHECK(delp_encoder_new(&config, &encoder) == DELP_OK);
     if (s.expect) CHECK(delp_encoder_expect_receivers(encoder, s.receivers) == DELP_OK);
     for (unsigned i = 0; i < s.receivers; i++) {
@@ -132,6 +143,8 @@ static struct result run(struct scenario s, uint32_t seed) {
             if (code == DELP_ERR_WINDOW_FULL) break;
             CHECK(code == DELP_OK);
             submitted++;
+            if (now - accepted_at > gap) gap = now - accepted_at;
+            accepted_at = now;
             repair_at = now + REPAIR_EVERY;
         }
         if (now >= repair_at) {
@@ -185,20 +198,33 @@ static struct result run(struct scenario s, uint32_t seed) {
         }
     }
 
-    /* The first receiver only counts if it was there all the time. */
-    for (unsigned i = s.from != 0; i < s.receivers; i++) {
+    /* The first receiver only counts if it was there all the time, and not left out. */
+    for (unsigned id = 0; id < s.symbols; id++) first_missing += got[0][id] == 0;
+    const int skip = s.from != 0 || s.min_rate > 0;
+    for (unsigned i = skip; i < s.receivers; i++) {
         for (unsigned id = 0; id < s.symbols; id++) {
             missing += got[i][id] == 0;
             late += got[i][id] != 1;
         }
     }
-    const double total = (double)s.symbols * (s.receivers - (s.from != 0));
+    const double total = (double)s.symbols * (s.receivers - skip);
     r.seconds = (double)(end - START) / 1e6;
     r.overhead = (double)sent / submitted - 1;
     r.feedback = (double)reports / s.symbols;
     r.missing = missing / total;
     r.late = late / total;
     r.dropped = (double)dropped / sent;
+    r.first_missing = (double)first_missing / s.symbols;
+    if (submitted < s.symbols && now - accepted_at > gap) gap = now - accepted_at;
+    r.gap = (double)gap / 1e6;
+    r.first_state = delp_encoder_receiver_state(encoder, FIRST_ID);
+    if (r.first_state == DELP_RECEIVER_LEFT_OUT) {
+        /* It can still leave. */
+        CHECK(delp_encoder_unacknowledged_by(encoder, FIRST_ID) == 0);
+        CHECK(delp_encoder_remove_receiver(encoder, FIRST_ID) == 1);
+        CHECK(delp_encoder_receiver_state(encoder, FIRST_ID) == DELP_RECEIVER_UNKNOWN);
+        CHECK(delp_encoder_remove_receiver(encoder, FIRST_ID) == 0);
+    }
     delp_encoder_free(encoder);
     for (unsigned i = 0; i < s.receivers; i++) delp_decoder_free(decoders[i]);
     return r;
@@ -206,7 +232,7 @@ static struct result run(struct scenario s, uint32_t seed) {
 
 static struct result show(const char *name, struct scenario s) {
     const unsigned runs = s.runs ? s.runs : 1;
-    struct result r = {0, 0, 0, 0, 0, 0};
+    struct result r = {0};
     for (unsigned i = 1; i <= runs; i++) {
         struct result one = run(s, i);
         r.seconds += one.seconds / runs;
@@ -215,11 +241,14 @@ static struct result show(const char *name, struct scenario s) {
         r.missing += one.missing / runs;
         r.late += one.late / runs;
         r.dropped += one.dropped / runs;
+        r.first_missing += one.first_missing / runs;
+        if (one.gap > r.gap) r.gap = one.gap;
+        r.first_state = one.first_state;
     }
     printf("%s: %.1f s, %.1f %% overhead, %.2f feedback per symbol, %.3f %% missing, "
-           "%.3f %% late or missing, %.1f %% dropped\n",
+           "%.3f %% late or missing, %.1f %% dropped, the first misses %.1f %%, longest gap %.2f s\n",
            name, r.seconds, 100 * r.overhead, r.feedback, 100 * r.missing, 100 * r.late,
-           100 * r.dropped);
+           100 * r.dropped, 100 * r.first_missing, r.gap);
     fflush(stdout);
     return r;
 }
@@ -254,6 +283,7 @@ int main(int argc, char **argv) {
     /* The end of a stream, and one receiver that loses more than the others. */
     losses(4, 10, 10, 100, 10);
     losses(4, 1, 20, 3000, 1);
+    const unsigned runs = argc > 1 ? 10 : 1;
     if (argc > 1) {
         static const unsigned all[][3] = {
             {1, 10, 10}, {4, 10, 10}, {16, 10, 10}, {4, 1, 20}, {16, 1, 20}};
@@ -277,6 +307,31 @@ int main(int argc, char **argv) {
     CHECK(apart.missing == 0 && apart.dropped < 0.05 && apart.seconds < 3.5);
     CHECK(one.dropped > 2 * apart.dropped);
 
+    /* One of them must not slow down the others to a rate below the minimum. */
+    puts("3 receivers, as fast as possible, the first behind 500 packets/s");
+    struct scenario slowest = {0};
+    slowest.receivers = 3;
+    slowest.symbols = 6000;
+    slowest.first_rate = 500;
+    slowest.expect = 1;
+    struct result all = show("  no minimum", slowest);
+    CHECK(all.missing == 0 && all.seconds > 11 && all.first_state == DELP_RECEIVER_COUNTS);
+    slowest.min_rate = 400;
+    struct result enough = show("  at least 400 packets/s", slowest);
+    CHECK(enough.seconds == all.seconds && enough.first_missing == 0);
+    slowest.min_rate = 1000;
+    struct result without = show("  at least 1000 packets/s", slowest);
+    CHECK(without.missing == 0 && without.seconds < 0.7 * all.seconds);
+    CHECK(without.first_state == DELP_RECEIVER_LEFT_OUT && without.first_missing > 0);
+    if (argc > 1) {
+        slowest.runs = runs;
+        slowest.loss = slowest.first_loss = 5;
+        slowest.min_rate = 0;
+        show("  no minimum, 5 % loss", slowest);
+        slowest.min_rate = 1000;
+        show("  at least 1000 packets/s, 5 % loss", slowest);
+    }
+
     /* Without evict_oldest, one that has left holds up the other two. */
     puts("3 receivers, 5 % loss, the first leaves after 1000 symbols");
     struct scenario leaves = {0};
@@ -285,11 +340,26 @@ int main(int argc, char **argv) {
     leaves.symbols = 3000;
     leaves.expect = 1;
     leaves.from = 1000;
+    leaves.runs = runs;
     struct result stuck = show("  not told", leaves);
     CHECK(stuck.seconds > 25 && stuck.missing > 0.5);
     leaves.remove_after = 500000;
     struct result removed = show("  told after 0.5 s", leaves);
     CHECK(removed.missing == 0 && removed.seconds < 4);
+    CHECK(removed.first_state == DELP_RECEIVER_UNKNOWN);
+    leaves.remove_after = 0;
+    leaves.forget_after = 500000;
+    struct result forgotten = show("  forgotten after 0.5 s", leaves);
+    CHECK(forgotten.missing == 0 && forgotten.seconds < 4);
+    CHECK(forgotten.first_state == DELP_RECEIVER_UNKNOWN);
+    /* Nobody else is, however much gets lost. */
+    leaves.from = 0;
+    leaves.loss = leaves.first_loss = 30;
+    struct result stay = show("  all stay, 30 % loss", leaves);
+    CHECK(stay.missing == 0 && stay.first_state == DELP_RECEIVER_COUNTS);
+    leaves.from = 1000;
+    leaves.loss = leaves.first_loss = 5;
+    leaves.forget_after = 0;
 
     /* What was sent before must not be repaired for one that comes later. */
     puts("3 receivers, 5 % loss, the first joins after 1000 symbols");

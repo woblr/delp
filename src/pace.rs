@@ -879,7 +879,8 @@ impl LeftOut {
 ///
 /// Receivers need not be announced.  One that stops answering while others go on
 /// holds up the packets two times, for a few round trips in all, and is then ignored
-/// until it is heard from again.
+/// until it is heard from again.  The encoder still waits for it:
+/// [`Silence`](crate::silence::Silence) tells when to remove it there.
 pub struct PacedGroup {
     sent: Sent,
     /// Stands for those expected at the start that have not been heard from, and for all

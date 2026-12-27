@@ -88,6 +88,7 @@
 //! ├────────────────────────────────────────────────────┤
 //! │  pace        — Congestion control                  │
 //! │  links       — Choice between two links            │
+//! │  silence     — Finds receivers that have left      │
 //! └────────────────────────────────────────────────────┘
 //! ```
 //!
@@ -116,6 +117,7 @@ pub mod links;
 pub mod message;
 pub mod pace;
 pub mod policy;
+pub mod silence;
 pub mod wire;
 
 #[cfg(feature = "async")]
